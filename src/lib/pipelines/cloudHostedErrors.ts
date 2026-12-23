@@ -34,17 +34,22 @@ export class HostedReplyTooLarge extends HostedCloudError {
   constructor(label: string) { super(`${label} reply exceeded its byte limit`, "unavailable", true); }
 }
 
-/** `Retry-After` as seconds or an HTTP date, kept between one second and an hour. */
+/** The longest delay a timer holds (24.8 days); a longer one would fire at once. */
+const LONGEST_WAIT_MS = 2 ** 31 - 1;
+const boundedWait = (wait: number): number | null => Number.isFinite(wait) ? Math.min(LONGEST_WAIT_MS, Math.max(1_000, Math.ceil(wait))) : null;
+
+/** `Retry-After` as seconds or an HTTP date, at least one second and never shortened. */
 export function retryAfterMs(header: unknown, now: number): number | null {
   if (typeof header !== "string" || !header.trim()) return null;
-  const wait = /^\d+$/.test(header.trim()) ? Number(header) * 1000 : Date.parse(header) - now;
-  return Number.isFinite(wait) ? Math.min(60 * 60_000, Math.max(1_000, wait)) : null;
+  return boundedWait(/^\d+$/.test(header.trim()) ? Number(header) * 1000 : Date.parse(header) - now);
 }
 
 /** How a provider refusal reads: a known limit, a proven error in the stage's
  * own configuration, or an unknown cause that proves nothing about the stage. */
 export type HostedRefusalKind = "account-limit" | "cloud-limit" | "configuration" | "unknown";
 export class HostedRpcRefusal extends HostedCloudError {
+  /** Set when the refusal is a slow-down by its own code: how long it asked for, if it said. */
+  throttle?: { retryAfterMs: number | null };
   constructor(message: string, category: HostedCloudFailure, readonly refusal: HostedRefusalKind) { super(message, category, true); }
 }
 
@@ -106,7 +111,20 @@ const CLOUD_LIMIT_CODES = ["cloudCapacityExceeded", "environmentTimeLimitExceede
 // only its bad-request refusal proves a stage configuration error.
 const CONFIGURATION_CODES: Record<string, string[]> = { "thread/start": ["badRequest"] };
 
-export function hostedRpcFailure(error: { code?: unknown; message?: unknown; data?: { code?: unknown; codexErrorInfo?: unknown } },
+type RpcError = { code?: unknown; message?: unknown; data?: { code?: unknown; codexErrorInfo?: unknown; retryAfterMs?: unknown; retryAfter?: unknown; retry_after?: unknown } };
+
+/** Only an explicit slow-down counts; a spent quota is not one. */
+function rpcThrottle(error: RpcError): HostedRpcRefusal["throttle"] {
+  const info = error.data?.codexErrorInfo, nested = info && typeof info === "object" ? Object.values(info) : [];
+  const codes = [error.code, error.data?.code, info, ...(info && typeof info === "object" ? Object.keys(info) : []),
+    ...nested.map(value => value && typeof value === "object" ? (value as { httpStatusCode?: unknown }).httpStatusCode : undefined)];
+  if (!codes.some(code => ["429", "rateLimitExceeded", "rate_limit_exceeded"].includes(String(code)))) return undefined;
+  const { retryAfterMs: milliseconds, retryAfter, retry_after } = error.data ?? {}, seconds = retryAfter ?? retry_after;
+  return { retryAfterMs: typeof milliseconds === "number" ? boundedWait(milliseconds)
+    : typeof seconds === "number" ? boundedWait(seconds * 1000) : retryAfterMs(seconds, Date.now()) };
+}
+
+export function hostedRpcFailure(error: RpcError,
   context: { method?: string; secrets?: Secrets } = {}): HostedRpcRefusal {
   const info = error.data?.codexErrorInfo;
   const raw = error.data?.code ?? (info && typeof info === "object" && Object.keys(info).length === 1 ? Object.keys(info)[0] : info) ?? error.code;
@@ -131,7 +149,9 @@ export function hostedRpcFailure(error: { code?: unknown; message?: unknown; dat
   const summary = [context.method && plain(context.method) ? context.method : "",
     `code ${!code ? "none" : plain(code) ? code : "unrecognised"}`, rpc && rpc !== code ? `rpc ${rpc}` : "", `category ${refusal}`].filter(Boolean).join(", ");
   const message = cloudDiagnosticText(error.message, context.secrets ?? [], 600);
-  return new HostedRpcRefusal(`Codex Cloud RPC refused (${summary})${message ? `: ${message}` : ""}`, category, refusal);
+  const failure = new HostedRpcRefusal(`Codex Cloud RPC refused (${summary})${message ? `: ${message}` : ""}`, category, refusal);
+  failure.throttle = rpcThrottle(error);
+  return failure;
 }
 
 /** A non-zero exit of the pre-model lane branch fetch/checkout. The provider

@@ -513,7 +513,8 @@ function StagePane(props: Parameters<typeof StagesSheet>[0] & {
   const view = views.get(stage.id);
   const latest = attempts.at(-1) ?? null;
   const agent = stageAgentRowModel(pipeline, stage.id);
-  const cloudUrl = stageCloudTaskUrl(pipeline, stage.id);
+  /* Both cloud controls belong to the attempt the pane shows. */
+  const cloudUrl = shown ? stageCloudTaskUrl(pipeline, stage.id, shown.n) : null;
   const cloudConversation = shown ? stageCloudConversation(pipeline, stage.id, shown.n) : null;
   /* The attempt whose cloud conversation is open; it stays open when the pane moves to another attempt. */
   const [cloudOpen, setCloudOpen] = useState<number | null>(null);
@@ -682,13 +683,13 @@ function StagePane(props: Parameters<typeof StagesSheet>[0] & {
         <button type="button" className="btn quiet" data-open-cloud-conversation={stage.id} aria-label={t("pipelineStage.openCloudConversationAria", { stage: name })} onClick={() => setCloudOpen(cloudConversation.attempt)}>{t("kanban.past.open")}</button>
       ) : null}
       {openedCloud ? <CloudStageConversation conversation={openedCloud} stageName={name} onClose={() => setCloudOpen(null)} /> : null}
-      {agent.target ? (
+      {cloudUrl ? (
+        <a className="btn quiet" data-open-cloud={stage.id} href={cloudUrl} target="_blank" rel="noopener noreferrer" aria-label={t("pipelineStage.openCloudTaskAria", { stage: name })}>{t("pipelineStage.openCloudTask")}</a>
+      ) : agent.target ? (
         <button type="button" className="btn quiet" data-open-conversation={stage.id} onClick={() => {
           props.onClose();
           props.onOpenRecorded({ path: agent.target!.agentPath, conversationId: agent.target!.conversationId });
         }}>{t("pipelineStage.openAgent")}</button>
-      ) : cloudUrl ? (
-        <a className="btn quiet" data-open-cloud={stage.id} href={cloudUrl} target="_blank" rel="noopener noreferrer" aria-label={t("pipelineStage.openCloudTaskAria", { stage: name })}>{t("pipelineStage.openCloudTask")}</a>
       ) : null}
       {attempts.length > 1 ? (
         <div className="attempts" role="group" aria-label={t("kanban.stages.attempts")}>

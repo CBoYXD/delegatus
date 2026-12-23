@@ -28,18 +28,20 @@ Object.assign(globalThis, globals);
 const { CloudStageConversation } = await import("./CloudStageConversation");
 const { PipelineBlock } = await import("./PipelineBlock");
 const { stageCloudConversation } = await import("./pipelineModel");
+const { releaseFeedSession, takeFeedSession, pooledFeedSessionCountForTests, resetFeedSessionPoolForTests } = await import("@/components/feed/sessionPool");
+const { createFeedSession } = await import("@/components/feed/parse");
 
 const AT = "2026-11-01T17:20:00.000Z";
 const claude = (id: string, record: Record<string, unknown>, kind: CloudTranscriptStep["kind"] = "step"): CloudTranscriptStep => ({ id, kind, lines: [JSON.stringify({ timestamp: AT, uuid: `event-${id}`, ...record })] });
 const input = claude("1", { type: "user", isMeta: true, message: { role: "user", content: "Input part 1/1: build the window" } }, "input");
 const prose = (id: string, text: string) => claude(id, { type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } });
 
-let requests: string[] = [], answer: () => Response;
+let requests: string[] = [], answer: (url: string) => Response;
 const mounted: Root[] = [];
 const reply = (steps: CloudTranscriptStep[], live = true, before: string | null = null) => () => Response.json({ steps, before, live });
 beforeEach(() => {
   phone = false; requests = []; setLocale("en"); answer = reply([input, prose("2", "Reading the brief.")]);
-  globalThis.fetch = (async (target: string | URL | Request) => { requests.push(String(target instanceof Request ? target.url : target)); return answer(); }) as unknown as typeof fetch;
+  globalThis.fetch = (async (target: string | URL | Request) => { const url = String(target instanceof Request ? target.url : target); requests.push(url); return answer(url); }) as unknown as typeof fetch;
 });
 afterEach(() => { for (const root of mounted.splice(0)) act(() => root.unmount()); dom.document.body.replaceChildren(); });
 afterAll(async () => { await new Promise(resolve => setTimeout(resolve, 20)); Object.assign(globalThis, kept); });
@@ -173,4 +175,44 @@ test("only an attempt that ran in the cloud and holds its session has a conversa
   const none = (attempt: Record<string, unknown>) => expect(stageCloudConversation(lane("codex-cloud", "running", [attempt]), "build")).toBeNull();
   none({ cloud: undefined }); none({ cloud: { phase: "submitting", taskId: null } }); none({ cloud: { phase: "polling", taskId: "x" } });
   none({ conversationId: "conversation_local" }); none({ executionRuntime: "cloud-then-local" });
+});
+
+test("closing releases the cloud parser without changing the local pool", async () => {
+  resetFeedSessionPoolForTests();
+  // The pool is full of conversations of this machine; none may be pushed out.
+  const local = Array.from({ length: 16 }, (_, index) => [`local-${index}`, createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" })] as const);
+  for (const [key, session] of local) releaseFeedSession(key, session);
+  try {
+    for (let visit = 0; visit < 2; visit++) {
+      await mount(<Opened pipeline={lane()} />);
+      expect(all("[data-feed-key]").length).toBeGreaterThan(0);
+      expect(pooledFeedSessionCountForTests()).toBe(16);
+      press(q("[data-cloud-conversation]")!, "Escape"); await settle();
+      expect(q("[data-cloud-conversation]")).toBeNull();
+      expect(pooledFeedSessionCountForTests()).toBe(16);
+    }
+    for (const [key, session] of local) expect(takeFeedSession(key)).toBe(session);
+  } finally { resetFeedSessionPoolForTests(); }
+});
+
+for (const lang of ["en", "uk"] as Locale[]) test.each([
+  ["rate_limited", 429, "cloudConversation.olderSlowDown"], ["unavailable", 503, "cloudConversation.olderLate"], ["login_changed", 409, "cloudConversation.loginChanged"],
+] as const)(`a finished conversation says why earlier steps did not come: %s (${lang})`, async (code, status, key) => {
+  setLocale(lang);
+  const newest = reply([prose("2", "Done.")], false, "older");
+  answer = url => url.includes("before=") ? Response.json({ code, retryAfterMs: 60_000 }, { status }) : newest();
+  await mount(<Opened pipeline={lane("claude-cloud", "passed")} />);
+  const load = all("[data-cloud-conversation] button").find(button => button.textContent === translate(lang, "feed.showEarlier"));
+  if (!q("[data-cloud-conversation-notice]")) { click(load!); await settle(); }
+  const said = q("[data-cloud-conversation-notice]")!;
+  expect(said.textContent).toStartWith(translate(lang, key as "cloudConversation.olderLate", { provider: "Claude Cloud", next: "@" }).split("@")[0]!);
+  // The steps already here stay, and asking again before the time changes nothing.
+  expect(all("[data-feed-kind='prose']")).toHaveLength(1);
+  const asked = () => requests.filter(url => url.includes("before=")).length;
+  expect(asked()).toBe(1);
+  const again = all("[data-cloud-conversation] button").find(button => button.textContent === translate(lang, "feed.showEarlier"));
+  if (again) { click(again); await settle(); }
+  expect(asked()).toBe(1);
+  // The button that was pressed goes off while it loads; focus stays in the window.
+  expect(q("[data-cloud-conversation]")!.contains(dom.document.activeElement as unknown as Node)).toBe(true);
 });

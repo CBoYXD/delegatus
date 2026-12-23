@@ -10,14 +10,18 @@ export const TRANSCRIPT_REFRESH = {
 /** Pages one refresh may read back before it stops and marks a gap. */
 export const TRANSCRIPT_CATCH_UP_PAGES = 5;
 export const TRANSCRIPT_BACKOFF_MAX_MS = 60_000;
+/** What an open window holds of a session; the rest is read again when the reader gets there. */
+export const TRANSCRIPT_RETAINED = { steps: 1_000, chars: 8 * 1024 * 1024 } as const;
 
 /** `input` is what Delegatus sent to the stage; the window draws it as a system row. */
-export type CloudTranscriptStep = { id: string; kind: "input" | "step"; lines: string[] };
+export type CloudTranscriptStep = { id: string; kind: "input" | "step"; lines: string[];
+  /** The provider reports this step again, under the same id, when it ends. */
+  open?: true };
 
 export type CloudTranscriptReply = {
   /** Oldest first. */
   steps: CloudTranscriptStep[];
-  /** Continues further back; null at the session's start. */
+  /** Continues further back; null at the session's start. Sealed: it means nothing outside the process that wrote it. */
   before: string | null;
   /** False once the stage's cloud turn had ended before this page was read, so the page is its last word. */
   live: boolean;
@@ -26,6 +30,7 @@ export type CloudTranscriptReply = {
 export const TRANSCRIPT_REFUSALS = {
   not_found: { status: 404, error: "This stage has no cloud session to read" },
   invalid_request: { status: 400, error: "Choose a stage attempt and a page of 1 to 100 steps" },
+  position_lost: { status: 410, error: "This page of the session can no longer be reached from here" },
   login_changed: { status: 409, error: "The account that ran this stage is signed in as somebody else now" },
   account_unavailable: { status: 503, error: "The account that ran this stage cannot be used now" },
   rate_limited: { status: 429, error: "The provider asked this account to slow down" },

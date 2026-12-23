@@ -1341,6 +1341,48 @@ test("the conversation of the cloud attempt the pane shows opens over the sheet,
   expect(sheet(host)).not.toBeNull();
 });
 
+test("selected cloud attempt owns both links", async () => {
+  const p = searchPipeline();
+  const run = p.runs.find((entry) => entry.stageId === "verify")!;
+  const own = (n: number) => ({ phase: "completed", taskId: `cse_${n}`, taskUrl: `https://claude.ai/code/session_${n}`, thread: { threadId: `cse_${n}`, turnId: "t" } });
+  // Two cloud attempts, then one on this machine.
+  run.attempts = [1, 2, 3].map((n) => ({ ...run.attempts.at(-1)!, n, state: n === 3 ? "passed" : "failed", agentPath: null,
+    ...(n === 3 ? { conversationId: "conversation_local", definition: { runtime: "local" }, cloud: undefined } : { conversationId: null, definition: { runtime: "claude-cloud" }, cloud: own(n) }) })) as unknown as typeof run.attempts;
+  const asked: string[] = [], kept = globalThis.fetch;
+  globalThis.fetch = (async (target: string | URL | Request, init?: RequestInit) => {
+    const url = String(target instanceof Request ? target.url : target);
+    if (!url.includes("/transcript?")) return kept(target, init);
+    asked.push(new URL(url, "http://localhost").searchParams.get("attempt")!);
+    return Response.json({ steps: [], before: null, live: false });
+  }) as typeof fetch;
+  try {
+    const { host } = mount(p);
+    await tick();
+    click(card(host).querySelector("[data-open-stages]"));
+    await tick();
+    for (const n of [1, 2, 1]) {
+      click(pane(host, "verify")!.querySelector(`[data-attempt="${n}"]`));
+      await tick();
+      const link = pane(host, "verify")!.querySelector("[data-open-cloud]")!;
+      expect(link.getAttribute("href")).toBe(`https://claude.ai/code/session_${n}`);
+      click(pane(host, "verify")!.querySelector("[data-open-cloud-conversation]"));
+      await tick(); await tick();
+      const window = document.querySelector<HTMLElement>("[data-cloud-conversation]")!;
+      expect(window.querySelector("[data-cloud-conversation-status]")!.textContent).toContain(`attempt ${n}`);
+      expect(window.querySelector("a[data-open-cloud]")!.getAttribute("href")).toBe(`https://claude.ai/code/session_${n}`);
+      expect(asked.at(-1)).toBe(String(n));
+      flushSync(() => { window.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as unknown as Event); });
+      await tick();
+    }
+    expect(asked).toHaveLength(3);
+    // The attempt that ran here has neither.
+    click(pane(host, "verify")!.querySelector('[data-attempt="3"]'));
+    await tick();
+    expect(pane(host, "verify")!.querySelectorAll("[data-open-cloud], [data-open-cloud-conversation]")).toHaveLength(0);
+    expect(pane(host, "verify")!.querySelector("[data-open-conversation]")).not.toBeNull();
+  } finally { globalThis.fetch = kept; }
+});
+
 test("stage memory follows the displayed attempt and stays absent for legacy attempts", async () => {
   const pipeline = searchPipeline();
   const attempts = pipeline.runs.find(run => run.stageId === "verify")!.attempts;

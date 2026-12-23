@@ -1,7 +1,8 @@
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { accountManager } from "@/lib/accounts/manager";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { hardenedRedact } from "@/lib/view/compactText";
-import { HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, withoutCredentials } from "./cloudHostedErrors";
+import { HostedCloudError, HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, withoutCredentials } from "./cloudHostedErrors";
 import { cloudEngine, isCloudRuntime, stageExecution, type CloudRuntime, type CloudStageAttempt, type CloudStageClient, type CloudTranscriptEntry, type CloudTranscriptPage } from "./cloudStage";
 import { TRANSCRIPT_BACKOFF_MAX_MS, TRANSCRIPT_REFUSALS, type CloudTranscriptRefusalCode, type CloudTranscriptReply, type CloudTranscriptStep } from "./cloudTranscriptContract";
 import type { Pipeline, PipelineStage, PipelineStageAttempt } from "./types";
@@ -24,7 +25,12 @@ const WAITING_READS = 32;
 
 /* ── Redaction ──────────────────────────────────────────────────────────── */
 
-const SENSITIVE_KEY = /(?:api.?key|access.?token|refresh.?token|authorization|bearer|secret|password|passwd|\bpwd\b|cookie|^token$|[_-]token$|Token$)/i;
+const SENSITIVE_KEY = /(?:api.?key|access.?token|refresh.?token|authorization|bearer|secret|pass(?:word|wd|phrase)|\bpwd\b|cookie|credential|private.?key|^(?:auth|pass|token)$|[_-]token$|Token$)/i;
+/** An account or organization id, whoever's it is: the login's own are known by value, others only by their field. */
+const IDENTITY_KEY = /(?:account|organi[sz]ation|(?:^|[_.-])org)[_.-]?(?:uu)?ids?$/i;
+const IDENTITY_OWNER = /(?:account|organi[sz]ation|(?:^|[_.-])org)s?$/i;
+const IDENTITY_ASSIGNMENT = /((?:account|organi[sz]ation|\borg)[_-]?(?:uu)?id["']?\s{0,8}[:=]\s{0,8}["']?)(?:\d{4,}|(?=[\w-]{0,200}\d)[\w-]{8,})/gi;
+const FLAG_ALONE = /^--?(?:api-?key|(?:access-|auth-)?token|password|passwd|secret)$/i;
 /** A run nobody reads: an exported diff block, an embedded file. The credential patterns cost time quadratic in its length, so none is left for them. */
 const ENCODED_RUN = /[A-Za-z0-9+/=_.-]{300,}/g;
 /** How long one page may hold the event loop before other requests get a turn. */
@@ -36,28 +42,55 @@ const OPEN_PRIVATE_KEY = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*$/;
 
 export type Clean = (value: string) => string;
 export function transcriptCleaner(scrub: (text: string) => string): Clean {
-  return value => {
+  const clean: Clean = value => {
     if (!value) return value;
     if (/^data:image\//i.test(value)) return "[image]";
-    const clean = hardenedRedact(withoutCredentials(scrub(value)
+    const plain = hardenedRedact(withoutCredentials(scrub(cleanJson(value, clean) ?? value)
       .replace(ENCODED_RUN, run => `[${run.length} encoded characters]`)
       .replace(URL_USERINFO, "$1[redacted]@")
-      .replace(CREDENTIAL_FLAG, "$1[redacted]"))).replace(OPEN_PRIVATE_KEY, "[redacted]");
-    return clean.length > TEXT_LIMIT ? `${clean.slice(0, TEXT_LIMIT)}\n[…]` : clean;
+      .replace(CREDENTIAL_FLAG, "$1[redacted]"))
+      .replace(IDENTITY_ASSIGNMENT, "$1[redacted]")).replace(OPEN_PRIVATE_KEY, "[redacted]");
+    return plain.length > TEXT_LIMIT ? `${plain.slice(0, TEXT_LIMIT)}\n[…]` : plain;
   };
+  return clean;
 }
 
 const isPicture = (value: Row) => /image/i.test(text(value.type)) && ["data", "source", "url", "image_url", "imageUrl"].some(key => value[key] !== undefined);
 
-/** Plain values only, every string and key cleaned, pictures replaced by a word. */
+/** Plain values only, every string and key cleaned, pictures replaced by a word.
+ * What a sensitive or identity field holds goes whole, whatever its shape. */
 function cleanValue(value: unknown, clean: Clean, key = "", depth = 0): unknown {
-  if (typeof value === "string") return SENSITIVE_KEY.test(key) && value ? "[redacted]" : clean(value);
-  if (value === null || typeof value === "number" || typeof value === "boolean") return value;
+  if (value === null || value === "" || typeof value === "boolean") return value;
+  if (SENSITIVE_KEY.test(key) || IDENTITY_KEY.test(key)) return "[redacted]";
+  if (typeof value === "string") return clean(value);
+  if (typeof value === "number") return value;
   if (depth > 12) return "[…]";
-  if (Array.isArray(value)) return value.map(item => cleanValue(item, clean, key, depth + 1));
-  if (!value || typeof value !== "object") return undefined;
-  if (isPicture(value as Row)) return { type: "text", text: "[image]" };
-  return Object.fromEntries(Object.entries(value).map(([name, item]) => [clean(name), cleanValue(item, clean, name, depth + 1)]));
+  if (Array.isArray(value)) return value.map((item, index) => typeof value[index - 1] === "string" && FLAG_ALONE.test(value[index - 1] as string) ? "[redacted]" : cleanValue(item, clean, key, depth + 1));
+  if (typeof value !== "object") return undefined;
+  const row = value as Row;
+  if (isPicture(row)) return { type: "text", text: "[image]" };
+  // A header or variable written as a pair says in one field what the other one is.
+  const named = [row.name, row.key, row.header].some(name => typeof name === "string" && (SENSITIVE_KEY.test(name) || IDENTITY_KEY.test(name)));
+  const owner = IDENTITY_OWNER.test(key);
+  return Object.fromEntries(Object.entries(row).map(([name, item]) => [clean(name),
+    named && name === "value" || owner && /^(?:uu)?id$/i.test(name) ? "[redacted]" : cleanValue(item, clean, name, depth + 1)]));
+}
+
+/** Text that is JSON is cleaned by its fields. Null when it is not JSON, or its
+ * fields give nothing away: then it stays as the tool printed it. */
+function cleanJson(value: string, clean: Clean): string | null {
+  if (!/^\s*[{[]/.test(value) || !/[}\]]\s*$/.test(value)) return null;
+  try {
+    const parsed = JSON.parse(value) as unknown, cleaned = cleanValue(parsed, clean);
+    return JSON.stringify(cleaned) === JSON.stringify(parsed) ? null : JSON.stringify(cleaned, null, value.trim().includes("\n") ? 2 : 0);
+  } catch { return null; }
+}
+
+/** The provider's own clock reading and nothing else its field may carry. */
+function instant(value: string | null | undefined): string | null {
+  if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:?\d\d)$/.test(value)) return null;
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? new Date(time).toISOString() : null;
 }
 
 /* ── Claude: session events to transcript records ───────────────────────── */
@@ -93,7 +126,7 @@ export function claudeTranscriptStep(entry: CloudTranscriptEntry, clean: Clean):
   }
   if (payload.type === "assistant") {
     const blocks = (Array.isArray(message.content) ? message.content.map(record) : []).flatMap((block): Row[] =>
-      block.type === "text" ? [{ type: "text", text: clean(text(block.text)) }]
+      block.type === "text" ? [clean(text(block.text))].flatMap(words => words ? [{ type: "text", text: words }] : [])
         : block.type === "thinking" ? text(block.thinking).trim() ? [{ type: "thinking", thinking: clean(text(block.thinking)) }] : []
           : block.type === "tool_use" ? [{ type: "tool_use", id: clean(text(block.id)), name: clean(text(block.name)), input: cleanValue(block.input ?? {}, clean) }] : []);
     if (!blocks.length) return step([]);
@@ -118,7 +151,8 @@ const milliseconds = (value: string | null | undefined) => value ? Date.parse(va
 export function codexTranscriptStep(entry: CloudTranscriptEntry, clean: Clean): CloudTranscriptStep {
   const { at, endedAt, payload: item } = entry, id = clean(entry.id), kind = text(item.type).replace(/[_-]/g, "").toLowerCase();
   const line = (type: string, payload: Row) => JSON.stringify({ ...(at ? { timestamp: at } : {}), type, payload });
-  const lifecycle = (value: Row): CloudTranscriptStep => ({ id, kind: "step", lines: [line("event_msg", { type: "item_completed", item: { ...value, id },
+  const open = /^in_?progress$/i.test(text(item.status));
+  const lifecycle = (value: Row): CloudTranscriptStep => ({ id, kind: "step", ...(open ? { open } : {}), lines: [line("event_msg", { type: "item_completed", item: { ...value, id },
     ...(at ? { started_at_ms: milliseconds(at) } : {}), ...(endedAt ? { completed_at_ms: milliseconds(endedAt) } : {}) })] });
   if (kind === "usermessage") {
     const words = (Array.isArray(item.content) ? item.content.map(record) : []).map(part => text(part.text) || (/image/i.test(text(part.type)) ? "[image]" : "")).filter(Boolean).join("\n");
@@ -144,10 +178,36 @@ export async function transcriptSteps(runtime: CloudRuntime, page: CloudTranscri
   const steps: CloudTranscriptStep[] = [];
   let since = performance.now();
   for (const entry of page.entries) {
-    steps.push(convert(entry, clean));
+    steps.push(convert({ ...entry, at: instant(entry.at), endedAt: instant(entry.endedAt) }, clean));
     if (performance.now() - since > CONVERT_SLICE_MS) { await new Promise(resolve => setImmediate(resolve)); since = performance.now(); }
   }
   return steps.reverse();
+}
+
+/* ── Continuations ──────────────────────────────────────────────────────── */
+
+/** A provider's continuation is its own text: nobody here knows what it encodes,
+ * and the browser sends it back in an address. It leaves sealed, for its task
+ * only. The key lives as long as the process, so a restart ends the pages a
+ * window held; the window says so and is opened again. */
+export type TranscriptPositions = { seal: (value: string, task: string) => string; open: (sealed: string, task: string) => string | null };
+const POSITION_LIMIT = 4_096;
+export function sealedPositions(key = randomBytes(32)): TranscriptPositions {
+  return {
+    seal: (value, task) => {
+      if (value.length > POSITION_LIMIT) throw new HostedCloudError("Cloud transcript continuation is too long", "invalid");
+      const iv = randomBytes(12), cipher = createCipheriv("aes-256-gcm", key, iv, { authTagLength: 16 }).setAAD(Buffer.from(task));
+      const body = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
+      return Buffer.concat([iv, cipher.getAuthTag(), body]).toString("base64url");
+    },
+    open: (sealed, task) => {
+      try {
+        const bytes = Buffer.from(sealed, "base64url");
+        const cipher = createDecipheriv("aes-256-gcm", key, bytes.subarray(0, 12), { authTagLength: 16 }).setAAD(Buffer.from(task)).setAuthTag(bytes.subarray(12, 28));
+        return Buffer.concat([cipher.update(bytes.subarray(28)), cipher.final()]).toString("utf8");
+      } catch { return null; }
+    },
+  };
 }
 
 /* ── The read ───────────────────────────────────────────────────────────── */
@@ -162,6 +222,7 @@ export type CloudTranscriptPorts = {
   client: (runtime: CloudRuntime) => CloudStageClient | Promise<CloudStageClient>;
   account: (pipeline: Pipeline, runtime: CloudRuntime, attempt: PipelineStageAttempt, cloud: CloudStageAttempt) => AccountContext | null;
   now: () => number;
+  positions: TranscriptPositions;
 };
 
 /** The subscription that submitted the task, while this project may still use it. */
@@ -172,7 +233,7 @@ function submittingAccount(pipeline: Pipeline, runtime: CloudRuntime, attempt: P
   return resolution.kind === "available" && resolution.account.accountId === requestedId ? resolution.account : null;
 }
 
-const productionPorts: CloudTranscriptPorts = {
+const productionPorts: Omit<CloudTranscriptPorts, "positions"> = {
   pipeline: async id => (await import("./store")).findPipelineRecord(id),
   client: async runtime => runtime === "claude-cloud" ? (await import("./cloudClaudeClient")).claudeCloudStageClient : (await import("./cloudHostedClient")).hostedCloudStageClient,
   account: submittingAccount,
@@ -198,7 +259,7 @@ type SharedRead = { result: Promise<Omit<CloudTranscriptReply, "live">>; abort: 
 
 /** One reader per process: its two slots and its 429 waits belong to the accounts, whoever has a window open. */
 export function createCloudTranscriptReader(overrides: Partial<CloudTranscriptPorts> = {}) {
-  const ports = { ...productionPorts, ...overrides };
+  const ports: CloudTranscriptPorts = { positions: sealedPositions(), ...productionPorts, ...overrides };
   const shared = new Map<string, SharedRead>();
   /** Account to the time its 429 allows the next read. Entries leave when they expire. */
   const resting = new Map<string, number>();
@@ -234,13 +295,15 @@ export function createCloudTranscriptReader(overrides: Partial<CloudTranscriptPo
         rest(key);
         try {
           return await client.readTranscript!({ taskId: cloud.taskId!, thread: structuredClone(cloud.thread!), environmentId: cloud.environmentId, branch: cloud.branch, headSha: cloud.headSha,
-            ...(cloud.environmentPrincipal ? { environmentPrincipal: cloud.environmentPrincipal } : {}), account, assertCurrent,
+            ...(cloud.environmentPrincipal ? { environmentPrincipal: cloud.environmentPrincipal } : {}),
+            ...(cloud.claudeSubmission ? { claudeSubmission: { nonce: cloud.claudeSubmission.nonce, login: cloud.claudeSubmission.login } } : {}), account, assertCurrent,
             signal: AbortSignal.any([signal, AbortSignal.timeout(READ_DEADLINE_MS)]), before: request.before, limit });
         } catch (error) {
           if (error instanceof HostedRateLimit) {
-            const wait = error.retryAfterMs ?? TRANSCRIPT_BACKOFF_MAX_MS;
-            resting.set(key, ports.now() + wait);
-            throw new CloudTranscriptRefusal("rate_limited", wait);
+            // Two reads may be refused at once; the later of their deadlines holds for both.
+            const now = ports.now(), until = Math.max(resting.get(key) ?? 0, now + (error.retryAfterMs ?? TRANSCRIPT_BACKOFF_MAX_MS));
+            resting.set(key, until);
+            throw new CloudTranscriptRefusal("rate_limited", until - now);
           }
           if (error instanceof HostedLoginChanged) throw new CloudTranscriptRefusal("login_changed");
           // Embedded pictures can push a page past the byte limit; fewer steps then fit.
@@ -251,9 +314,12 @@ export function createCloudTranscriptReader(overrides: Partial<CloudTranscriptPo
     });
   }
 
-  return async function readCloudTranscript(request: CloudTranscriptRequest): Promise<CloudTranscriptReply> {
-    const pipeline = await ports.pipeline(request.pipelineId);
-    const { attempt, cloud, runtime } = findAttempt(pipeline, request.stageId, request.attempt);
+  return async function readCloudTranscript(asked: CloudTranscriptRequest): Promise<CloudTranscriptReply> {
+    const pipeline = await ports.pipeline(asked.pipelineId);
+    const { attempt, cloud, runtime } = findAttempt(pipeline, asked.stageId, asked.attempt);
+    const before = asked.before === null ? null : ports.positions.open(asked.before, cloud.taskId!);
+    if (asked.before !== null && before === null) throw new CloudTranscriptRefusal("position_lost");
+    const request = { ...asked, before };
     // Judged before the read: a turn that had ended by now has no step this page can miss.
     const live = turnRunning(pipeline!, attempt, cloud);
     const account = ports.account(pipeline!, runtime, attempt, cloud);
@@ -262,12 +328,13 @@ export function createCloudTranscriptReader(overrides: Partial<CloudTranscriptPo
       const current = ports.account(pipeline!, runtime, attempt, cloud);
       if (current?.accountId !== account.accountId || current.home !== account.home) throw new CloudTranscriptRefusal("account_unavailable");
     };
-    const key = JSON.stringify([pipeline!.id, request.stageId, attempt.n, cloud.taskId, request.before, request.limit]);
+    // The last read of an ended stage never joins one that started while it ran: that page can miss the end.
+    const key = JSON.stringify([pipeline!.id, request.stageId, attempt.n, cloud.taskId, request.before, request.limit, live]);
     let read = shared.get(key);
     if (!read) {
       const abort = new AbortController();
       const started: SharedRead = { abort, readers: 0, result: fetchPage(request, account, runtime, cloud, assertCurrent, abort.signal)
-        .then(async page => ({ steps: await transcriptSteps(runtime, page), before: page.before === request.before ? null : page.before }))
+        .then(async page => ({ steps: await transcriptSteps(runtime, page), before: page.before === null || page.before === request.before ? null : ports.positions.seal(page.before, cloud.taskId!) }))
         .finally(() => { if (shared.get(key) === started) shared.delete(key); }) };
       started.result.catch(() => { /* Every reader below handles it; none may be left. */ });
       shared.set(key, read = started);

@@ -68,6 +68,8 @@ export type CloudThreadReference = { threadId: string; turnId: string;
 export type ClaudeSubmission = {
   nonce: string;
   startedAt: number;
+  /** Digest of the user who submitted, beside the organization `environmentPrincipal` names. */
+  login?: string;
   sessionId?: string;
   sent: string[];
   sending?: { digest: string; token?: string; final?: boolean };
@@ -154,6 +156,8 @@ export type CloudTaskAccess = {
 export type CloudTranscriptInput = CloudTaskAccess & {
   /** The login that submitted the task. A different one is refused before the session is read. */
   environmentPrincipal?: string;
+  /** Claude's own journal: the submitting user, and the tokens its framing left in the session's text. */
+  claudeSubmission?: Pick<ClaudeSubmission, "nonce" | "login">;
   before: string | null;
   limit: number;
 };
@@ -271,6 +275,7 @@ export function validClaudeSubmission(value: unknown): value is ClaudeSubmission
   const digest = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
   const token = (value: unknown) => typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
   return token(row.nonce) && Number.isSafeInteger(row.startedAt) && Number(row.startedAt) >= 0
+    && (row.login === undefined || digest(row.login))
     && (row.sessionId === undefined || typeof row.sessionId === "string" && /^(?:session|cse)_[A-Za-z0-9_-]{1,150}$/.test(row.sessionId))
     && Array.isArray(row.sent) && row.sent.length <= 100 && row.sent.every(digest)
     && (row.sending === undefined || digest(sending.digest) && (sending.token === undefined || token(sending.token)) && (sending.final === undefined || typeof sending.final === "boolean"))

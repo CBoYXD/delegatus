@@ -7,14 +7,14 @@ import { gunzipSync } from "node:zlib";
 import { createHash, randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import WebSocket from "ws";
-import { HostedCloudError, HostedHeadChanged, HostedSessionTimeout, HostedRpcRefusal, HostedEnvironmentOffline, HostedLoginChanged, HostedRegistryConnectRefusal, HostedReplyTooLarge, hostedHttpFailure, hostedNetworkFailure, hostedPreparationFailure, hostedRpcFailure, scrubCloudText, cloudDiagnosticText, withoutSecrets,
+import { HostedCloudError, HostedHeadChanged, HostedSessionTimeout, HostedRpcRefusal, HostedEnvironmentOffline, HostedLoginChanged, HostedRateLimit, HostedRegistryConnectRefusal, HostedReplyTooLarge, hostedHttpFailure, hostedNetworkFailure, hostedPreparationFailure, hostedRpcFailure, scrubCloudText, cloudDiagnosticText, withoutSecrets,
   type HostedCloudFailure } from "./cloudHostedErrors";
 import { codexAccountBinary } from "@/lib/accounts/codexAppServer";
 import { signalDetachedProcessGroup } from "@/lib/processGroup";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { demandCloudEnvironment } from "@/lib/projects/cloudEnvironmentDemand";
-import { CLOUD_SAVE_COMMAND_MS, CLOUD_SAVE_STEP_MS, CLOUD_STAGE_TIMEOUT_MS, validCloudThreadReference, type CloudStageClient, type CloudTaskAccess } from "./cloudStage";
+import { CLOUD_SAVE_COMMAND_MS, CLOUD_SAVE_STEP_MS, CLOUD_STAGE_TIMEOUT_MS, validCloudThreadReference, type CloudStageClient, type CloudTaskAccess, type CloudTranscriptPage } from "./cloudStage";
 
 // Desktop app protocol, verified against the hosted service; not a public API.
 const ENDPOINT = "https://codex-cloud-backend.chatgpt.com";
@@ -591,7 +591,7 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
     }),
     // Reads only: the thread, its turn list and one item page. A running turn
     // is never resumed, steered or given a command for a person who watches it.
-    readTranscript: input => using(input, async (client, auth) => {
+    readTranscript: input => using<CloudTranscriptPage>(input, async (client, auth) => {
       if (input.environmentPrincipal && input.environmentPrincipal !== hostedCloudPrincipal(auth)) throw new HostedLoginChanged("Codex Cloud");
       const { threadId, turn } = await status(client, input);
       const [turnId, cursor] = input.before ? transcriptPosition(input.before) : [text(turn.id, "turn id missing"), null];
@@ -609,6 +609,9 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
       const older = items.nextCursor ? null : await earlierTurn(client, threadId, turnId);
       return { entries, before: items.nextCursor ? JSON.stringify([turnId, items.nextCursor]) : older ? JSON.stringify([older, null]) : null,
         scrub: value => withoutSecrets(value, [auth.token, auth.account]) };
+    }).catch(error => {
+      // The engine reads such a refusal by its kind; a window has to rest the account.
+      throw error instanceof HostedRpcRefusal && error.throttle ? new HostedRateLimit(error.message, error.category, error.throttle.retryAfterMs) : error;
     }),
     // Export all changed paths, including new files. The lane owns the commit.
     // A failed or interrupted turn is over too, and its edits exist only here.

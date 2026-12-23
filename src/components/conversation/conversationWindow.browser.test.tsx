@@ -75,8 +75,9 @@ describe("Claude native admission receipts", () => {
 describe("a cloud stage's conversation", () => {
   /*
    * The provider's own rows go through the production converter and the route's
-   * reply shape into the production window: the Stages window's button on the
-   * desktop, the lane screen's on the phone. Frames and readings go to
+   * reply shape into the production window, opened where a person opens it: the
+   * Stages window at 1280 and 768 px, the phone's own lane screen at 390. Each
+   * text is measured by its glyphs' own boxes. Frames and readings go to
    * $LLV_EVIDENCE_DIR/cloud-conversation.
    */
   const OUT = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "cloud-conversation");
@@ -110,25 +111,27 @@ describe("a cloud stage's conversation", () => {
     finished: { runtime: "claude-cloud", attempt: "passed", rows: claudeRows(true), live: false, shows: "ended" },
     failed: { runtime: "codex-cloud", attempt: "failed", rows: codexRows(true), live: false, shows: "ended" },
     lagging: { runtime: "claude-cloud", attempt: "running", rows: claudeRows(false), live: true, shows: "rate_limited" },
+    history: { runtime: "claude-cloud", attempt: "passed", rows: claudeRows(true), live: false, shows: "older-rate_limited" },
     silent: { runtime: "codex-cloud", attempt: "running", rows: codexRows(false).slice(0, 1), live: true, shows: "codex-silent" },
     refused: { runtime: "claude-cloud", attempt: "running", rows: [], live: true, shows: "login_changed" },
   } as const;
-  for (const state of Object.keys(STATES) as (keyof typeof STATES)[]) browserTest(`${state} reads on the desktop and the phone, in both languages and themes`, async () => {
+  for (const state of Object.keys(STATES) as (keyof typeof STATES)[]) browserTest(`cloud conversation from the mobile lane and desktop stages: ${state} reads at every width, in both languages and themes`, async () => {
     const { transcriptSteps } = await import("@/lib/pipelines/cloudTranscript");
     const { runtime, attempt, rows, live, shows } = STATES[state];
     const entries = (list: readonly Row[]) => list.map((payload, index) => ({ id: typeof payload.id === "string" ? payload.id : String(index + 1), at: at(index * 20), endedAt: at(index * 20 + 4), payload })).reverse();
     const steps = await transcriptSteps(runtime, { entries: entries(rows), before: null, scrub: (value) => value });
     const later = state === "running" ? await transcriptSteps(runtime, { entries: entries(claudeRows(true).slice(0, 10)), before: null, scrub: (value) => value }) : steps;
-    const cases = (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).flatMap((theme) => [1280, 390].map((width) => ({ lang, theme, width, name: `${state}-${width}-${lang}-${theme}` }))));
+    const cases = (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).flatMap((theme) => [1280, 768, 390].map((width) => ({ lang, theme, width, name: `${state}-${width}-${lang}-${theme}` }))));
     const reads = new Map<string, number>();
     const out = path.join(OUT, state);
     fs.mkdirSync(out, { recursive: true });
-    const served = await serveEvidenceFixture(out, FIXTURE, Object.fromEntries(cases.map(({ name }) => [`/api/pipelines/${name}/transcript`, () => {
+    const served = await serveEvidenceFixture(out, FIXTURE, Object.fromEntries(cases.map(({ name }) => [`/api/pipelines/${name}/transcript`, (request: Request) => {
+      if (new URL(request.url).searchParams.has("before")) return Response.json({ code: "rate_limited", retryAfterMs: 60_000 }, { status: 429 });
       const read = (reads.get(name) ?? 0) + 1;
       reads.set(name, read);
       if (state === "refused") return Response.json({ code: "login_changed" }, { status: 409 });
       if (state === "lagging" && read > 1) return Response.json({ code: "rate_limited", retryAfterMs: 60_000 }, { status: 429 });
-      return Response.json({ steps: read > 1 ? later : steps, before: null, live });
+      return Response.json({ steps: read > 1 ? later : steps, before: state === "history" ? "older" : null, live });
     }])));
     const browser = await chromium.launch(LAUNCH);
     const readings: Record<string, unknown> = {}, failures: string[] = [];
@@ -144,6 +147,8 @@ describe("a cloud stage's conversation", () => {
       try {
         const open = page.locator('[data-open-cloud-conversation="build"]');
         await open.waitFor();
+        const surface = await open.evaluate((node) => ({ phone: node.closest("[data-mobile2-pipeline-body]") !== null, pane: node.closest(".pane") !== null }));
+        if (surface.phone !== phone || !surface.pane) fail(`the control stands on another surface: ${JSON.stringify(surface)}`);
         if (await open.innerText() !== translate(lang, "kanban.past.open")) fail("the control is not named");
         await page.clock.runFor(500);
         if (reads.get(name)) fail("a provider read was made with no window open");
@@ -158,16 +163,51 @@ describe("a cloud stage's conversation", () => {
           if (before.includes("All six tests pass.")) fail("the later step was there from the start");
         }
         if (state === "lagging") await page.clock.runFor(5_000);
+        if (state === "history" && !await page.locator("[data-cloud-conversation-notice]").count()) await page.locator("[data-cloud-conversation] [data-log-feed-scroller] button").first().click();
         await page.locator(`[data-cloud-conversation-state="${shows}"]`).waitFor();
         await page.clock.runFor(500);
         const reading = await page.evaluate(() => {
           const dialog = document.querySelector<HTMLElement>("[data-cloud-conversation]")!, box = dialog.getBoundingClientRect();
           const text = (selector: string) => dialog.querySelector(selector)?.textContent ?? null;
+          const feed = dialog.querySelector<HTMLElement>("[data-log-feed-scroller]")!, seen = feed.getBoundingClientRect();
+          /* Where a piece of text is really drawn, against every box that cuts it off and whatever lies on top of it. */
+          const unread: string[] = [];
+          let glyphs = 0;
+          const walk = document.createTreeWalker(dialog, NodeFilter.SHOW_TEXT);
+          for (let node = walk.nextNode(); node; node = walk.nextNode()) {
+            const words = node.textContent!.trim(), parent = node.parentElement!, inFeed = feed.contains(parent);
+            if (!words || !parent.checkVisibility() || parent.closest(".sr-only")) continue;
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            let left = 0, top = 0, right = innerWidth, bottom = innerHeight, scrolls = false;
+            for (let up: Element | null = parent; up; up = up.parentElement) {
+              const style = getComputedStyle(up), own = up.getBoundingClientRect();
+              if (style.overflowX !== "visible") {
+                left = Math.max(left, own.left); right = Math.min(right, own.right);
+                // A wide code block scrolls by itself.
+                // So does a collapsed row shorten its command: opening the row shows it whole.
+                scrolls ||= inFeed && style.textOverflow === "ellipsis" && up.closest("button, summary, [role='button']") !== null;
+                scrolls ||= up !== feed && style.overflowX !== "hidden" && up.scrollWidth > up.clientWidth;
+              }
+              if (style.overflowY !== "visible") { top = Math.max(top, own.top); bottom = Math.min(bottom, own.bottom); }
+            }
+            for (const rect of range.getClientRects()) {
+              if (rect.width < 1 || rect.height < 1) continue;
+              // A row scrolled out of the feed is reached by scrolling; what stands beside the feed has no such way.
+              if (inFeed && (rect.bottom <= seen.top + 1 || rect.top >= seen.bottom - 1)) continue;
+              glyphs += 1;
+              if (!scrolls && (rect.left < left - 1 || rect.right > right + 1) || !inFeed && (rect.top < top - 1 || rect.bottom > bottom + 1)) { unread.push(`cut: ${words.slice(0, 60)}`); break; }
+              const x = (Math.max(rect.left, left) + Math.min(rect.right, right)) / 2, y = (Math.max(rect.top, top) + Math.min(rect.bottom, bottom)) / 2;
+              if (x > left && x < right && y > top && y < bottom && !dialog.contains(document.elementFromPoint(x, y))) { unread.push(`covered: ${words.slice(0, 60)}`); break; }
+            }
+          }
+          const opener = document.querySelector<HTMLElement>("#root [data-open-cloud-conversation]")!.getBoundingClientRect();
+          const above = document.elementFromPoint(opener.left + opener.width / 2, opener.top + opener.height / 2);
           return {
             status: text("[data-cloud-conversation-status]"), notice: text("[data-cloud-conversation-notice]"), foot: dialog.lastElementChild!.textContent,
             rows: [...dialog.querySelectorAll("[data-feed-key]")].map((row) => row.getAttribute("data-feed-kind")),
-            controls: [...dialog.querySelectorAll<HTMLElement>("header a, header button")].map((control) => { const own = control.getBoundingClientRect(); return { name: control.getAttribute("aria-label"), width: Math.round(own.width), height: Math.round(own.height) }; }),
-            cut: [...dialog.querySelectorAll<HTMLElement>("[data-cloud-conversation-status], [data-cloud-conversation-notice]")].some((node) => node.scrollWidth > node.clientWidth + 1),
+            controls: [...dialog.querySelectorAll<HTMLElement>("header a, header button, [data-log-feed-scroller] button[class*='border-dashed']")].map((control) => { const own = control.getBoundingClientRect(); return { name: control.getAttribute("aria-label") ?? control.textContent, width: Math.round(own.width), height: Math.round(own.height) }; }),
+            unread, glyphs, isolated: above === null || above.closest("[data-cloud-conversation-scrim]") !== null, modal: dialog.getAttribute("aria-modal"), focused: dialog.contains(document.activeElement),
             overflow: dialog.scrollWidth - dialog.clientWidth, page: document.documentElement.scrollWidth - innerWidth,
             box: [box.left, box.top, box.right, box.bottom].map(Math.round), view: [innerWidth, innerHeight],
             fileLinks: dialog.querySelectorAll("[data-file-link], img").length, composers: dialog.querySelectorAll("textarea").length,
@@ -176,15 +216,23 @@ describe("a cloud stage's conversation", () => {
         readings[name] = { ...reading, reads: reads.get(name), asked: [...new Set(asked)] };
         await page.screenshot({ path: path.join(out, `${name}.png`) });
         if (pageErrors.length) fail(`page errors ${JSON.stringify(pageErrors)}`);
-        if (reading.overflow > 0 || reading.page > 0 || reading.cut) fail(`something is cut or scrolls sideways: ${JSON.stringify([reading.overflow, reading.page, reading.cut])}`);
+        if (reading.overflow > 0 || reading.page > 0) fail(`something scrolls sideways: ${JSON.stringify([reading.overflow, reading.page])}`);
+        if (reading.unread.length || reading.glyphs < 5) fail(`text that cannot be read: ${JSON.stringify([reading.glyphs, reading.unread])}`);
+        if (!reading.isolated || reading.modal !== "true" || !reading.focused) fail(`the screen under the window is still reachable: ${JSON.stringify([reading.isolated, reading.modal, reading.focused])}`);
         if (reading.box[0]! < 0 || reading.box[1]! < 0 || reading.box[2]! > reading.view[0]! || reading.box[3]! > reading.view[1]!) fail(`the window leaves the screen: ${JSON.stringify(reading.box)}`);
-        if (phone) for (const control of reading.controls) if (control.width < 44 || control.height < 44) fail(`${control.name} is ${control.width}x${control.height}`);
+        const least = phone ? 44 : 24;
+        for (const control of reading.controls) if (control.width < least || control.height < least) fail(`${control.name} is ${control.width}x${control.height}`);
+        if (reading.controls.length < 2) fail(`the window holds ${reading.controls.length} controls`);
         if (reading.fileLinks || reading.composers) fail("a cloud path opens here, or there is something to write in");
         if (reading.rows.includes("user")) fail("the stage's input is drawn as the operator's message");
         if (state !== "refused" && reading.rows[0] !== "sysmsg") fail(`the conversation starts with ${reading.rows[0]}`);
         if (reading.foot !== translate(lang, "cloudConversation.notShown")) fail("what is left out is not said");
         const looked = asked.filter((url) => /^\/api\/(?:log|logs|artifact|image|inbox|structured-user)/.test(url));
         if (looked.length) fail(`something of this machine was looked up: ${looked.join(", ")}`);
+        for (const key of ["Tab", "Tab", "Tab", "Tab", "Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab"]) {
+          await page.keyboard.press(key);
+          if (!await page.evaluate(() => document.querySelector("[data-cloud-conversation]")!.contains(document.activeElement))) { fail(`${key} leaves the window`); break; }
+        }
         await page.keyboard.press("Escape");
         if (await page.locator("[data-cloud-conversation]").count()) fail("Escape leaves the window open");
         if (!await open.evaluate((node) => node === document.activeElement)) fail("focus does not come back to the control");

@@ -507,7 +507,10 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
   /* The scroll magnet lives per feed instance, so each column remembers its
      own state across polls: glued to the live tail, or released by the user.
      A remount inherits the transcript's remembered state. */
-  const [magnet, setMagnetState] = useState(() => (memoryKey ? (scrollMemory.get(memoryKey)?.magnet ?? follow) : follow));
+  /* Supplied lines are held nowhere once their window closes, so there is no
+     place in them to come back to: such a feed opens where `follow` says. */
+  const scrollKey = suppliedTail ? null : memoryKey;
+  const [magnet, setMagnetState] = useState(() => (scrollKey ? (scrollMemory.get(scrollKey)?.magnet ?? follow) : follow));
   /* The transcript the tail reads (issue #1100): while the board still
      projects the launch placeholder `spawn:<launchId>` — a path nothing can
      read — the matching runtime session already names the canonical artifact
@@ -629,9 +632,9 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
          that is still landing, or waiting for older history, is over. */
       releaseOwnStep.current();
     }
-    if (memoryKey) {
-      const remembered = scrollMemory.get(memoryKey);
-      rememberScroll(memoryKey, {
+    if (scrollKey) {
+      const remembered = scrollMemory.get(scrollKey);
+      rememberScroll(scrollKey, {
         magnet: value,
         fromBottom: remembered?.fromBottom ?? 0,
         anchor: value ? null : (remembered?.anchor ?? null),
@@ -695,7 +698,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     }
     gestureRestPending.current = false;
     readerAnchor.current = readerAnchorAt(el, `${memoryKey}\0${tailPath}`);
-    if (memoryKey && tailPath) rememberScroll(memoryKey, {
+    if (scrollKey && tailPath) rememberScroll(scrollKey, {
       magnet: false,
       fromBottom: distanceFromBottom(el),
       anchor: viewportAnchor(el, tailPath),
@@ -807,14 +810,14 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
   }, [tailPath, initialCount, firstPaintCount, rampVisibleTo]);
   /* Same instance, new transcript: pick up that transcript's remembered state. */
   useEffect(() => {
-    if (!memoryKey) return;
-    const remembered = scrollMemory.get(memoryKey)?.magnet ?? follow;
+    if (!scrollKey) return;
+    const remembered = scrollMemory.get(scrollKey)?.magnet ?? follow;
     if (remembered !== magnetRef.current) {
       magnetRef.current = remembered;
        
       setMagnetState(remembered);
     }
-  }, [tailPath, memoryKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [tailPath, scrollKey]); // eslint-disable-line react-hooks/exhaustive-deps
   /* External Follow transitions from the focus header drive the same magnet.
      A compact pane's constant true value leaves remount memory authoritative. */
   useEffect(() => {
@@ -875,20 +878,23 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
      earlier comes back with its parse intact — taken from the pool here, given
      back when the key changes or the feed unmounts — so a switch paints the
      previous rows without re-parsing the retained window. The key is exactly
-     the parse configuration above; a session is owned by one mount at a time. */
+     the parse configuration above; a session is owned by one mount at a time.
+     Supplied lines have no such second visit: their session goes with the
+     mount, and the pool keeps its places for transcripts of this machine. */
   const sessionKey = file && tailPath ? [tailPath, file.engine, file.fmt, showSvc ? "1" : "0", lf, locale].join("\u0000") : null;
+  const pooled = !suppliedTail;
   const session: FeedSession | null = useMemo(
     () => (file && sessionKey
-      ? takeFeedSession(sessionKey) ?? createFeedSession({ engine: file.engine, fmt: file.fmt, showSvc, lineFilter: lf })
+      ? (pooled ? takeFeedSession(sessionKey) : null) ?? createFeedSession({ engine: file.engine, fmt: file.fmt, showSvc, lineFilter: lf })
       : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [sessionKey],
+    [sessionKey, pooled],
   );
   useEffect(() => {
-    if (!sessionKey || !session) return;
+    if (!sessionKey || !session || !pooled) return;
     claimFeedSession(sessionKey, session);
     return () => releaseFeedSession(sessionKey, session);
-  }, [sessionKey, session]);
+  }, [sessionKey, session, pooled]);
   const canonicalFeed = useMemo(
     () => (file && session ? session.feed(tail.lines, tail.linesStart, file.activity === "live") : EMPTY_FEED),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1046,7 +1052,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     let initializedRestore = false;
     if (tailPath && len && restoreInitializedPathRef.current !== tailPath) {
       restoreInitializedPathRef.current = tailPath;
-      const remembered = memoryKey ? scrollMemory.get(memoryKey) : undefined;
+      const remembered = scrollKey ? scrollMemory.get(scrollKey) : undefined;
       pendingRestoreRef.current = !magnet && remembered && (remembered.fromBottom > 0 || remembered.anchor)
         ? { path: tailPath, ...remembered, applied: false }
         : null;
@@ -2054,8 +2060,8 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
             if ((settling || glueOwnScroll) && !userInitiated) glue();
             else setMagnet(false);
           }
-          if (memoryKey && file && (!settling || userInitiated)) {
-            rememberScroll(memoryKey, {
+          if (scrollKey && file && (!settling || userInitiated)) {
+            rememberScroll(scrollKey, {
               magnet: magnetRef.current,
               fromBottom,
               anchor: magnetRef.current ? null : viewportAnchor(el, tailPath ?? file.path),
@@ -2127,7 +2133,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
                   ? t("common.loading")
                   : hiddenLocal
                     ? t("feed.showEarlierHidden", { count: hiddenLocal })
-                    : t("feed.loadEarlier")}
+                    : t(suppliedTail ? "feed.showEarlier" : "feed.loadEarlier")}
               </button>
             ) : null}
             {!compact && !canRevealOlder && feed.items.length ? (

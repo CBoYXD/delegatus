@@ -15,7 +15,7 @@ async function transcriptGET(request: NextRequest, context: { params: Promise<{ 
   const headers = { "Cache-Control": "private, no-store" };
   try {
     if (!stageId || !Number.isSafeInteger(attempt) || attempt < 1 || !Number.isSafeInteger(limit) || limit < 1 || limit > TRANSCRIPT_OPEN_STEPS
-      || before !== null && (!before || before.length > 4096)) throw new CloudTranscriptRefusal("invalid_request");
+      || before !== null && (!before || before.length > 8192)) throw new CloudTranscriptRefusal("invalid_request");
     return NextResponse.json(await readCloudTranscript({ pipelineId: id, stageId, attempt, before, limit, signal: request.signal }), { headers });
   } catch (error) {
     // Provider text never reaches the window; the code names what it can say.

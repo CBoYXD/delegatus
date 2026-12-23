@@ -1,7 +1,7 @@
 "use client";
 
 import { ExternalLink, X } from "lucide-react";
-import { useCallback, useMemo, useRef, useState, type KeyboardEvent, type SyntheticEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type SyntheticEvent } from "react";
 import { createPortal } from "react-dom";
 
 import { Z } from "@/components/layers";
@@ -24,7 +24,9 @@ import type { StageCloudConversation } from "./pipelineModel";
 const FOCUS = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40";
 const noop = () => {};
 
-const clock = (at: number, locale: Locale) => new Intl.DateTimeFormat(locale === "uk" ? "uk-UA" : "en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(at);
+/** The time of day, with its date when it is not today's: a slow-down may last longer than one. */
+const clock = (at: number, locale: Locale) => new Intl.DateTimeFormat(locale === "uk" ? "uk-UA" : "en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit",
+  ...(new Date(at).toDateString() === new Date().toDateString() ? {} : { day: "numeric", month: "short" }) }).format(at);
 
 /** The attempt as the feed's description of a conversation. Its path names no file. */
 function describedFile(conversation: StageCloudConversation, title: string, live: boolean): FileEntry {
@@ -45,6 +47,10 @@ function notice(t: TFunction, locale: Locale, provider: string, conversation: St
     if (tail.late.reason === "rate_limited") return { kind: "rate_limited", words: t("cloudConversation.slowDown", { provider, next }) };
     return { kind: "late", words: tail.readAt === null ? t("cloudConversation.lateFirst", { provider, next }) : t("cloudConversation.late", { provider, time: clock(tail.readAt, locale), next }) };
   }
+  if (tail.olderLate) {
+    const next = clock(tail.olderLate.retryAt, locale);
+    return { kind: `older-${tail.olderLate.reason}`, words: t(tail.olderLate.reason === "rate_limited" ? "cloudConversation.olderSlowDown" : "cloudConversation.olderLate", { provider, next }) };
+  }
   if (conversation.runtime === "codex-cloud" && tail.live && !tail.hasSteps) return { kind: "codex-silent", words: t("cloudConversation.codexSilent") };
   return null;
 }
@@ -55,7 +61,12 @@ export function CloudStageConversation({ conversation, stageName, onClose }: { c
   const frame = useRef<HTMLDivElement>(null);
   const [follow, setFollow] = useState(true);
   useModalLayer({ containerRef: frame, onClose });
-  const tail = useCloudTail(conversation);
+  const tail = useCloudTail(conversation, follow);
+  /* «Load earlier» is off while it loads, and a button that is off gives focus to the page underneath. */
+  useEffect(() => {
+    const at = document.activeElement;
+    if (!at || at === document.body || frame.current?.contains(at) && at.matches(":disabled")) frame.current?.focus({ preventScroll: true });
+  }, [tail.loadingOlder]);
   const provider = cloudLabel(conversation.runtime);
   const live = tail.live === true;
   const file = useMemo(() => describedFile(conversation, stageName, live),

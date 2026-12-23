@@ -594,18 +594,19 @@ export function stageAsksOperator(pipeline: Pipeline, stageId: string): boolean 
   return pipeline.state === "needs_decision" && Boolean(stageAgentRowModel(pipeline, stageId).question);
 }
 
-/** The cloud task a stage's latest attempt ran in, for the card's open control.
+/** The cloud task a stage's latest attempt, or attempt `n`, ran in, for the card's open control.
     A cloud attempt has no transcript of its own, so `attemptNavTarget` is null
     for it and the card showed no way in. Only an attempt that really ran in the
     cloud counts (a task id was received, no move to this machine) and only a
     task link the engine itself would accept; anything else, and every attempt
     that has a conversation, stays with the conversation control. */
-export function stageCloudTaskUrl(pipeline: Pipeline, stageId: string): string | null {
+export function stageCloudTaskUrl(pipeline: Pipeline, stageId: string, n?: number): string | null {
   const stage = pipeline.stages.find((candidate) => candidate.id === stageId);
-  const latest = stageAttempts(pipeline, stageId).filter((attempt) => !attempt.historical).at(-1) ?? null;
-  if (!stage || !latest?.cloud || attemptNavTarget(latest)) return null;
-  const { taskId, taskUrl } = latest.cloud;
-  if (stageExecution(stage, latest).executionRuntime !== "cloud") return null;
+  const own = stageAttempts(pipeline, stageId).filter((attempt) => !attempt.historical);
+  const attempt = n === undefined ? own.at(-1) : own.find((candidate) => candidate.n === n);
+  if (!stage || !attempt?.cloud || attemptNavTarget(attempt)) return null;
+  const { taskId, taskUrl } = attempt.cloud;
+  if (stageExecution(stage, attempt).executionRuntime !== "cloud") return null;
   return validCloudTaskReference(taskId, taskUrl) ? taskUrl : null;
 }
 

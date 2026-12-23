@@ -4,7 +4,9 @@ import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import type WebSocket from "ws";
 import { DIFF_CHUNK_BYTES, createHostedCloudStageClient, CloudSubmissionNotStartedError, hostedCloudPrincipal, type HostedCloudDependencies } from "./cloudHostedClient";
-import { HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge } from "./cloudHostedErrors";
+import { HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, HostedRpcRefusal } from "./cloudHostedErrors";
+import { createCloudTranscriptReader } from "./cloudTranscript";
+import type { Pipeline } from "./types";
 import type { CloudTaskAccess, CloudStageClient } from "./cloudStage";
 import { CLOUD_SAVE_COMMAND_MS, CLOUD_STAGE_TIMEOUT_MS } from "./cloudStage";
 import { RoleMemoryRefusal } from "@/lib/memory/roleStore";
@@ -1012,4 +1014,51 @@ test("a frame over the socket's byte limit is told apart from a lost socket, and
     const error = await f.client.readTranscript!({ ...f.access, before: null, limit: 10 }).catch(error => error);
     expect({ large: error instanceof HostedReplyTooLarge, category: error.category }).toEqual({ large: expected, category: "unavailable" });
   }
+});
+
+test("an item-list throttle rests both transcript windows for its delay, or a minute", async () => {
+  for (const [error, wait] of [
+    [{ code: 429, message: "slow down", data: { retryAfterMs: 45_000 } }, 45_000],
+    [{ code: -32000, message: "slow down", data: { codexErrorInfo: "rateLimitExceeded", retry_after: 90 } }, 90_000],
+    [{ code: -32000, message: "slow down", data: { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } } } }, 60_000],
+    [{ code: -32000, message: "slow down", data: { code: "rateLimitExceeded" } }, 60_000],
+  ] as const) {
+    const f = fixture();
+    f.respond((frame, socket) => {
+      if (frame.method !== "thread/items/list") return f.original(frame, socket);
+      socket.receive({ id: frame.id, error } as never);
+      return undefined;
+    });
+    let clock = 1_000_000;
+    const lane = { id: "lane-1", project: "p", stages: [{ id: "review", kind: "run", runtime: "codex-cloud", effectiveRole: { model } }], closedAt: null, runs: [{ stageId: "review", attempts: [{ n: 1, state: "running", startedAt: "2026-11-01T00:00:00.000Z",
+      completedAt: null, effectiveRole: { model }, definition: { runtime: "codex-cloud" }, cloud: { phase: "polling", taskId: f.access.taskId, thread: f.access.thread, environmentId: f.access.environmentId, branch: f.access.branch, headSha } }] }] } as unknown as Pipeline;
+    const read = createCloudTranscriptReader({ pipeline: () => lane, client: () => f.client, account: () => f.access.account, now: () => clock });
+    const window = (limit: number) => read({ pipelineId: "lane-1", stageId: "review", attempt: 1, before: null, limit, signal: new AbortController().signal }).catch(error => error);
+    expect(await window(100)).toMatchObject({ code: "rate_limited", retryAfterMs: wait });
+    const asked = () => f.frames.filter(frame => frame.method === "thread/items/list").length;
+    clock += wait - 1;
+    expect(await window(30)).toMatchObject({ code: "rate_limited", retryAfterMs: 1 });
+    expect([asked(), f.sockets.length]).toEqual([1, 1]);
+    clock += 1;
+    await window(30);
+    expect(asked()).toBe(2);
+  }
+});
+
+test("a throttled RPC reads to the engine as it did, and a spent quota is no throttle", async () => {
+  const f = fixture();
+  let info = "rateLimitExceeded";
+  f.respond((frame, socket) => {
+    if (frame.method !== "thread/turns/list") return f.original(frame, socket);
+    socket.receive({ id: frame.id, error: { code: -32000, message: "slow down", data: { codexErrorInfo: info } } } as never);
+    return undefined;
+  });
+  const polled = await f.client.poll(f.access).catch(error => error);
+  expect(polled).toBeInstanceOf(HostedRpcRefusal);
+  expect({ category: polled.category, refusal: polled.refusal }).toEqual({ category: "account-limit", refusal: "account-limit" });
+  const watched = await f.client.readTranscript!({ ...f.access, before: null, limit: 10 }).catch(error => error);
+  expect(watched).toBeInstanceOf(HostedRateLimit);
+  expect({ message: watched.message, category: watched.category }).toEqual({ message: polled.message, category: polled.category });
+  info = "usageLimitExceeded";
+  expect(await f.client.readTranscript!({ ...f.access, before: null, limit: 10 }).catch(error => error)).toBeInstanceOf(HostedRpcRefusal);
 });

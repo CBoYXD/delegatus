@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import path from "node:path";
 import { buildFeed, type Item } from "@/components/feed/parse";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import type { FileEntry } from "@/lib/types";
-import { HostedCloudError, HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, withoutSecrets } from "./cloudHostedErrors";
+import { HostedCloudError, HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, retryAfterMs, withoutSecrets } from "./cloudHostedErrors";
 import type { CloudRuntime, CloudStageClient, CloudTranscriptEntry, CloudTranscriptInput, CloudTranscriptPage } from "./cloudStage";
-import { CloudTranscriptRefusal, createCloudTranscriptReader, transcriptCleaner, transcriptSteps } from "./cloudTranscript";
+import { CloudTranscriptRefusal, createCloudTranscriptReader, sealedPositions, transcriptCleaner, transcriptSteps, type TranscriptPositions } from "./cloudTranscript";
 import type { CloudTranscriptStep } from "./cloudTranscriptContract";
 import type { Pipeline } from "./types";
 
@@ -76,6 +78,7 @@ test("Codex items draw with their own times, and a command updates its row when 
   ];
   const steps = await convert("codex-cloud", entries);
   expect(steps.map(step => step.kind)).toEqual(["input", "step", "step"]);
+  expect(steps.map(step => step.open)).toEqual([undefined, undefined, true]);
   const items = drawn("codex-cloud", steps);
   expect(items.map(item => item.kind)).toEqual(["sysmsg", "prose", "tool"]);
   expect(items[0]).toMatchObject({ text: "Review the lane" });
@@ -167,13 +170,78 @@ test("a private key cut off before its end is removed, and encoded data is count
   expect(long).toEndWith("[…]");
 });
 
-test("one hostile page of long unbroken text is cleaned in bounded time", async () => {
-  const clean = transcriptCleaner(value => value);
-  const hostile = [`${"a".repeat(90)}.`.repeat(600), `${"a".repeat(290)} `.repeat(200), "token".repeat(12_000)];
-  const started = performance.now();
-  for (const value of hostile) expect(clean(`${value} ${["password", "planted"].join("=")}`)).not.toContain("planted");
-  expect(performance.now() - started).toBeLessThan(5_000);
+const FIELD = { password: ["pass", "word"].join(""), secret: ["sec", "ret"].join("") };
+const nested = {
+  [FIELD.password]: 73519846, credentials: [{ user: "planted-user", pin: 60417 }], [FIELD.secret]: { value: "planted-structured", versions: [1, 2] },
+  env: [{ name: "SERVICE_API_KEY", value: "planted-pair" }, { name: "MODE", value: "kept-mode" }],
+  args: ["run", "--password", "planted-argument", "--verbose"],
+  account_id: "acct-unrelated-0001", organizationId: { uuid: "org-unrelated-0002" }, accounts: [{ id: "acct-unrelated-0003", plan: "kept-plan" }], "x-organization-uuid": 9182736455,
+  attempts: 3, dry_run: true, note: "kept-note",
+};
+const NESTED_PLANTS = ["73519846", "60417", "planted-user", "planted-structured", "planted-pair", "planted-argument", "acct-unrelated", "org-unrelated", "9182736455"];
+const NESTED_KEPT = ["kept-mode", "kept-plan", "kept-note", "--verbose", "attempts"];
+
+test("nested sensitive tool values never enter the reply, as values or as the JSON a tool printed", async () => {
+  const printed = JSON.stringify(nested, null, 2);
+  const steps = {
+    claude: await convert("claude-cloud", [
+      entry("1", { type: "assistant", message: { content: [{ type: "tool_use", id: "c", name: "mcp__store__put", input: nested }] } }),
+      entry("2", { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "c", content: [{ type: "text", text: printed }] }] } }),
+    ]),
+    codex: await convert("codex-cloud", [
+      entry("1", { type: "mcpToolCall", id: "1", server: "store", tool: "put", status: "completed", arguments: nested, result: { content: [{ type: "text", text: JSON.stringify(nested) }], structuredContent: nested } }),
+      entry("2", { type: "commandExecution", id: "2", command: "show", status: "completed", aggregatedOutput: printed }),
+    ]),
+  };
+  for (const [name, own] of Object.entries(steps)) for (const step of own) {
+    const reply = JSON.stringify(step);
+    for (const plant of NESTED_PLANTS) expect(`${name} ${step.id}: ${reply}`).not.toContain(plant);
+    for (const kept of NESTED_KEPT) expect(reply).toContain(kept);
+  }
 });
+
+test("an identity written into plain text goes by its field, and code that only names the field stays", () => {
+  const clean = transcriptCleaner(value => value), organization = ["fedcba98", "1111", "4222", "8333", "444455556666"].join("-");
+  expect(clean('GET /usage account_id=acct-unrelated-0001 {"organization_id": "' + organization + '"} orgId: 48213377')).not.toMatch(/acct-|fedcba98|48213377/);
+  const code = "function charge(accountId: string) { return ledger.find(row => row.accountId === accountId); }";
+  expect(clean(code)).toBe(code);
+});
+
+test("JSON a tool printed without anything to hide stays as it was printed", () => {
+  const clean = transcriptCleaner(value => value), printed = '{ "count": 12345678901234567890,\n   "rows": [1,2] }';
+  expect(clean(printed)).toBe(printed);
+});
+
+test("a provider's time field carries a time and nothing else", async () => {
+  const says = { type: "assistant", message: { content: [{ type: "text", text: "x" }] } };
+  const times = ["2026-11-01T17:20:00Z", "2026-11-01T17:20:00.123456+02:00", loginSecrets[0]!, `2026-11-01T17:20:00Z ${loginSecrets[1]}`, "2026-99-99T17:20:00Z"];
+  const steps = await convert("claude-cloud", times.map((at, index) => entry(String(index), says, at)));
+  expect(steps.map(step => (JSON.parse(step.lines[0]!) as { timestamp?: string }).timestamp)).toEqual(["2026-11-01T17:20:00.000Z", "2026-11-01T15:20:00.123Z", undefined, undefined, undefined]);
+});
+
+/* Whether hostile text is cleaned at all is asked in a process of its own: a
+ * pattern that never returns blocks its event loop, so only a deadline kept
+ * outside it can say so. Work is not timed; the deadline is far past any load. */
+const WATCHDOG_MS = 45_000;
+function underWatchdog(script: string, deadlineMs: number) {
+  const run = spawnSync(process.execPath, ["-e", script], { cwd: path.resolve(import.meta.dir, "../../.."), encoding: "utf8", timeout: deadlineMs, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024 });
+  return { returned: run.signal === null && (run.error as NodeJS.ErrnoException | undefined)?.code !== "ETIMEDOUT", status: run.status, out: run.stdout, err: run.stderr };
+}
+test("hostile page redaction terminates under an independent watchdog", () => {
+  const run = underWatchdog(`
+    const { transcriptCleaner } = await import("./src/lib/pipelines/cloudTranscript.ts");
+    const clean = transcriptCleaner(value => value), plant = ["password", "planted"].join("=");
+    const hostile = ["a".repeat(90).concat(".").repeat(600), "a".repeat(290).concat(" ").repeat(200), "token".repeat(12000), "account".repeat(9000), "{".repeat(60000) + "}".repeat(60000),
+      "[".repeat(5000) + "]".repeat(5000), "}" + " ".repeat(60000) + "x", '{"a":'.repeat(3000) + "1" + "}".repeat(3000)];
+    console.log(JSON.stringify(hostile.map(value => clean(value + " " + plant).includes("planted"))));
+    process.exit(0);`, WATCHDOG_MS);
+  expect({ returned: run.returned, status: run.status, err: run.status ? run.err : "" }).toEqual({ returned: true, status: 0, err: "" });
+  expect(JSON.parse(run.out.trim().split("\n").at(-1)!)).toEqual(Array(8).fill(false));
+}, WATCHDOG_MS + 15_000);
+
+test("the watchdog itself catches a redaction that never returns", () => {
+  expect(underWatchdog("for (;;) {}", 1_500).returned).toBe(false);
+}, 30_000);
 
 /* ── The read ── */
 
@@ -185,12 +253,14 @@ function lane(runtime: CloudRuntime = "claude-cloud", cloud: Record<string, unkn
       cloud: { phase: "polling", environmentId: "environment", branch: "pipeline/x", headSha: HEAD, taskId: "cse_fixture0001", taskUrl: "https://example.com/t", thread: { threadId: "cse_fixture0001", turnId: "turn" },
         accountId: "account-a", environmentPrincipal: "f".repeat(64), polls: 0, failures: 1, model: null, ...cloud } }] }] } as unknown as Pipeline;
 }
-function reader(read: (input: CloudTranscriptInput) => Promise<CloudTranscriptPage>, options: { pipeline?: Pipeline | null; account?: () => AccountContext | null } = {}) {
+function reader(read: (input: CloudTranscriptInput) => Promise<CloudTranscriptPage>, options: { pipeline?: Pipeline | null; account?: () => AccountContext | null; positions?: TranscriptPositions } = {}) {
   let clock = 1_000_000;
   const calls: CloudTranscriptInput[] = [];
   const pipeline = options.pipeline === undefined ? lane() : options.pipeline;
   const call = createCloudTranscriptReader({
     pipeline: () => pipeline, account: options.account ?? (() => account()), now: () => clock,
+    // The cases below name positions by their own words; sealing has cases of its own.
+    positions: options.positions ?? { seal: value => value, open: value => value },
     client: () => ({ readTranscript: (input: CloudTranscriptInput) => { calls.push(input); return read(input); } }) as unknown as CloudStageClient,
   });
   return { calls, pipeline, advance: (ms: number) => { clock += ms; },
@@ -231,6 +301,59 @@ test("a 429 rests the whole account for its Retry-After, or a minute, without an
   expect(f.calls).toHaveLength(2);
   // Watching never touches the stage's own record, its failure count included.
   expect(pipeline).toEqual(before);
+});
+
+test("overlapping 429s cannot shorten the account wait, and a wait of hours is kept whole", async () => {
+  const refuse: ((wait: number) => void)[] = [];
+  const f = reader(() => new Promise((_resolve, reject) => refuse.push(wait => reject(new HostedRateLimit("Claude Cloud read answered 429", "unavailable", wait)))));
+  const both = [refusal(f.read()), refusal(f.read({ before: "older" }))];
+  await new Promise(resolve => setTimeout(resolve, 0));
+  refuse[0]!(7_200_000); expect(await both[0]!).toMatchObject({ code: "rate_limited", retryAfterMs: 7_200_000 });
+  refuse[1]!(10_000); expect(await both[1]!).toMatchObject({ code: "rate_limited", retryAfterMs: 7_200_000 });
+  f.advance(3_600_000);
+  expect(await refusal(f.read())).toMatchObject({ code: "rate_limited", retryAfterMs: 3_600_000 });
+  expect(f.calls).toHaveLength(2);
+  f.advance(3_600_000);
+  void f.read().catch(() => undefined);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(f.calls).toHaveLength(3);
+});
+
+test("a Retry-After is never shortened, and one no timer could hold is cut to the longest it can", () => {
+  expect([retryAfterMs("7200", 0), retryAfterMs(new Date(10_800_000).toUTCString(), 0), retryAfterMs("0", 0), retryAfterMs("99999999999", 0), retryAfterMs("soon", 0)]).toEqual([7_200_000, 10_800_000, 1_000, 2 ** 31 - 1, null]);
+});
+
+test("a terminal opener cannot join a pending live snapshot", async () => {
+  const gates: ((page: CloudTranscriptPage) => void)[] = [];
+  const pipeline = lane(), f = reader(() => new Promise(resolve => gates.push(resolve)), { pipeline });
+  const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+  const early = f.read({ limit: 100 }); await settle();
+  Object.assign(pipeline.runs[0]!.attempts[0]!, { state: "passed", completedAt: AT });
+  const late = f.read({ limit: 100 }); await settle();
+  expect(gates).toHaveLength(2);
+  gates[0]!(page([said("1", "midway")])); gates[1]!(page([said("1", "midway"), said("2", "the final step")]));
+  expect(await early).toMatchObject({ live: true, steps: [{ id: "1" }] });
+  expect(await late).toMatchObject({ live: false, steps: [{ id: "1" }, { id: "2" }] });
+});
+
+/* ── Continuations ── */
+
+test("a provider's continuation leaves sealed, comes back whole, and serves its own task and process only", async () => {
+  const provider = JSON.stringify({ account: loginSecrets[1], token: loginSecrets[0], after: 7 });
+  const asked = (over: Record<string, unknown> = {}, positions = sealedPositions()) => reader(async input => ({ entries: [said("1", "x")], before: input.before === null ? provider : input.before, scrub: value => value }), { pipeline: lane("claude-cloud", over), positions });
+  const f = asked(), first = await f.read();
+  expect(first.before).toMatch(/^[A-Za-z0-9_-]+$/);
+  for (const secret of loginSecrets) for (const form of [secret, Buffer.from(secret).toString("base64").slice(0, -4)]) expect(JSON.stringify(first)).not.toContain(form);
+  // The provider reads its own words again; one that repeats itself ends the way back.
+  expect((await f.read({ before: first.before })).before).toBeNull();
+  expect(f.calls.map(call => call.before)).toEqual([null, provider]);
+  const positions = sealedPositions(), here = asked({}, positions), elsewhere = asked({ taskId: "cse_fixture0002" }, positions);
+  const sealed = (await here.read()).before!;
+  for (const [other, before] of [[elsewhere, sealed], [asked(), sealed], [here, `${sealed[0] === "A" ? "B" : "A"}${sealed.slice(1)}`], [here, "older"]] as const) {
+    const calls = other.calls.length;
+    expect((await refusal(other.read({ before }))).code).toBe("position_lost");
+    expect(other.calls).toHaveLength(calls);
+  }
 });
 
 test("a changed login is refused, and so is an account the project may no longer use", async () => {
