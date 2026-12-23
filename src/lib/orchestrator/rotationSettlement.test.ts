@@ -459,6 +459,40 @@ test("REGRESSION (#1757): a THROW out of the seat transition is recorded and ans
   expect(orchestratorSeatFor(PROJECT).active?.conversationId).toBe(SUCCESSOR_ID);
 });
 
+/** The answer to the confirmation call the handover itself names, asked of the
+    real binding: whether the seat it reads is the one this handover was for. */
+async function confirmedBy(prompt: string): Promise<{ holder: unknown; mine: boolean }> {
+  const named = /get_orchestrator\((\{[^)]*\})\)/.exec(prompt)?.[1];
+  if (!named) throw new Error("the handover names no way to confirm its designation");
+  const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
+  const refuse = async () => { throw new Error("a confirmation must stay a read"); };
+  const bindings = viewerMcpBindings(undefined, { post: refuse }, { operatorLocale: () => "en", livenessSources: () => { throw new Error("no liveness here"); },
+    attentionAuthority: () => ({ kind: "unidentified" }) } as never);
+  const answer = await bindings.get_orchestrator(JSON.parse(named)) as { conversationId: unknown; seat: { intent: { clientRequestId: string } } };
+  return { holder: answer.conversationId, mine: prompt.includes(answer.seat.intent.clientRequestId) };
+}
+
+test("a successor asking as its handover says reads its own designation only between the commit and a rollback (#5490)", async () => {
+  seatSeeded(INCUMBENT_ID, "req_seed_00000001");
+  turnsByConversation.set(INCUMBENT_ID, 120);
+  const pending = { holder: INCUMBENT_ID, mine: false };
+  let whileLaunching: unknown;
+  /* The successor already holds its prompt here, and the commit waits for the launch. */
+  spawnAnswer = async () => {
+    whileLaunching = await confirmedBy(lastSpawnPrompt());
+    return { status: 202, body: { ok: true, conversationId: SUCCESSOR_ID, launchId: "launch_successor" } };
+  };
+  expect((await rotate({ clientRequestId: "req_rotation_0001" })).status).toBe(202);
+  const prompt = lastSpawnPrompt();
+  expect(whileLaunching).toEqual(pending);
+  expect(await confirmedBy(prompt)).toEqual({ holder: SUCCESSOR_ID, mine: true });
+
+  settlement = { kind: "failed", error: "structured spawn transport failed: runtime host timed out" };
+  spawnAnswer = async () => ({ status: 409, body: { ok: false, error: "the next attempt is refused too" } });
+  await rotate({ clientRequestId: "req_rotation_0002" });
+  expect(await confirmedBy(prompt)).toEqual(pending);
+});
+
 test("REGRESSION (#1757): the handover names the last predecessor that HOLDS TURNS, skipping a stillborn link", async () => {
   /* The lineage the incident left behind: the elder holds the story, the seat
      being replaced holds nothing at all. */

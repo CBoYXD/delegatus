@@ -13,7 +13,7 @@ process.env.LLV_STATE_DIR = path.join(root, "state");
 const { AgentRegistry } = await import("@/lib/agent/registry");
 const { createMcpToolService, MemoryMcpReceiptStore, MCP_TOOL_NAMES, MUTATING_MCP_TOOL_NAMES } = await import("./server");
 const { viewerMcpBindings, viewerMcpToolPolicy } = await import("./bindings");
-const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
+const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, failOrchestratorSeatIntent, revokedOrchestratorSeatConversationsOrUnknown } = await import("@/lib/orchestrator/seats");
 const { loadTasks } = await import("@/lib/tasks/store");
 type McpToolBindings = import("./server").McpToolBindings;
 type McpToolName = import("./server").McpToolName;
@@ -199,15 +199,59 @@ test.each([
   expect(result.ok ? "" : result.error).toContain(`orchestrator seat ${RETIRED} is revoked; current successor: ${SUCCESSOR}`);
 });
 
-/* A record that cannot be read proves no revocation: most callers never held a
-   seat. The pipeline tools keep their own closed check. */
-test("an unreadable seat record stops nobody's task writes", async () => {
+/* A record that cannot be read establishes no authority: every agent's write
+   waits for it, the operator's does not, and correct decisions resume (#5490). */
+test("an unreadable seat record holds every agent's writes as retryable and stops neither the operator nor a stage report", async () => {
   const unreadable = path.join(root, "unreadable-state");
   fs.mkdirSync(unreadable, { recursive: true });
-  fs.writeFileSync(path.join(unreadable, "orchestrator-seats.json"), "{");
+  const record = path.join(unreadable, "orchestrator-seats.json");
+  fs.writeFileSync(record, "{");
   const standing = process.env.LLV_STATE_DIR;
+  const agents = [RETIRED, SUCCESSOR, WORKER].map(service);
   process.env.LLV_STATE_DIR = unreadable;
   try {
-    expect(await service(WORKER).call("create_task", { project: PROJECT })).toMatchObject({ ok: true });
+    for (const agent of agents) {
+      for (const [tool, args] of [["create_task", { project: PROJECT }], ["conversation_action", { conversationId: WORKER }], ["send_message", { conversationId: SUCCESSOR, text: "Handoff." }],
+        ["rotate_orchestrator", { project: PROJECT, clientRequestId: "rotation-that-replaced" }]] as [McpToolName, Record<string, unknown>][]) {
+        expect({ tool, result: await agent.call(tool, args) }).toMatchObject({ tool, result: { ok: false, code: "orchestrator_seat_authority_unavailable", retryable: true } });
+      }
+      expect(agent.calls).toEqual([]);
+      expect(await agent.call("stage_report", {})).toMatchObject({ ok: true });
+      expect(await agent.call("leave_lesson", {})).toMatchObject({ ok: true });
+    }
+    expect(await service(null).call("create_task", { project: PROJECT })).toMatchObject({ ok: true });
   } finally { process.env.LLV_STATE_DIR = standing; }
+  const [retired, successor, worker] = agents;
+  // The refusal burned no key: the same request is decided afresh.
+  expect(await worker!.call("create_task", { project: PROJECT, clientRequestId: "revoked-1" })).toMatchObject({ ok: true });
+  expect(await successor!.call("create_task", { project: PROJECT })).toMatchObject({ ok: true });
+  expect(await retired!.call("create_task", { project: PROJECT })).toMatchObject({ ok: false, code: "orchestrator_seat_revoked", retryable: false });
+});
+
+test("an unreadable registry leaves an agent's identity unproven, so its write waits", async () => {
+  const calls: string[] = [];
+  const bindings = Object.fromEntries(MCP_TOOL_NAMES.map(name => [name, async () => { calls.push(name); return {}; }])) as unknown as McpToolBindings;
+  const domain = { ...domainFor(RETIRED_ALIAS) as object, registrySnapshot: () => { throw new Error("fixture registry is unreadable"); } } as never;
+  const tools = createMcpToolService(bindings, new MemoryMcpReceiptStore(), viewerMcpToolPolicy(domain));
+  expect(await tools.callTool("create_task", { clientRequestId: "unproven", project: PROJECT })).toMatchObject({ ok: false, code: "orchestrator_seat_authority_unavailable", retryable: true });
+  expect(calls).toEqual([]);
+});
+
+/* A pending designation protects the host it is about to seat, and gives it no
+   authority: only the commit does (#5490). */
+test("a replaced seat stays fenced while its own redesignation is pending, through a failure and until the commit", async () => {
+  const returned = service(RETURNED);
+  const refused = async (key: string) => expect({ key, result: await returned.call("create_task", { project: PROJECT }) })
+    .toMatchObject({ key, result: { ok: false, code: "orchestrator_seat_revoked" } });
+  const begin = (key: string) => beginOrchestratorSeatIntent({ project: PROJECT, mandate: "Own the fixture board.", clientRequestId: key, mode: "existing", conversationId: RETURNED, now: NOW });
+  begin("redesignation-that-fails");
+  await refused("pending");
+  expect(revokedOrchestratorSeatConversationsOrUnknown()!.has(RETURNED)).toBe(false); // Its host is still kept.
+  failOrchestratorSeatIntent(PROJECT, "redesignation-that-fails", "fixture delivery failed", NOW);
+  await refused("failed");
+  begin("redesignation-that-commits");
+  await refused("pending again");
+  completeOrchestratorSeatIntent({ project: PROJECT, clientRequestId: "redesignation-that-commits", conversationId: RETURNED, path: null, now: NOW });
+  try { expect(await returned.call("create_task", { project: PROJECT })).toMatchObject({ ok: true }); }
+  finally { seat(PROJECT, SUCCESSOR, "seat-successor-after-redesignation"); }
 });

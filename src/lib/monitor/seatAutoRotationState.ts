@@ -23,15 +23,21 @@ export function normalizeSeatAutoRotation(value: unknown): SeatAutoRotationState
       ...(a.reason === "age" && Number.isInteger(a.maxAgeHours) && a.maxAgeHours! > 0 ? { maxAgeHours: a.maxAgeHours } : {}),
       ...(a.lowered && Number.isFinite(a.lowered.triggerTokens) && a.lowered.triggerTokens >= 0 && Number.isFinite(a.lowered.compactAtTokens) && a.lowered.compactAtTokens > 0
         ? { lowered: { triggerTokens: a.lowered.triggerTokens, compactAtTokens: a.lowered.compactAtTokens } } : {}),
+      ...(Number.isSafeInteger(a.idleReplacements) && a.idleReplacements! > 0 ? { idleReplacements: a.idleReplacements } : {}),
       state: a.state,
       ...(typeof a.successorConversationId === "string" ? { successorConversationId: a.successorConversationId } : {}),
       ...(typeof a.error === "string" ? { error: redactMonitorText(a.error).slice(0, 500) } : {}),
       told: { report: a.told?.report === true, card: a.told?.card === true } } : undefined;
   const f = raw.failureTold;
   const c = raw.compactionPoint;
+  const t = raw.tenure;
   return { overSince: epochTime(raw.overSince), nudged: epochTime(raw.nudged), lastAttempt,
     ...(c && (c.model === null || typeof c.model === "string") && Number.isFinite(c.tokens) && c.tokens > 0
       && typeof c.at === "string" && Number.isFinite(Date.parse(c.at)) ? { compactionPoint: { model: c.model, tokens: c.tokens, at: c.at } } : {}),
+    ...(t && typeof t.conversationId === "string" && (t.startTokens === null || (Number.isFinite(t.startTokens) && t.startTokens! >= 0))
+      && Number.isSafeInteger(t.idleReplacements) && t.idleReplacements >= 0
+      ? { tenure: { conversationId: t.conversationId, startTokens: t.startTokens, idleReplacements: t.idleReplacements } } : {}),
+    ...(typeof raw.pauseTold === "string" ? { pauseTold: raw.pauseTold } : {}),
     ...(f && Number.isSafeInteger(f.seatEpoch) && typeof f.id === "string" && typeof f.resolved === "boolean"
       ? { failureTold: { seatEpoch: f.seatEpoch, id: f.id, resolved: f.resolved } } : {}) };
 }

@@ -2067,11 +2067,16 @@ async function runOrchestratorRotation(
      successor's one instruction was to read a transcript that does not exist. */
   const readable = readablePredecessor(project, incumbent, dependencies);
   const notes = typeof rawBody.handoffNotes === "string" ? rawBody.handoffNotes : "";
+  /* This prompt reaches the successor before the designation commits, and a
+     failed launch leaves the incumbent in charge (#5490). The request's own key
+     tells the successor which of the two happened. */
+  const confirmCall = `get_orchestrator(${JSON.stringify({ project })})`;
   const handoff: HandoffParts = {
     header: [
       isLegatusProject(project)
         ? `You are taking over the Legatus seat from ${incumbent.conversationId}.`
-        : `You are replacing orchestrator conversation ${incumbent.conversationId} for project ${project}. Its manager authority is revoked; its session and card remain on the board, linked to yours.`,
+        : `You are replacing orchestrator conversation ${incumbent.conversationId} for project ${project}. Its session and card remain on the board, linked to yours.`,
+      `This is pending: your predecessor keeps the seat until yours commits. Before any board work call ${confirmCall}; seat.intent.clientRequestId ${clientRequestId} means the seat is yours. Until then change nothing and ask again shortly; if it never matches, end your turn.`,
       ...(readable
         ? [
           readable.conversationId === incumbent.conversationId
@@ -2083,7 +2088,7 @@ async function runOrchestratorRotation(
         ]),
     ],
     compactHeader: [
-      `You replace ${incumbent.conversationId} for ${project}. Its manager authority is revoked.`,
+      `You replace ${incumbent.conversationId} for ${project}, pending: it keeps the seat until yours commits. Change nothing on the board until ${confirmCall} shows seat.intent.clientRequestId ${clientRequestId}.`,
       readable
         ? `Read the last available predecessor before acting via ${predecessorReadCall(readable.conversationId)}. Follow cursors with fresh keys. Never open the transcript file.`
         : "No predecessor has readable turns. Reconstruct state from the board and these notes.",

@@ -410,7 +410,8 @@ test("an update hold begun while a rotation composes its handoff prevents its fr
   callerIsOperator();
   const { deps, spawns } = dependencies();
   expect((await routeRotation("operator", { project: "proj-a", clientRequestId: "first-rotation-1" })).status).toBe(200);
-  callerIs(SEAT_ID);
+  // The seat that holds the project now; the one just replaced may order no rotation (#5490).
+  callerIs(SUCCESSOR_ID);
   let entered!: () => void;
   let finish!: () => void;
   const composing = new Promise<void>((resolve) => { entered = resolve; });
@@ -671,7 +672,7 @@ test.each([
   seatSeeded(); callerIsOperator();
   const { deps, spawns } = dependencies();
   expect((await routeRotation("operator", { project: "proj-a", clientRequestId: "first-helper-rotation" })).status).toBe(200);
-  if (actor === "seat") callerIs(SEAT_ID);
+  if (actor === "seat") callerIs(SUCCESSOR_ID);
   const marker = path.join(sandbox, "helper-marker");
   const command = path.join(sandbox, "helper-stub");
   fs.writeFileSync(command, `#!${process.execPath}

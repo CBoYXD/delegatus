@@ -1243,6 +1243,19 @@ export function revokedOrchestratorSeatConversationsOrUnknown(
   return revokedOrchestratorSeatConversationsIn(file, resolveAlias);
 }
 
+/**
+ * The same set read for WRITE authority (#5490). A pending designation keeps a
+ * replaced seat's host alive, because retiring it would kill the seat being
+ * created, but it has given that conversation nothing yet: until the
+ * designation commits, the seat it was replaced from stays revoked.
+ */
+export function writeRevokedOrchestratorSeatConversationsOrUnknown(
+  resolveAlias: (conversationId: string) => string = (conversationId) => conversationId,
+): ReadonlySet<string> | null {
+  const file = readSeatParts(["slots", "revocations"]);
+  return file && revokedOrchestratorSeatConversationsIn(file, resolveAlias, false);
+}
+
 /* One cached read of slots and revocations, kept while the store signature
    stands, so a check per tick costs a signature read and not every revocation. */
 let rotationRecordCache: { signature: string; file: OrchestratorSeatFile } | null = null;
@@ -1276,6 +1289,7 @@ export function rotationRecordOrUnknown(
 function revokedOrchestratorSeatConversationsIn(
   file: OrchestratorSeatFile,
   resolveAlias: (conversationId: string) => string,
+  pendingRetains = true,
 ): ReadonlySet<string> {
   const seatedAt = new Map<string, number>();
   const seatedBy = (seat: OrchestratorSeat): void => {
@@ -1284,7 +1298,7 @@ function revokedOrchestratorSeatConversationsIn(
     seatedAt.set(id, Math.max(seatedAt.get(id) ?? 0, seat.seatEpoch));
   };
   for (const seat of Object.values(file.seats)) seatedBy(seat);
-  for (const seat of Object.values(file.pending)) {
+  for (const seat of pendingRetains ? Object.values(file.pending) : []) {
     /* A pending intent protects its conversation while it is still in flight —
        retiring the host mid-designation would kill the seat the operator is in
        the middle of creating. A TERMINAL error ends that protection at the

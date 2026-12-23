@@ -255,6 +255,39 @@ describe("the rotation note names the trigger that fired", () => {
   });
 });
 
+/* #5490: the previous release recorded no trigger with its attempts, and one of
+   them can still be pending, or untold, when this one starts. */
+describe("an attempt the previous release recorded", () => {
+  const stored = (tokens: number, state: AutoRotationAttempt["state"]): AutoRotationAttempt => normalizeSeatAutoRotation(JSON.parse(JSON.stringify({ lastAttempt: {
+    id: "seat-autorotate:fixture:3:old", seatEpoch: 3, conversationId: "conversation_before", startedAt: iso(NOW), tokens, windowTokens: 1_000_000, thresholdPercent: 50,
+    reason: "context", state, ...(state === "failed" ? { error: "fixture failure" } : { successorConversationId: "conversation_after" }), told: { report: false, card: false } } })))!.lastAttempt!;
+
+  test.each(["en", "uk"] as const)("%s: below its percentage it is told by what was measured, never as having reached it", locale => {
+    const rotated = autoRotationCardNotice(stored(331_500, "rotated"), locale, null);
+    expect(rotated.text).toContain("33%"); expect(rotated.text).not.toContain("50%");
+    expect(rotated.record).toContain("331500 tokens"); expect(rotated.record).toContain("not recorded");
+    expect(rotated.record).not.toContain("reached the threshold of 50%");
+    expect(autoRotationCardNotice(stored(331_500, "failed"), locale, null).record).toContain("not recorded");
+    // At or over the percentage, the percentage is what fired.
+    expect(autoRotationCardNotice(stored(520_000, "rotated"), locale, null).record).toContain("reached the threshold of 50%");
+  });
+
+  test("replayed by this release, its handoff note says the same", async () => {
+    const stateFile = path.join(scratch(), "state.json");
+    writeSeatTickState("fixture-replay", { ...emptySeatTickState(), autoRotation: { lastAttempt: { ...stored(331_500, "pending"), successorConversationId: undefined } } }, stateFile);
+    const notes: string[] = [];
+    const active = { conversationId: "conversation_before", seatEpoch: 3, intent: { clientRequestId: "seat" } };
+    const sources = { seatFor: () => ({ active, pending: null, history: [] }), now: () => NOW,
+      seatContextUsage: () => ({ engine: "claude", model: "opus", tokens: 340_000, windowTokens: 1_000_000, estimated: false }) } as unknown as SeatTickSources;
+    const rotate = (async (body: { handoffNotes: string }) => { notes.push(body.handoffNotes); return { status: 202, body: { ok: true, code: "rotation_launch_pending" } }; }) as unknown as typeof executeOrchestratorRotation;
+    await runSeatAutoRotation({ project: "fixture-replay", now: NOW, seat: { ...seat, conversationId: "conversation_before", seatEpoch: 3 }, state: readSeatTickState("fixture-replay", stateFile),
+      settings: settingsWith({ thresholdPercent: 50 }), policy: DEFAULT_SEAT_TICK_POLICY } as unknown as SeatTickCheckInput, sources,
+      name => readSeatTickState(name, stateFile), (name, row) => writeSeatTickState(name, row, stateFile), () => true, async () => { throw new Error("no nudge here"); }, { rotate });
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toContain("331500 tokens"); expect(notes[0]).toContain("not recorded"); expect(notes[0]).not.toContain("reached the threshold of 50%");
+  });
+});
+
 describe("auto-rotation by conversation age", () => {
   const young: SeatContextUsage = { engine: "claude", model: "opus", tokens: 90_000, windowTokens: 1_000_000, estimated: false, startedAt: iso(NOW - 6 * HOUR + 1) };
   const old = { ...young, startedAt: iso(NOW - 6 * HOUR) };
@@ -270,7 +303,9 @@ describe("auto-rotation by conversation age", () => {
   });
   test("an old conversation never rotates mid-turn and is not nudged", () => {
     expect(autoRotationStep({ ...base, seat: busy, usage: old }).kind).toBe("wait");
-    expect(autoRotationStep({ ...base, seat: busy, usage: old, now: NOW + 5 * HOUR })).toMatchObject({ kind: "wait", next: undefined });
+    const later = autoRotationStep({ ...base, seat: busy, usage: old, now: NOW + 5 * HOUR });
+    expect(later.kind).toBe("wait");
+    expect(later.next).not.toHaveProperty("overSince"); expect(later.next).not.toHaveProperty("nudged");
     expect(autoRotationStep({ ...base, seat: { ...seat, turn: "unknown" }, usage: old }).kind).toBe("wait");
     expect(autoRotationStep({ ...base, usage: old, state: { ...base.state, outstandingWake: { conversationId: seat.conversationId } as never } }).kind).toBe("wait");
   });

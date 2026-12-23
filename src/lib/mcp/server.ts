@@ -3160,7 +3160,7 @@ export function createMcpToolService(
       if (!requestId || !scope) return null;
       const permit = () => policy?.permit(tool, effective);
       const verdict = permit();
-      if (verdict && !verdict.allowed) return failure(tool, requestId, verdict.code, verdict.error, false);
+      if (verdict && !verdict.allowed) return failure(tool, requestId, verdict.code, verdict.error, verdict.retryable === true);
       let record: McpReceiptRecord | null;
       try { record = await receipts.lookup(receiptKey(tool, requestId, scope)); }
       catch { return failure(tool, requestId, "receipt_unavailable", "the caller's receipt could not be read", true, false, { check: "receipt-store" }); }
@@ -3324,7 +3324,7 @@ export function createMcpToolService(
         const responseRequestId = recordedRead || liveHistory ? requestId : null;
         if (recordedRead && !requestId) return finish(failure(typedTool, null, "invalid_request", "clientRequestId is required", false), "failure");
         const verdict = permit();
-        if (verdict && !verdict.allowed) return finish(failure(typedTool, responseRequestId, verdict.code, verdict.error, false), "failure");
+        if (verdict && !verdict.allowed) return finish(failure(typedTool, responseRequestId, verdict.code, verdict.error, verdict.retryable === true), "failure");
         try {
           await measure("caller", async () => bindings[typedTool].authorizeReceipt?.(effectiveArgs));
           context.boardRead?.assert();
@@ -3353,7 +3353,7 @@ export function createMcpToolService(
          grants the tool, and a spent receipt would answer it with a stale no. */
       const verdict = permit();
       if (verdict && !verdict.allowed) {
-        return finish(failure(typedTool, requestId, verdict.code, verdict.error, false), "failure");
+        return finish(failure(typedTool, requestId, verdict.code, verdict.error, verdict.retryable === true), "failure");
       }
       let receiptTarget: McpReceiptAccess | undefined;
       // Identity is pinned to this invocation and rechecked at claim admission.
