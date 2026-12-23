@@ -10,8 +10,9 @@ import { prepareClaudeCloudTask, ClaudeTaskError, CLAUDE_TASK_REASONS, claudeTas
 import type { CloudEnvironmentPreparation, PrepareCloudEnvironmentInput } from "@/lib/projects/codexCloudEnvironments";
 import { cloudInputTurn, splitCloudInput } from "./cloudStageInput";
 import { CloudSubmissionNotStartedError } from "./cloudHostedClient";
-import { HostedCloudError } from "./cloudHostedErrors";
-import type { CloudStageClient, CloudStageSubmitInput, CloudSubmissionReceipt, CloudTaskAccess } from "./cloudStage";
+import { HostedCloudError, HostedLoginChanged, HostedRateLimit, retryAfterMs, withoutSecrets } from "./cloudHostedErrors";
+import { boundedJson } from "./cloudReply";
+import type { CloudStageClient, CloudStageSubmitInput, CloudSubmissionReceipt, CloudTaskAccess, CloudTranscriptPage } from "./cloudStage";
 
 /* A Claude Code cloud session on the account's subscription login. The login
  * is read into memory per operation, the way the installed CLI's own /schedule
@@ -31,6 +32,7 @@ const CANDIDATES_PER_READ = 5;
 const DIFF_BLOCK_BYTES = 2_000;
 const DIFF_BLOCKS_PER_COMMAND = 10;
 const DIFF_LIMIT_BYTES = 16 * 1024 * 1024;
+const TRANSCRIPT_LIMIT_BYTES = 16 * 1024 * 1024;
 /** A follow-up of 129,939 bytes arrived whole. A session reads one message in one turn, so fewer parts are safer. */
 const PART_BYTES = 120_000;
 const TERMINAL_STATUSES = new Set(["failed", "cancelled", "canceled", "archived"]);
@@ -38,7 +40,7 @@ const TERMINAL_STATUSES = new Set(["failed", "cancelled", "canceled", "archived"
 const NOTHING_QUEUED = /invalid session ID|need a claude\.ai sign-in|is not a cloud session ID/;
 
 type Row = Record<string, unknown>;
-export type ClaudeLogin = { accessToken: string; organization: string; expiresAt: number };
+export type ClaudeLogin = { accessToken: string; organization: string; expiresAt: number; accountUuid?: string };
 export type ClaudeSendOutcome = { state: "queued" } | { state: "refused"; detail: string } | { state: "unknown" };
 export type ClaudeCloudDependencies = {
   fetch: typeof fetch;
@@ -64,9 +66,9 @@ async function readAccountLogin(account: AccountContext): Promise<ClaudeLogin | 
   try {
     const { accessToken, expiresAt } = record(record(JSON.parse(await fs.readFile(path.join(account.home, ".credentials.json"), "utf8"))).claudeAiOauth);
     const configFile = path.basename(account.home) === ".claude" ? path.join(path.dirname(account.home), ".claude.json") : path.join(account.home, ".claude.json");
-    const organization = record(record(JSON.parse(await fs.readFile(configFile, "utf8"))).oauthAccount).organizationUuid;
+    const { organizationUuid: organization, accountUuid } = record(record(JSON.parse(await fs.readFile(configFile, "utf8"))).oauthAccount);
     if (typeof accessToken !== "string" || !accessToken || typeof organization !== "string" || !organization) return null;
-    return { accessToken, organization, expiresAt: Number(expiresAt) || 0 };
+    return { accessToken, organization, expiresAt: Number(expiresAt) || 0, ...(typeof accountUuid === "string" && accountUuid ? { accountUuid } : {}) };
   } catch { return null; }
 }
 
@@ -209,7 +211,7 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
   const request = provider.request;
   type RequestFence = { principal: string; assertCurrent: () => void };
 
-  async function read(account: AccountContext, signal: AbortSignal, target: string, what = "read", fence?: RequestFence): Promise<Row> {
+  async function read(account: AccountContext, signal: AbortSignal, target: string, what = "read", fence?: RequestFence, maxBytes?: number): Promise<Row> {
     let response: Response;
     try { response = await request(account, signal, "GET", target, undefined, fence); }
     catch (error) {
@@ -220,9 +222,10 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
       const reason = await claudeUnauthorizedReason(response);
       throw new HostedCloudError(reason, reason.includes("GitHub") ? "cloud-limit" : "account-limit");
     }
-    if (response.status === 429 || response.status >= 500) throw new HostedCloudError(`Claude Cloud ${what} answered ${response.status}`, "unavailable");
+    if (response.status === 429) throw new HostedRateLimit(`Claude Cloud ${what} answered 429`, "unavailable", retryAfterMs(response.headers.get("retry-after"), dependencies.now()));
+    if (response.status >= 500) throw new HostedCloudError(`Claude Cloud ${what} answered ${response.status}`, "unavailable");
     if (!response.ok) throw new HostedCloudError(`Claude Cloud ${what} answered ${response.status}`, "invalid");
-    const parsed = await response.json().catch(() => null) as unknown;
+    const parsed = maxBytes === undefined ? await response.json().catch(() => null) as unknown : await boundedJson(response, maxBytes, "Claude Cloud");
     if (!parsed || typeof parsed !== "object") throw new HostedCloudError("Claude Cloud read returned an unknown shape", "invalid");
     return parsed as Row;
   }
@@ -397,6 +400,28 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
     readDiff: async input => {
       const bound = await boundFinal(input);
       return readExportedDiff(bound.after);
+    },
+    readTranscript: async (input): Promise<CloudTranscriptPage> => {
+      const { sessionId } = sessionOf(input);
+      const auth = await login(input.account);
+      const principal = sha256(JSON.stringify([input.account.home, auth.organization]));
+      if (input.environmentPrincipal && input.environmentPrincipal !== principal) throw new HostedLoginChanged("Claude Cloud");
+      const query = new URLSearchParams({ limit: String(input.limit), sort_order: "desc", ...(input.before ? { cursor: input.before } : {}) });
+      const body = await read(input.account, input.signal, `/v1/code/sessions/${encodeURIComponent(sessionId)}/events?${query}`, "read",
+        { principal, assertCurrent: input.assertCurrent }, TRANSCRIPT_LIMIT_BYTES);
+      input.assertCurrent();
+      if (!Array.isArray(body.data)) throw new HostedCloudError("Claude Cloud events returned an unknown shape", "invalid");
+      const rows = body.data.map(record);
+      const senders = [...new Set(rows.map(row => row.sent_by_account_id).filter((id): id is string => typeof id === "string" && id.length >= 8))];
+      return {
+        entries: rows.flatMap(row => {
+          const sequence = Number(row.sequence_num), payload = record(row.payload);
+          return Number.isFinite(sequence) && typeof payload.type === "string"
+            ? [{ id: String(sequence), at: typeof row.created_at === "string" ? row.created_at : null, payload }] : [];
+        }).sort((left, right) => Number(right.id) - Number(left.id)),
+        before: typeof body.next_cursor === "string" && body.next_cursor ? body.next_cursor : null,
+        scrub: text => withoutSecrets(text, [auth.accessToken, auth.organization, auth.accountUuid, ...senders]),
+      };
     },
   };
 

@@ -1,0 +1,289 @@
+import { accountManager } from "@/lib/accounts/manager";
+import type { AccountContext } from "@/lib/accounts/contracts";
+import { hardenedRedact } from "@/lib/view/compactText";
+import { HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, withoutCredentials } from "./cloudHostedErrors";
+import { cloudEngine, isCloudRuntime, stageExecution, type CloudRuntime, type CloudStageAttempt, type CloudStageClient, type CloudTranscriptEntry, type CloudTranscriptPage } from "./cloudStage";
+import { TRANSCRIPT_BACKOFF_MAX_MS, TRANSCRIPT_REFUSALS, type CloudTranscriptRefusalCode, type CloudTranscriptReply, type CloudTranscriptStep } from "./cloudTranscriptContract";
+import type { Pipeline, PipelineStage, PipelineStageAttempt } from "./types";
+
+/* A cloud stage's steps, read from its provider while somebody has the window
+ * open, and turned into the records the feed already parses for a local
+ * conversation. Nothing here is written: no transcript, no index, no pipeline
+ * record. Every string is redacted before a line is built from it. */
+
+type Row = Record<string, unknown>;
+const record = (value: unknown): Row => value && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
+const text = (value: unknown): string => typeof value === "string" ? value : "";
+
+/** Longer than any text observed: tool output is cut at 30,000 characters and an input part at 120,000 bytes. */
+const TEXT_LIMIT = 200_000;
+const READ_DEADLINE_MS = 30_000;
+const PARALLEL_READS = 2;
+/** Reads that may wait for one of those two; more are refused and asked for again. */
+const WAITING_READS = 32;
+
+/* ── Redaction ──────────────────────────────────────────────────────────── */
+
+const SENSITIVE_KEY = /(?:api.?key|access.?token|refresh.?token|authorization|bearer|secret|password|passwd|\bpwd\b|cookie|^token$|[_-]token$|Token$)/i;
+/** A run nobody reads: an exported diff block, an embedded file. The credential patterns cost time quadratic in its length, so none is left for them. */
+const ENCODED_RUN = /[A-Za-z0-9+/=_.-]{300,}/g;
+/** How long one page may hold the event loop before other requests get a turn. */
+const CONVERT_SLICE_MS = 20;
+const URL_USERINFO = /(\b[a-z][a-z0-9+.-]{0,20}:\/\/[^\s/:@]{0,200}:)[^\s/@]{1,500}@/gi;
+const CREDENTIAL_FLAG = /(--?(?:api-?key|(?:access-|auth-)?token|password|passwd|secret)[ =]+)(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)/gi;
+/** A key block whose end was cut off is still a key. */
+const OPEN_PRIVATE_KEY = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*$/;
+
+export type Clean = (value: string) => string;
+export function transcriptCleaner(scrub: (text: string) => string): Clean {
+  return value => {
+    if (!value) return value;
+    if (/^data:image\//i.test(value)) return "[image]";
+    const clean = hardenedRedact(withoutCredentials(scrub(value)
+      .replace(ENCODED_RUN, run => `[${run.length} encoded characters]`)
+      .replace(URL_USERINFO, "$1[redacted]@")
+      .replace(CREDENTIAL_FLAG, "$1[redacted]"))).replace(OPEN_PRIVATE_KEY, "[redacted]");
+    return clean.length > TEXT_LIMIT ? `${clean.slice(0, TEXT_LIMIT)}\n[…]` : clean;
+  };
+}
+
+const isPicture = (value: Row) => /image/i.test(text(value.type)) && ["data", "source", "url", "image_url", "imageUrl"].some(key => value[key] !== undefined);
+
+/** Plain values only, every string and key cleaned, pictures replaced by a word. */
+function cleanValue(value: unknown, clean: Clean, key = "", depth = 0): unknown {
+  if (typeof value === "string") return SENSITIVE_KEY.test(key) && value ? "[redacted]" : clean(value);
+  if (value === null || typeof value === "number" || typeof value === "boolean") return value;
+  if (depth > 12) return "[…]";
+  if (Array.isArray(value)) return value.map(item => cleanValue(item, clean, key, depth + 1));
+  if (!value || typeof value !== "object") return undefined;
+  if (isPicture(value as Row)) return { type: "text", text: "[image]" };
+  return Object.fromEntries(Object.entries(value).map(([name, item]) => [clean(name), cleanValue(item, clean, name, depth + 1)]));
+}
+
+/* ── Claude: session events to transcript records ───────────────────────── */
+
+const claudeRow = (at: string | null, fields: Row) => JSON.stringify({ ...fields, ...(at ? { timestamp: at } : {}) });
+/** `isMeta` is what a local transcript marks harness text with: a system row, never the operator's bubble. */
+const claudeSystem = (at: string | null, id: string, value: string) => claudeRow(at, { type: "user", isMeta: true, uuid: id, message: { role: "user", content: value } });
+
+function claudeResultContent(block: Row, result: unknown, clean: Clean): string {
+  const content = block.content;
+  const shown = typeof content === "string" ? content
+    : Array.isArray(content) ? content.map(part => isPicture(record(part)) || record(part).type === "image" ? "[image]" : text(record(part).text)).filter(Boolean).join("\n") : "";
+  if (shown) return clean(shown);
+  if (typeof result === "string") return clean(result);
+  const { stdout, stderr } = record(result);
+  return clean([text(stdout), text(stderr)].filter(Boolean).join("\n"));
+}
+
+export function claudeTranscriptStep(entry: CloudTranscriptEntry, clean: Clean): CloudTranscriptStep {
+  const { payload, at } = entry, id = entry.id, message = record(payload.message);
+  const step = (lines: string[], kind: CloudTranscriptStep["kind"] = "step"): CloudTranscriptStep => ({ id, kind, lines });
+  // A subagent's own steps belong to another conversation; its call and result stay.
+  if (typeof payload.parent_tool_use_id === "string" && payload.parent_tool_use_id) return step([]);
+  if (payload.type === "user") {
+    const content = typeof message.content === "string" ? [{ type: "text", text: message.content }] : Array.isArray(message.content) ? message.content.map(record) : [];
+    const results = content.filter(block => block.type === "tool_result");
+    const words = content.filter(block => block.type === "text").map(block => text(block.text)).filter(Boolean).join("\n");
+    const lines = results.length ? [claudeRow(at, { type: "user", uuid: `event-${id}`, message: { role: "user", content: results.map(block => ({
+      type: "tool_result", tool_use_id: clean(text(block.tool_use_id)), is_error: block.is_error === true,
+      content: claudeResultContent(block, results.length === 1 ? payload.tool_use_result : undefined, clean) })) } })] : [];
+    if (words) lines.push(claudeSystem(at, `event-${id}`, clean(words)));
+    return step(lines, results.length ? "step" : "input");
+  }
+  if (payload.type === "assistant") {
+    const blocks = (Array.isArray(message.content) ? message.content.map(record) : []).flatMap((block): Row[] =>
+      block.type === "text" ? [{ type: "text", text: clean(text(block.text)) }]
+        : block.type === "thinking" ? text(block.thinking).trim() ? [{ type: "thinking", thinking: clean(text(block.thinking)) }] : []
+          : block.type === "tool_use" ? [{ type: "tool_use", id: clean(text(block.id)), name: clean(text(block.name)), input: cleanValue(block.input ?? {}, clean) }] : []);
+    if (!blocks.length) return step([]);
+    return step([claudeRow(at, { type: "assistant", uuid: `event-${id}`, message: { role: "assistant", content: blocks,
+      ...(typeof message.id === "string" ? { id: clean(message.id) } : {}), ...(typeof message.model === "string" ? { model: clean(message.model) } : {}) } })]);
+  }
+  if (payload.type === "system" && payload.subtype === "compact_boundary") {
+    const meta = record(payload.compact_metadata ?? payload.compactMetadata), before = meta.pre_tokens ?? meta.preTokens;
+    return step([claudeRow(at, { type: "system", subtype: "compact_boundary", compactMetadata: {
+      ...(typeof meta.trigger === "string" ? { trigger: clean(meta.trigger) } : {}), ...(typeof before === "number" ? { preTokens: before } : {}) } })]);
+  }
+  if (payload.type === "result" && (payload.is_error === true || payload.subtype !== undefined && payload.subtype !== "success")) {
+    return step([claudeSystem(at, `event-${id}`, clean([text(payload.subtype), text(payload.result)].filter(Boolean).join(": ") || "error"))]);
+  }
+  return step([]);
+}
+
+/* ── Codex: thread items to rollout records ─────────────────────────────── */
+
+const milliseconds = (value: string | null | undefined) => value ? Date.parse(value) : undefined;
+
+export function codexTranscriptStep(entry: CloudTranscriptEntry, clean: Clean): CloudTranscriptStep {
+  const { at, endedAt, payload: item } = entry, id = clean(entry.id), kind = text(item.type).replace(/[_-]/g, "").toLowerCase();
+  const line = (type: string, payload: Row) => JSON.stringify({ ...(at ? { timestamp: at } : {}), type, payload });
+  const lifecycle = (value: Row): CloudTranscriptStep => ({ id, kind: "step", lines: [line("event_msg", { type: "item_completed", item: { ...value, id },
+    ...(at ? { started_at_ms: milliseconds(at) } : {}), ...(endedAt ? { completed_at_ms: milliseconds(endedAt) } : {}) })] });
+  if (kind === "usermessage") {
+    const words = (Array.isArray(item.content) ? item.content.map(record) : []).map(part => text(part.text) || (/image/i.test(text(part.type)) ? "[image]" : "")).filter(Boolean).join("\n");
+    return { id, kind: "input", lines: words ? [line("response_item", { type: "message", role: "system", content: [{ type: "input_text", text: clean(words) }] })] : [] };
+  }
+  if (kind === "commandexecution") {
+    // One string, so a flag and its value are redacted together.
+    const argv = Array.isArray(item.command) ? item.command.map(text) : null;
+    const command = argv ? argv.length === 3 && /(?:^|\/)(?:ba|z|da)?sh$/.test(argv[0]!) && /^-[a-z]*c$/.test(argv[1]!) ? argv[2]! : argv.join(" ") : text(item.command);
+    return lifecycle({ ...cleanValue(item, clean) as Row, command: clean(command) });
+  }
+  // Both name a file of the cloud machine; the feed would look for it on this one.
+  if (kind === "imageview" || kind === "imagegeneration") {
+    const words = text(item.path) || text(item.revisedPrompt);
+    return lifecycle({ type: "dynamicToolCall", tool: kind === "imageview" ? "imageView" : "imageGeneration", status: clean(text(item.status) || "completed"),
+      arguments: words ? { [kind === "imageview" ? "path" : "prompt"]: clean(words) } : {}, contentItems: [{ type: "inputText", text: "[image]" }] });
+  }
+  return lifecycle(cleanValue(item, clean) as Row);
+}
+
+export async function transcriptSteps(runtime: CloudRuntime, page: CloudTranscriptPage): Promise<CloudTranscriptStep[]> {
+  const clean = transcriptCleaner(page.scrub), convert = runtime === "claude-cloud" ? claudeTranscriptStep : codexTranscriptStep;
+  const steps: CloudTranscriptStep[] = [];
+  let since = performance.now();
+  for (const entry of page.entries) {
+    steps.push(convert(entry, clean));
+    if (performance.now() - since > CONVERT_SLICE_MS) { await new Promise(resolve => setImmediate(resolve)); since = performance.now(); }
+  }
+  return steps.reverse();
+}
+
+/* ── The read ───────────────────────────────────────────────────────────── */
+
+export class CloudTranscriptRefusal extends Error {
+  constructor(readonly code: CloudTranscriptRefusalCode, readonly retryAfterMs?: number) { super(TRANSCRIPT_REFUSALS[code].error); }
+}
+
+export type CloudTranscriptRequest = { pipelineId: string; stageId: string; attempt: number; before: string | null; limit: number; signal: AbortSignal };
+export type CloudTranscriptPorts = {
+  pipeline: (id: string) => Pipeline | null | Promise<Pipeline | null>;
+  client: (runtime: CloudRuntime) => CloudStageClient | Promise<CloudStageClient>;
+  account: (pipeline: Pipeline, runtime: CloudRuntime, attempt: PipelineStageAttempt, cloud: CloudStageAttempt) => AccountContext | null;
+  now: () => number;
+};
+
+/** The subscription that submitted the task, while this project may still use it. */
+function submittingAccount(pipeline: Pipeline, runtime: CloudRuntime, attempt: PipelineStageAttempt, cloud: CloudStageAttempt): AccountContext | null {
+  const requestedId = cloud.accountId ?? attempt.accountId;
+  if (!requestedId) return null;
+  const resolution = accountManager.resolveProjectSpawn(cloudEngine(runtime), { project: pipeline.project, requestedId, model: attempt.effectiveRole.model, requireCapacity: false });
+  return resolution.kind === "available" && resolution.account.accountId === requestedId ? resolution.account : null;
+}
+
+const productionPorts: CloudTranscriptPorts = {
+  pipeline: async id => (await import("./store")).findPipelineRecord(id),
+  client: async runtime => runtime === "claude-cloud" ? (await import("./cloudClaudeClient")).claudeCloudStageClient : (await import("./cloudHostedClient")).hostedCloudStageClient,
+  account: submittingAccount,
+  now: () => Date.now(),
+};
+
+/** Whether the provider may still add steps, by the engine's own last observation. */
+function turnRunning(pipeline: Pipeline, attempt: PipelineStageAttempt, cloud: CloudStageAttempt): boolean {
+  return cloud.phase === "polling" && !pipeline.closedAt && !attempt.historical && !attempt.completedAt
+    && !cloud.save?.completed && (cloud.observed?.state ?? "pending") === "pending";
+}
+
+function findAttempt(pipeline: Pipeline | null, stageId: string, n: number): { stage: PipelineStage; attempt: PipelineStageAttempt; cloud: CloudStageAttempt; runtime: CloudRuntime } {
+  const stage = pipeline?.stages.find(candidate => candidate.id === stageId);
+  const attempt = pipeline?.runs.find(run => run.stageId === stageId)?.attempts.find(candidate => candidate.n === n);
+  const cloud = attempt?.cloud;
+  if (!stage || !attempt || !cloud?.taskId || !cloud.thread || stageExecution(stage, attempt).executionRuntime !== "cloud") throw new CloudTranscriptRefusal("not_found");
+  const declared = attempt.definition?.runtime ?? stage.runtime;
+  return { stage, attempt, cloud, runtime: isCloudRuntime(declared) ? declared : "codex-cloud" };
+}
+
+type SharedRead = { result: Promise<Omit<CloudTranscriptReply, "live">>; abort: AbortController; readers: number };
+
+/** One reader per process: its two slots and its 429 waits belong to the accounts, whoever has a window open. */
+export function createCloudTranscriptReader(overrides: Partial<CloudTranscriptPorts> = {}) {
+  const ports = { ...productionPorts, ...overrides };
+  const shared = new Map<string, SharedRead>();
+  /** Account to the time its 429 allows the next read. Entries leave when they expire. */
+  const resting = new Map<string, number>();
+  const waiting: (() => void)[] = [];
+  let active = 0;
+
+  const rest = (account: string) => {
+    for (const [key, until] of resting) if (until <= ports.now()) resting.delete(key);
+    const until = resting.get(account);
+    if (until !== undefined) throw new CloudTranscriptRefusal("rate_limited", until - ports.now());
+  };
+  async function slot<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+    if (active >= PARALLEL_READS) {
+      if (waiting.length >= WAITING_READS) throw new CloudTranscriptRefusal("unavailable");
+      await new Promise<void>((resolve, reject) => {
+        const go = () => { signal.removeEventListener("abort", stop); resolve(); };
+        const stop = () => { const at = waiting.indexOf(go); if (at >= 0) waiting.splice(at, 1); reject(new CloudTranscriptRefusal("unavailable")); };
+        waiting.push(go);
+        signal.addEventListener("abort", stop, { once: true });
+        if (signal.aborted) stop();
+      });
+    } else active++;
+    // A finished read hands its slot straight to the next one waiting.
+    try { return await run(); } finally { const next = waiting.shift(); if (next) next(); else active--; }
+  }
+
+  async function fetchPage(request: CloudTranscriptRequest, account: AccountContext, runtime: CloudRuntime, cloud: CloudStageAttempt, assertCurrent: () => void, signal: AbortSignal): Promise<CloudTranscriptPage> {
+    const client = await ports.client(runtime);
+    if (!client.readTranscript) throw new CloudTranscriptRefusal("not_found");
+    const key = `${account.engine}:${account.accountId}`;
+    return slot(signal, async () => {
+      for (let limit = request.limit; ; limit = Math.max(1, Math.floor(limit / 4))) {
+        rest(key);
+        try {
+          return await client.readTranscript!({ taskId: cloud.taskId!, thread: structuredClone(cloud.thread!), environmentId: cloud.environmentId, branch: cloud.branch, headSha: cloud.headSha,
+            ...(cloud.environmentPrincipal ? { environmentPrincipal: cloud.environmentPrincipal } : {}), account, assertCurrent,
+            signal: AbortSignal.any([signal, AbortSignal.timeout(READ_DEADLINE_MS)]), before: request.before, limit });
+        } catch (error) {
+          if (error instanceof HostedRateLimit) {
+            const wait = error.retryAfterMs ?? TRANSCRIPT_BACKOFF_MAX_MS;
+            resting.set(key, ports.now() + wait);
+            throw new CloudTranscriptRefusal("rate_limited", wait);
+          }
+          if (error instanceof HostedLoginChanged) throw new CloudTranscriptRefusal("login_changed");
+          // Embedded pictures can push a page past the byte limit; fewer steps then fit.
+          if (error instanceof HostedReplyTooLarge && limit > 1 && !signal.aborted) continue;
+          throw error;
+        }
+      }
+    });
+  }
+
+  return async function readCloudTranscript(request: CloudTranscriptRequest): Promise<CloudTranscriptReply> {
+    const pipeline = await ports.pipeline(request.pipelineId);
+    const { attempt, cloud, runtime } = findAttempt(pipeline, request.stageId, request.attempt);
+    // Judged before the read: a turn that had ended by now has no step this page can miss.
+    const live = turnRunning(pipeline!, attempt, cloud);
+    const account = ports.account(pipeline!, runtime, attempt, cloud);
+    if (!account) throw new CloudTranscriptRefusal("account_unavailable");
+    const assertCurrent = () => {
+      const current = ports.account(pipeline!, runtime, attempt, cloud);
+      if (current?.accountId !== account.accountId || current.home !== account.home) throw new CloudTranscriptRefusal("account_unavailable");
+    };
+    const key = JSON.stringify([pipeline!.id, request.stageId, attempt.n, cloud.taskId, request.before, request.limit]);
+    let read = shared.get(key);
+    if (!read) {
+      const abort = new AbortController();
+      const started: SharedRead = { abort, readers: 0, result: fetchPage(request, account, runtime, cloud, assertCurrent, abort.signal)
+        .then(async page => ({ steps: await transcriptSteps(runtime, page), before: page.before === request.before ? null : page.before }))
+        .finally(() => { if (shared.get(key) === started) shared.delete(key); }) };
+      started.result.catch(() => { /* Every reader below handles it; none may be left. */ });
+      shared.set(key, read = started);
+    }
+    const joined = read;
+    joined.readers++;
+    // The provider read stops when the last window that asked for it is gone.
+    const leave = () => { if (--joined.readers === 0) { joined.abort.abort(); if (shared.get(key) === joined) shared.delete(key); } };
+    request.signal.addEventListener("abort", leave, { once: true });
+    if (request.signal.aborted) leave();
+    try {
+      return { ...await joined.result, live };
+    } catch (error) {
+      throw error instanceof CloudTranscriptRefusal ? error : new CloudTranscriptRefusal("unavailable");
+    } finally { request.signal.removeEventListener("abort", leave); }
+  };
+}
+
+export const readCloudTranscript = createCloudTranscriptReader();

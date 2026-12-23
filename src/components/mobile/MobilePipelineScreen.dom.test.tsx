@@ -676,6 +676,10 @@ test("a stage that ran in the cloud opens its stored cloud task from its pane, i
     expect(link.getAttribute("href")).toBe(taskUrl);
     expect(link.textContent).toBe(translate(lang, "pipelineStage.openCloudTask"));
     expect(q(host, "[data-open-conversation]")).toBeNull();
+    /* A task the provider bound to no session has nothing to read here. */
+    expect(q(host, "[data-open-cloud-conversation]")).toBeNull();
+    const bound = mount(<MobilePipelineScreen pipeline={cloudPipeline({ phase: "completed", taskId: "task_abc123", taskUrl, thread: { threadId: "task_abc123", turnId: "turn_1" } })} files={[]} now={NOW} onOpenConversation={() => {}} />);
+    expect(qa(bound, "[data-open-cloud-conversation], [data-open-cloud]").map((control) => control.textContent)).toEqual([translate(lang, "kanban.past.open"), translate(lang, "pipelineStage.openCloudTask")]);
     const bare = mount(<MobilePipelineScreen pipeline={cloudPipeline({ phase: "failed", taskId: null, taskUrl: null, error: "refused", submissionUnresolved: false })} files={[]} now={NOW} onOpenConversation={() => {}} />);
     expect(q(bare, "[data-open-cloud]")).toBeNull();
   }

@@ -14,7 +14,8 @@ import { useLocale } from "@/lib/i18n";
 import type { Pipeline, PipelineAttemptState, PipelineStage, PipelineStageAttempt } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
 import { roleNameById } from "@/components/builderCopy";
-import { stageAgentRowModel, stageCloudTaskUrl, type StageChipState } from "@/components/pipelines/pipelineModel";
+import { CloudStageConversation } from "@/components/pipelines/CloudStageConversation";
+import { stageAgentRowModel, stageCloudConversation, stageCloudTaskUrl, type StageChipState } from "@/components/pipelines/pipelineModel";
 
 import type { KanbanPipeline } from "./kanbanModel";
 import { ChevronRight, CloseGlyph, MoreGlyph, svgProps } from "./kanbanGlyphs";
@@ -513,6 +514,10 @@ function StagePane(props: Parameters<typeof StagesSheet>[0] & {
   const latest = attempts.at(-1) ?? null;
   const agent = stageAgentRowModel(pipeline, stage.id);
   const cloudUrl = stageCloudTaskUrl(pipeline, stage.id);
+  const cloudConversation = shown ? stageCloudConversation(pipeline, stage.id, shown.n) : null;
+  /* The attempt whose cloud conversation is open; it stays open when the pane moves to another attempt. */
+  const [cloudOpen, setCloudOpen] = useState<number | null>(null);
+  const openedCloud = cloudOpen === null ? null : stageCloudConversation(pipeline, stage.id, cloudOpen);
   const state: StageChipState = shown && shown !== latest ? chipState(shown.state) : view?.state ?? "pending";
   /* An earlier attempt the pane shows is history: its glyph holds still. */
   const motion = shown && shown !== latest ? "still" : view?.motion;
@@ -673,6 +678,10 @@ function StagePane(props: Parameters<typeof StagesSheet>[0] & {
           </div>
         </div>
       ) : null}
+      {cloudConversation ? (
+        <button type="button" className="btn quiet" data-open-cloud-conversation={stage.id} aria-label={t("pipelineStage.openCloudConversationAria", { stage: name })} onClick={() => setCloudOpen(cloudConversation.attempt)}>{t("kanban.past.open")}</button>
+      ) : null}
+      {openedCloud ? <CloudStageConversation conversation={openedCloud} stageName={name} onClose={() => setCloudOpen(null)} /> : null}
       {agent.target ? (
         <button type="button" className="btn quiet" data-open-conversation={stage.id} onClick={() => {
           props.onClose();

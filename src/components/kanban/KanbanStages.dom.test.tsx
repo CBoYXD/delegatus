@@ -1317,6 +1317,30 @@ test("a cloud stage's pane opens its stored cloud task through the conversation 
   expect(local.querySelector("[data-open-cloud]")).toBeNull();
 });
 
+test("the conversation of the cloud attempt the pane shows opens over the sheet, and Escape closes only it", async () => {
+  const p = searchPipeline();
+  const run = p.runs.find((entry) => entry.stageId === "verify")!;
+  const cloud = { phase: "completed", taskId: "cse_1", taskUrl: "https://claude.ai/code/session_1", thread: { threadId: "cse_1", turnId: "t" } };
+  run.attempts = [1, 2].map((n) => ({ ...run.attempts.at(-1)!, n, state: n === 1 ? "failed" : "passed", conversationId: null, agentPath: null, definition: { runtime: "claude-cloud" }, cloud })) as unknown as typeof run.attempts;
+  const { host } = mount(p);
+  await tick();
+  click(card(host).querySelector("[data-open-stages]"));
+  await tick();
+  const controls = () => [...pane(host, "verify")!.querySelectorAll<HTMLElement>("[data-open-cloud-conversation], [data-open-cloud]")];
+  expect(controls().map((control) => control.textContent)).toEqual(["Open conversation", "Open cloud task"]);
+  click(pane(host, "verify")!.querySelector('[data-attempt="1"]'));
+  await tick();
+  click(controls()[0]!);
+  await tick();
+  const window = document.querySelector<HTMLElement>("[data-cloud-conversation]")!;
+  expect(window.querySelector("[data-cloud-conversation-status]")!.textContent).toContain("attempt 1");
+  expect(host.contains(window)).toBe(false);
+  flushSync(() => { window.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as unknown as Event); });
+  await tick();
+  expect(document.querySelector("[data-cloud-conversation]")).toBeNull();
+  expect(sheet(host)).not.toBeNull();
+});
+
 test("stage memory follows the displayed attempt and stays absent for legacy attempts", async () => {
   const pipeline = searchPipeline();
   const attempts = pipeline.runs.find(run => run.stageId === "verify")!.attempts;

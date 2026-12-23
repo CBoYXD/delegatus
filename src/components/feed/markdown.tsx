@@ -11,7 +11,7 @@ import { openArtifactPreview } from "@/components/preview/previewBus";
 import { resolveLink, resolveRelative, type FileLinkTarget } from "@/lib/artifact/linkTarget";
 
 import { CopyButton, copyText } from "./CopyButton";
-import { useFileGrant } from "./fileGrant";
+import { LocalFilesContext, useFileGrant } from "./fileGrant";
 import { useHighlighted } from "./highlight";
 import { Lightbox } from "./Lightbox";
 import { ACTION_ANCHOR, ACTION_GUTTER, MESSAGE_ACTION } from "./actionStyles";
@@ -167,6 +167,7 @@ function FileAnchor({ spelled, target, title, label }: { spelled: string; target
 function Anchor({ href: raw, label }: { href: string; label: string }) {
   const scope = useContext(MdDocumentContext);
   const sourceCwd = useContext(MdMessageSourceContext);
+  const localFiles = useContext(LocalFilesContext);
   const href = raw.replace(/\\([()])/g, "$1");
   if (scope && href.startsWith("#") && !/^#[acfp]=/.test(href)) {
     return (
@@ -193,6 +194,11 @@ function Anchor({ href: raw, label }: { href: string; label: string }) {
      viewer URL or bare hash, `#f=` naming a transcript or any other file, an
      encoded or literal anchor, `:line` suffixes, file:// and plain paths. */
   const target = direct ?? (relative ? resolveLink(relative) : null);
+  const external = /^https?:\/\//.test(href);
+  const opensFile = target?.kind === "file" || target?.kind === "viewer" && target.hash.startsWith("#f=");
+  if (!localFiles && (opensFile || !target && !external)) {
+    return <span title={href} data-foreign-path="">{label}</span>;
+  }
   if (target?.kind === "file") {
     return <FileAnchor spelled={relative ?? href} target={target} title={href} label={label} />;
   }
@@ -204,7 +210,6 @@ function Anchor({ href: raw, label }: { href: string; label: string }) {
       </a>
     );
   }
-  const external = /^https?:\/\//.test(href);
   return (
     <a
       href={href}
@@ -260,6 +265,8 @@ function MdImage({ alt, src, at }: { alt: string; src: string; at?: number }) {
   /* A failure belongs to the address that failed: the same picture asked
      for a task that shows it loads again. */
   const [failedFor, setFailedFor] = useState<string | null>(null);
+  const localFiles = useContext(LocalFilesContext);
+  if (!localFiles) return <span title={src} data-foreign-path="">[{alt || src}]</span>;
   if (failedFor === resolved) return <MissingPicture alt={alt} src={src} />;
   return (
     <>

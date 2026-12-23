@@ -15,7 +15,7 @@ afterAll(() => { for (const name of Object.keys(process.env)) if (!(name in save
 
 const { claudeCliSender, createClaudeCloudStageClient, sameClaudeModel } = await import("./cloudClaudeClient");
 const { CloudSubmissionNotStartedError } = await import("./cloudHostedClient");
-const { HostedCloudError } = await import("./cloudHostedErrors");
+const { HostedCloudError, HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge } = await import("./cloudHostedErrors");
 const { fakeClaudeCloud, sessionShellEnvironment } = await import("./claudeCloud.fixture");
 const { setClaudeCloudTasks } = await import("@/lib/projects/settings");
 
@@ -769,4 +769,62 @@ test("a changed prompt cannot replay an already delivered input digest", async (
   expect(result.state).toBe("unknown");
   expect(fake.runCalls()).toBe(0);
   expect(fake.sent).toHaveLength(0);
+});
+
+/* ── The conversation window's read ── */
+
+const principalOf = (organization = "org-fixture") => createHash("sha256").update(JSON.stringify([account.home, organization])).digest("hex");
+const openSession = (fake: ReturnType<typeof provider>, count: number) => { fake.open(fake.sessionId, "saved prompt"); for (let index = 1; index <= count; index++) fake.assistant(fake.sessionId, [{ type: "text", text: `step ${index}` }]); };
+const reading = (fake: ReturnType<typeof provider>, overrides: Record<string, unknown> = {}) => ({ ...access({ taskId: fake.sessionId, thread: { threadId: fake.sessionId, turnId: "token" } }), environmentPrincipal: principalOf(), before: null, limit: 5, ...overrides });
+
+test("a transcript read is one page, newest first, and its continuation reaches the session's start", async () => {
+  const fake = provider(), client = createClaudeCloudStageClient(fake.dependencies);
+  openSession(fake, 9);
+  const seen: string[] = [];
+  let before: string | null = null, pages = 0;
+  do {
+    const page = await client.readTranscript!(reading(fake, { before }));
+    seen.push(...page.entries.map(entry => entry.id)); before = page.before; pages++;
+  } while (before);
+  expect(seen).toEqual(["12", "11", "10", "9", "8", "7", "6", "5", "4", "3", "2", "1"]);
+  expect(pages).toBe(3);
+  expect(fake.calls).toHaveLength(3);
+  expect(fake.calls.every(call => call.method === "GET" && call.path.startsWith(`/v1/code/sessions/${fake.sessionId}/events?limit=5&sort_order=desc`))).toBe(true);
+});
+
+test("a transcript read under another organization's login is refused before the session is asked", async () => {
+  const fake = provider(), client = createClaudeCloudStageClient(fake.dependencies);
+  openSession(fake, 1);
+  await expect(client.readTranscript!(reading(fake, { environmentPrincipal: principalOf("org-other") }))).rejects.toBeInstanceOf(HostedLoginChanged);
+  expect(fake.calls).toHaveLength(0);
+});
+
+test.each([[{ "retry-after": "12" }, 12_000], [{}, null]] as const)("a transcript 429 names its wait: %o", async (headers, wait) => {
+  const fake = provider(), client = createClaudeCloudStageClient({ ...fake.dependencies, fetch: (async () => new Response("{}", { status: 429, headers })) as unknown as typeof fetch });
+  const error = await client.readTranscript!(reading(fake)).catch(error => error);
+  expect(error).toBeInstanceOf(HostedRateLimit);
+  expect(error.retryAfterMs).toBe(wait);
+  // The engine's own polling reads the same answer exactly as before.
+  const polled = await client.poll(reading(fake)).catch(error => error);
+  expect({ message: polled.message, category: polled.category }).toEqual({ message: "Claude Cloud read answered 429", category: "unavailable" });
+});
+
+test("a transcript reply past its byte limit is refused by its declared length and by what arrives", async () => {
+  for (const declared of [true, false]) {
+    let pulled = 0;
+    const body = new ReadableStream<Uint8Array>({ pull(stream) { pulled++; stream.enqueue(new Uint8Array(1024 * 1024)); } });
+    const fake = provider(), client = createClaudeCloudStageClient({ ...fake.dependencies,
+      fetch: (async () => new Response(body, { headers: declared ? { "content-length": String(17 * 1024 * 1024) } : {} })) as unknown as typeof fetch });
+    await expect(client.readTranscript!(reading(fake))).rejects.toBeInstanceOf(HostedReplyTooLarge);
+    expect(pulled).toBeLessThan(declared ? 3 : 20);
+  }
+});
+
+test("a transcript page removes the login's token, organization and account ids from any text", async () => {
+  const fake = provider(), accessToken = ["login", "value", "fixture"].join("-");
+  const client = createClaudeCloudStageClient({ ...fake.dependencies, readLogin: async () => ({ accessToken, organization: "org-fixture", expiresAt: 0, accountUuid: "account-uuid-fixture" }),
+    fetch: (async () => Response.json({ data: [{ sequence_num: "1", created_at: "2026-11-01T00:00:00Z", sent_by_account_id: "sender-fixture", payload: { type: "assistant" } }], next_cursor: null })) as unknown as typeof fetch });
+  const page = await client.readTranscript!(reading(fake));
+  expect(page.entries).toEqual([{ id: "1", at: "2026-11-01T00:00:00Z", payload: { type: "assistant" } }]);
+  expect(page.scrub(`${accessToken} org-fixture account-uuid-fixture sender-fixture kept`)).toBe("[redacted] [redacted] [redacted] [redacted] kept");
 });

@@ -8,6 +8,7 @@ import { createPortal } from "react-dom";
 
 import { ArrowDown, ChevronUp, Sparkle } from "@/components/icons";
 import { useIsMobile } from "@/hooks/useIsMobile";
+import type { LogTailState } from "@/hooks/useLogTail";
 import { useRuntimeSessionForConversation } from "@/hooks/useRuntime";
 import { useToolActivityCues } from "@/hooks/useToolActivityCues";
 import { registerLiveFeed } from "@/lib/chime";
@@ -66,7 +67,7 @@ import { createFeedSession, rawUserTextFor, type FeedSession, type FeedSnapshot 
 import { claimFeedSession, releaseFeedSession, takeFeedSession } from "./feed/sessionPool";
 import { FeedItem, resolveDeliveredItem } from "./feed/FeedItem";
 import { MdMessageSourceContext, StreamingMd } from "./feed/markdown";
-import { FileGrantContext, useConversationFileGrant } from "./feed/fileGrant";
+import { FileGrantContext, LocalFilesContext, useConversationFileGrant } from "./feed/fileGrant";
 import { READING_MEASURE } from "./feed/measure";
 import { heldMandateFor, heldMandateMatches, holdMandate } from "./conversation/heldMandate";
 import { useConversationGallery } from "./feed/imageGallery";
@@ -391,6 +392,11 @@ interface Props {
       While the pane's composer is on screen the navigator draws in the
       composer's own bottom row instead, and the slot stays empty. */
   stepsMount?: HTMLElement | null;
+  /** The lines to draw, for a conversation that is no file of this machine (a
+      cloud stage's). `file` then only describes it: no file is tailed, no
+      authorship, runtime session or deputy is looked up for it, and no path in
+      it opens a file here. */
+  tail?: LogTailState;
 }
 
 /* The band at the feed's foot that fades out while the way back floats over
@@ -398,7 +404,7 @@ interface Props {
 export const JUMP_FADE_PX = 44;
 const JUMP_FADE = `linear-gradient(to bottom, #000 calc(100% - ${JUMP_FADE_PX}px), transparent)`;
 
-export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, setFollow, compact = false, readOnly = false, sendBlockedReason = null, onLaunchRetry, deputies: deputiesProp, stepsMount = null }: Props) {
+export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, setFollow, compact = false, readOnly = false, sendBlockedReason = null, onLaunchRetry, deputies: deputiesProp, stepsMount = null, tail: suppliedTail }: Props) {
   /* Mobile v2 §3.4, §6: on the phone the transcript ends at the composer. The
      live-tail pill and the turn status bar below it are both gone — following
      is the feed's default and needs no pill, and elapsed time lives in the
@@ -423,7 +429,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
      flush, and retire the moment their real bubble lands. */
   const outbox = useOutbox(memoryKey ?? "");
   const assistantClaims = useCanonicalAssistantClaims(memoryKey ?? "");
-  const polledDeputies = useSeatDeputies(file?.conversationId ?? null);
+  const polledDeputies = useSeatDeputies(suppliedTail ? null : file?.conversationId ?? null);
   const deputies = deputiesProp ?? polledDeputies;
   /* Launch/delivery facts of the launch that created this conversation, or of
      the launch that is still becoming it (issue #569) — the same chips either
@@ -489,8 +495,8 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
      artifact-only lookup would miss the live host and drop the first deltas; the
      transcript path stays a fallback for subagents that carry no bus id. */
   const runtimeSession = useRuntimeSessionForConversation(
-    file?.conversationId ?? null,
-    file?.path ?? null,
+    suppliedTail ? null : file?.conversationId ?? null,
+    suppliedTail ? null : file?.path ?? null,
   )?.session ?? null;
   const runtimeLiveTurn = runtimeSession?.liveTurn ?? null;
   /* Liveness for the in-flight exemption (issue #674 review): a `streaming`
@@ -524,11 +530,12 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
   const tailPath = tailFile?.path ?? null;
   /* Released reader must never lose lines above the viewport: the tail cap
      applies only while the magnet holds the bottom in view anyway. */
-  const tail = logFeedDependencies().useLogTail(
-    tailFile,
+  const fileTail = logFeedDependencies().useLogTail(
+    suppliedTail ? null : tailFile,
     paused,
     magnet ? (compact ? TAIL_CAP : FOCUS_CAP) : 0,
   );
+  const tail = suppliedTail ?? fileTail;
   const scroller = useRef<HTMLDivElement | null>(null);
   const readerAnchor = useRef<ReaderAnchor | null>(null);
   /* Where the feed's own anchor write left the scroll offset. The first scroll
@@ -916,7 +923,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     [outbox],
   );
   const provenanceLookup = useDeliveredMessageProvenance(
-    file?.engine === "claude" || file?.engine === "codex" ? tailPath : null,
+    !suppliedTail && (file?.engine === "claude" || file?.engine === "codex") ? tailPath : null,
     unsplitFeed.items,
     awaitingSubmissions,
   );
@@ -1938,6 +1945,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     <MessageProvenanceProvider value={provenanceLookup}>
     <ImageGalleryProvider value={gallery}>
     <FileGrantContext.Provider value={fileGrant}>
+    <LocalFilesContext.Provider value={!suppliedTail}>
     <MandateConversationContext.Provider value={memoryKey}>
     <div className="flex min-h-0 flex-1 flex-col">
     <AgentMemoryCapNote cap={file?.memoryCap ?? launch?.memoryCap} />
@@ -2332,6 +2340,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     ) : null}
     </div>
     </MandateConversationContext.Provider>
+    </LocalFilesContext.Provider>
     </FileGrantContext.Provider>
     </ImageGalleryProvider>
     </MessageProvenanceProvider>

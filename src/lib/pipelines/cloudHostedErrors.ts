@@ -18,6 +18,29 @@ export class HostedSessionTimeout extends HostedCloudError {
   constructor() { super("Codex Cloud session deadline expired", "invalid"); }
 }
 
+/** The provider asked this account to slow down (429). `category` stays what each
+ * transport already reported, so the engine's own polling reads it as before. */
+export class HostedRateLimit extends HostedCloudError {
+  constructor(message: string, category: HostedCloudFailure, readonly retryAfterMs: number | null) { super(message, category, true); }
+}
+
+/** The account is signed in as somebody else than when the task was submitted. */
+export class HostedLoginChanged extends HostedCloudError {
+  constructor(label: string) { super(`${label} login changed since the task was submitted`, "account-limit", true); }
+}
+
+/** One reply was larger than the transport reads; a smaller page may fit. */
+export class HostedReplyTooLarge extends HostedCloudError {
+  constructor(label: string) { super(`${label} reply exceeded its byte limit`, "unavailable", true); }
+}
+
+/** `Retry-After` as seconds or an HTTP date, kept between one second and an hour. */
+export function retryAfterMs(header: unknown, now: number): number | null {
+  if (typeof header !== "string" || !header.trim()) return null;
+  const wait = /^\d+$/.test(header.trim()) ? Number(header) * 1000 : Date.parse(header) - now;
+  return Number.isFinite(wait) ? Math.min(60 * 60_000, Math.max(1_000, wait)) : null;
+}
+
 /** How a provider refusal reads: a known limit, a proven error in the stage's
  * own configuration, or an unknown cause that proves nothing about the stage. */
 export type HostedRefusalKind = "account-limit" | "cloud-limit" | "configuration" | "unknown";
@@ -37,18 +60,31 @@ export class HostedEnvironmentOffline extends HostedRegistryConnectRefusal {
 }
 
 type Secrets = readonly (string | undefined)[];
-/** Remove the session's own credentials, URLs, header values and quoted
- * credential assignments as well as the shared redactor's token families. */
-export function scrubCloudText(value: string, secrets: Secrets, limit: number): string {
+const AUTHORIZATION_VALUE = /\b(?:Bearer|Basic)\s+[A-Za-z0-9+/._=-]+/gi;
+const CREDENTIAL_ASSIGNMENT = /(["']?[\w.-]*(?:api[_-]?key|token|authorization|cookie|secret|password|passwd|pwd)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;}]+)/gi;
+
+/** Every spelling of the session's own credentials, removed. */
+export function withoutSecrets(value: string, secrets: Secrets): string {
   let clean = value;
   for (const secret of secrets) if (secret) {
     for (const form of new Set([secret, encodeURIComponent(secret), JSON.stringify(secret).slice(1, -1)])) {
       clean = clean.replaceAll(form, "[redacted]");
     }
   }
-  clean = clean.replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9+/._=-]+/gi, "[redacted]")
+  return clean;
+}
+
+/** Authorization values and quoted or bare credential assignments. */
+export function withoutCredentials(value: string): string {
+  return value.replace(AUTHORIZATION_VALUE, "[redacted]").replace(CREDENTIAL_ASSIGNMENT, "$1[redacted]");
+}
+
+/** Remove the session's own credentials, URLs, header values and quoted
+ * credential assignments as well as the shared redactor's token families. */
+export function scrubCloudText(value: string, secrets: Secrets, limit: number): string {
+  const clean = withoutSecrets(value, secrets).replace(AUTHORIZATION_VALUE, "[redacted]")
     .replace(/https?:\/\/[^\s<>"']+/gi, "[redacted-url]")
-    .replace(/(["']?[\w.-]*(?:api[_-]?key|token|authorization|cookie|secret|password|passwd|pwd)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;}]+)/gi, "$1[redacted]");
+    .replace(CREDENTIAL_ASSIGNMENT, "$1[redacted]");
   return redactBounded(clean, limit).replace(/\p{Cc}+/gu, " ").trim();
 }
 
@@ -108,7 +144,8 @@ export function hostedPreparationFailure(exitCode: unknown, stderr: unknown, sec
   return new HostedCloudError(`Codex Cloud lane branch preparation failed (exit ${exit}, category preparation)${tail ? `: ${tail}` : ""}`, "cloud-limit", true);
 }
 
-export function hostedHttpFailure(status: number): HostedCloudError {
+export function hostedHttpFailure(status: number, retryAfter?: unknown): HostedCloudError {
+  if (status === 429) return new HostedRateLimit("Codex Cloud handshake refused", "account-limit", retryAfterMs(retryAfter, Date.now()));
   return new HostedCloudError("Codex Cloud handshake refused",
     [401, 403, 429].includes(status) ? "account-limit"
       : [500, 502, 503, 504].includes(status) ? "unavailable" : "invalid");

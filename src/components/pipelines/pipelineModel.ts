@@ -9,7 +9,7 @@ import type { BoardTask } from "@/lib/tasks/types";
 import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
 import type { FlowEngine } from "@/lib/flows/types";
 import { PIPELINE_DISALLOWED_ROLE_IDS } from "@/lib/pipelines/types";
-import { stageExecution, validCloudTaskReference } from "@/lib/pipelines/cloudStage";
+import { isCloudRuntime, stageExecution, validCloudTaskReference, type CloudRuntime } from "@/lib/pipelines/cloudStage";
 import type {
   CreatePipelineRequest,
   EffectivePipelineRole,
@@ -607,6 +607,36 @@ export function stageCloudTaskUrl(pipeline: Pipeline, stageId: string): string |
   const { taskId, taskUrl } = latest.cloud;
   if (stageExecution(stage, latest).executionRuntime !== "cloud") return null;
   return validCloudTaskReference(taskId, taskUrl) ? taskUrl : null;
+}
+
+/** A cloud attempt the Viewer can read the steps of, for its own window. */
+export interface StageCloudConversation {
+  pipelineId: string;
+  stageId: string;
+  /** The engine's own number of the attempt, which the read names. */
+  attempt: number;
+  /** Where the attempt stands among the stage's own, from 1, and how many there are. */
+  position: number;
+  attempts: number;
+  runtime: CloudRuntime;
+  state: PipelineStageAttempt["state"];
+  /** The provider's own page of the task. */
+  taskUrl: string | null;
+}
+
+/** The conversation of a stage's latest cloud attempt, or of attempt `n`: one
+    that really ran in the cloud and whose task the provider bound to a session. */
+export function stageCloudConversation(pipeline: Pipeline, stageId: string, n?: number): StageCloudConversation | null {
+  const stage = pipeline.stages.find((candidate) => candidate.id === stageId);
+  const own = stageAttempts(pipeline, stageId).filter((attempt) => !attempt.historical);
+  const attempt = n === undefined ? own.at(-1) : own.find((candidate) => candidate.n === n);
+  if (!stage || !attempt?.cloud?.taskId || !attempt.cloud.thread || attemptNavTarget(attempt) || stageExecution(stage, attempt).executionRuntime !== "cloud") return null;
+  const declared = attempt.definition?.runtime ?? stage.runtime;
+  return {
+    pipelineId: pipeline.id, stageId, attempt: attempt.n, position: own.indexOf(attempt) + 1, attempts: own.length,
+    runtime: isCloudRuntime(declared) ? declared : "codex-cloud", state: attempt.state,
+    taskUrl: validCloudTaskReference(attempt.cloud.taskId, attempt.cloud.taskUrl) ? attempt.cloud.taskUrl : null,
+  };
 }
 
 /** Resolve a stage-graph navigation target to the file its card should open.

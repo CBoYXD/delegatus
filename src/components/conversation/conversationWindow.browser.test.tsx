@@ -72,6 +72,137 @@ describe("Claude native admission receipts", () => {
   }, 240_000);
 });
 
+describe("a cloud stage's conversation", () => {
+  /*
+   * The provider's own rows go through the production converter and the route's
+   * reply shape into the production window: the Stages window's button on the
+   * desktop, the lane screen's on the phone. Frames and readings go to
+   * $LLV_EVIDENCE_DIR/cloud-conversation.
+   */
+  const OUT = path.join(process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts"), "cloud-conversation");
+  const OPENED = new Date("2026-11-01T12:00:00Z");
+  const at = (second: number) => new Date(OPENED.getTime() - 240_000 + second * 1000).toISOString();
+  type Row = Record<string, unknown>;
+  const claudeRows = (finished: boolean): Row[] => [
+    { type: "user", message: { role: "user", content: "Input part 1/1\n\nBuild the export of finished lanes. Keep the old column order and add a test for an empty lane." } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "I'll read how lanes are listed today, then add the export beside it." }] } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "c1", name: "Bash", input: { command: "grep -rn \"listLanes\" src/lib", description: "Find the lane list" } }] } },
+    { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: "src/lib/lanes.ts:41:export function listLanes(\nsrc/lib/board.ts:12:import { listLanes } from \"./lanes\"" }] } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "c2", name: "Edit", input: { file_path: "/home/user/project/src/lib/export.ts", old_string: "return rows;", new_string: "return rows.filter((row) => row.finishedAt !== null);" } }] } },
+    { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "c2", content: "The file was updated." }] } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "The export skips lanes that are still open. Next I'm running its test. The rule is in [export.ts](/home/user/project/src/lib/export.ts:18)." }] } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "c3", name: "Bash", input: { command: "bun test src/lib/export.test.ts" } }] } },
+    ...(finished ? [
+      { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "c3", content: "6 pass\n0 fail" }] } },
+      { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "All six tests pass.\n\n- The export keeps the old column order.\n- An empty lane gives a header and no rows." }] } },
+      { type: "result", subtype: "success", is_error: false, result: "" },
+    ] : []),
+  ];
+  const codexRows = (failed: boolean): Row[] => [
+    { type: "userMessage", id: "i0", content: [{ type: "text", text: "Review the export of finished lanes. Report every defect with its file and line." }] },
+    { type: "reasoning", id: "i1", summary: ["Compare the export with the list it replaces"], content: [] },
+    { type: "agentMessage", id: "i2", text: "I'll check the filter first, then the empty lane." },
+    { type: "commandExecution", id: "i3", command: "bun test src/lib/export.test.ts", cwd: "/workspace/project", status: failed ? "failed" : "completed", exitCode: failed ? 1 : 0, durationMs: 4_100, commandActions: [], aggregatedOutput: failed ? "error: Cannot find module './lanes'\n0 pass\n1 fail" : "6 pass\n0 fail" },
+    { type: "agentMessage", id: "i4", text: failed ? "The test cannot load: `src/lib/lanes.ts` is missing from this checkout." : "No defects found. The filter keeps finished lanes only, and the empty lane has a test." },
+  ];
+  const STATES = {
+    running: { runtime: "claude-cloud", attempt: "running", rows: claudeRows(false), live: true, shows: "live" },
+    finished: { runtime: "claude-cloud", attempt: "passed", rows: claudeRows(true), live: false, shows: "ended" },
+    failed: { runtime: "codex-cloud", attempt: "failed", rows: codexRows(true), live: false, shows: "ended" },
+    lagging: { runtime: "claude-cloud", attempt: "running", rows: claudeRows(false), live: true, shows: "rate_limited" },
+    silent: { runtime: "codex-cloud", attempt: "running", rows: codexRows(false).slice(0, 1), live: true, shows: "codex-silent" },
+    refused: { runtime: "claude-cloud", attempt: "running", rows: [], live: true, shows: "login_changed" },
+  } as const;
+  for (const state of Object.keys(STATES) as (keyof typeof STATES)[]) browserTest(`${state} reads on the desktop and the phone, in both languages and themes`, async () => {
+    const { transcriptSteps } = await import("@/lib/pipelines/cloudTranscript");
+    const { runtime, attempt, rows, live, shows } = STATES[state];
+    const entries = (list: readonly Row[]) => list.map((payload, index) => ({ id: typeof payload.id === "string" ? payload.id : String(index + 1), at: at(index * 20), endedAt: at(index * 20 + 4), payload })).reverse();
+    const steps = await transcriptSteps(runtime, { entries: entries(rows), before: null, scrub: (value) => value });
+    const later = state === "running" ? await transcriptSteps(runtime, { entries: entries(claudeRows(true).slice(0, 10)), before: null, scrub: (value) => value }) : steps;
+    const cases = (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).flatMap((theme) => [1280, 390].map((width) => ({ lang, theme, width, name: `${state}-${width}-${lang}-${theme}` }))));
+    const reads = new Map<string, number>();
+    const out = path.join(OUT, state);
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(out, FIXTURE, Object.fromEntries(cases.map(({ name }) => [`/api/pipelines/${name}/transcript`, () => {
+      const read = (reads.get(name) ?? 0) + 1;
+      reads.set(name, read);
+      if (state === "refused") return Response.json({ code: "login_changed" }, { status: 409 });
+      if (state === "lagging" && read > 1) return Response.json({ code: "rate_limited", retryAfterMs: 60_000 }, { status: 429 });
+      return Response.json({ steps: read > 1 ? later : steps, before: null, live });
+    }])));
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {}, failures: string[] = [];
+    const frame = async ({ lang, theme, width, name }: (typeof cases)[number]) => {
+      const phone = width === 390, fail = (what: string) => failures.push(`${name}: ${what}`);
+      const { context, page, pageErrors } = await openFixture(browser, "about:blank", { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 2);
+      // Installed a minute early: a clock that already ticked past its own pause refuses it.
+      await page.clock.install({ time: new Date(OPENED.getTime() - 60_000) });
+      await page.clock.pauseAt(OPENED);
+      await page.goto(`${served.base}?case=cloud-conversation&lang=${lang}&runtime=${runtime}&state=${attempt}&pipeline=${name}`);
+      const asked: string[] = [];
+      page.on("request", (request) => asked.push(new URL(request.url()).pathname));
+      try {
+        const open = page.locator('[data-open-cloud-conversation="build"]');
+        await open.waitFor();
+        if (await open.innerText() !== translate(lang, "kanban.past.open")) fail("the control is not named");
+        await page.clock.runFor(500);
+        if (reads.get(name)) fail("a provider read was made with no window open");
+        await open.click();
+        await page.locator("[data-cloud-conversation]").waitFor();
+        await page.clock.runFor(500);
+        if (state !== "refused") await page.locator("[data-cloud-conversation] [data-feed-key]").first().waitFor();
+        if (state === "running") {
+          const before = await page.locator("[data-cloud-conversation] [data-feed-scroller], [data-cloud-conversation] [data-log-feed-scroller]").innerText();
+          await page.clock.runFor(5_000);
+          await page.getByText("All six tests pass.").waitFor();
+          if (before.includes("All six tests pass.")) fail("the later step was there from the start");
+        }
+        if (state === "lagging") await page.clock.runFor(5_000);
+        await page.locator(`[data-cloud-conversation-state="${shows}"]`).waitFor();
+        await page.clock.runFor(500);
+        const reading = await page.evaluate(() => {
+          const dialog = document.querySelector<HTMLElement>("[data-cloud-conversation]")!, box = dialog.getBoundingClientRect();
+          const text = (selector: string) => dialog.querySelector(selector)?.textContent ?? null;
+          return {
+            status: text("[data-cloud-conversation-status]"), notice: text("[data-cloud-conversation-notice]"), foot: dialog.lastElementChild!.textContent,
+            rows: [...dialog.querySelectorAll("[data-feed-key]")].map((row) => row.getAttribute("data-feed-kind")),
+            controls: [...dialog.querySelectorAll<HTMLElement>("header a, header button")].map((control) => { const own = control.getBoundingClientRect(); return { name: control.getAttribute("aria-label"), width: Math.round(own.width), height: Math.round(own.height) }; }),
+            cut: [...dialog.querySelectorAll<HTMLElement>("[data-cloud-conversation-status], [data-cloud-conversation-notice]")].some((node) => node.scrollWidth > node.clientWidth + 1),
+            overflow: dialog.scrollWidth - dialog.clientWidth, page: document.documentElement.scrollWidth - innerWidth,
+            box: [box.left, box.top, box.right, box.bottom].map(Math.round), view: [innerWidth, innerHeight],
+            fileLinks: dialog.querySelectorAll("[data-file-link], img").length, composers: dialog.querySelectorAll("textarea").length,
+          };
+        });
+        readings[name] = { ...reading, reads: reads.get(name), asked: [...new Set(asked)] };
+        await page.screenshot({ path: path.join(out, `${name}.png`) });
+        if (pageErrors.length) fail(`page errors ${JSON.stringify(pageErrors)}`);
+        if (reading.overflow > 0 || reading.page > 0 || reading.cut) fail(`something is cut or scrolls sideways: ${JSON.stringify([reading.overflow, reading.page, reading.cut])}`);
+        if (reading.box[0]! < 0 || reading.box[1]! < 0 || reading.box[2]! > reading.view[0]! || reading.box[3]! > reading.view[1]!) fail(`the window leaves the screen: ${JSON.stringify(reading.box)}`);
+        if (phone) for (const control of reading.controls) if (control.width < 44 || control.height < 44) fail(`${control.name} is ${control.width}x${control.height}`);
+        if (reading.fileLinks || reading.composers) fail("a cloud path opens here, or there is something to write in");
+        if (reading.rows.includes("user")) fail("the stage's input is drawn as the operator's message");
+        if (state !== "refused" && reading.rows[0] !== "sysmsg") fail(`the conversation starts with ${reading.rows[0]}`);
+        if (reading.foot !== translate(lang, "cloudConversation.notShown")) fail("what is left out is not said");
+        const looked = asked.filter((url) => /^\/api\/(?:log|logs|artifact|image|inbox|structured-user)/.test(url));
+        if (looked.length) fail(`something of this machine was looked up: ${looked.join(", ")}`);
+        await page.keyboard.press("Escape");
+        if (await page.locator("[data-cloud-conversation]").count()) fail("Escape leaves the window open");
+        if (!await open.evaluate((node) => node === document.activeElement)) fail("focus does not come back to the control");
+        const settled = reads.get(name);
+        await page.clock.runFor(120_000);
+        if (reads.get(name) !== settled) fail("reads went on after the window closed");
+      } finally { await context.close(); }
+    };
+    try {
+      for (let index = 0; index < cases.length; index += 4) await Promise.all(cases.slice(index, index + 4).map(frame));
+    } finally {
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
+      await browser.close(); served.stop();
+    }
+    expect(failures).toEqual([]);
+  }, 180_000);
+});
+
 describe("retired orchestrator", () => {
   browserTest("a failed detailed seat read preserves the phone's retired-recipient block", async () => {
     const out = path.resolve(".artifacts/retired-orchestrator");

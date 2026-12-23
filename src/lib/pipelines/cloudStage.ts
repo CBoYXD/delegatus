@@ -149,6 +149,23 @@ export type CloudTaskAccess = {
   assertCurrent: () => void;
 };
 
+/** One read of what a hosted session has recorded, newest first. `before` is the
+ * provider's own continuation, opaque to every caller; null reads the newest. */
+export type CloudTranscriptInput = CloudTaskAccess & {
+  /** The login that submitted the task. A different one is refused before the session is read. */
+  environmentPrincipal?: string;
+  before: string | null;
+  limit: number;
+};
+export type CloudTranscriptEntry = { id: string; at: string | null; endedAt?: string | null; payload: Record<string, unknown> };
+export type CloudTranscriptPage = {
+  /** Newest first, as the provider lists them. */
+  entries: CloudTranscriptEntry[];
+  before: string | null;
+  /** Removes this login's token, organization and account ids; the values stay in the transport. */
+  scrub: (text: string) => string;
+};
+
 /** A transport owns authenticated, abortable I/O and removes credentials from
  * every returned value/error. Hosted permissions are danger-full-access and
  * approvalPolicy never. The Legacy CLI cannot satisfy model fidelity. */
@@ -169,6 +186,9 @@ export interface CloudStageClient {
   prepareEnvironment?(input: import("@/lib/projects/codexCloudEnvironments").PrepareCloudEnvironmentInput): Promise<import("@/lib/projects/codexCloudEnvironments").CloudEnvironmentPreparation>;
   /** Read-only stages never request/apply a diff. */
   readDiff(input: CloudTaskAccess): Promise<string>;
+  /** One page of the session's steps, for a person who has its window open.
+   * It never resumes, steers or runs anything in the session. */
+  readTranscript?(input: CloudTranscriptInput): Promise<CloudTranscriptPage>;
 }
 
 export function validCloudThreadReference(value: unknown): value is CloudThreadReference {
