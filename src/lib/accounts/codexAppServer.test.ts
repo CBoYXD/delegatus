@@ -367,6 +367,21 @@ test("an account total the provider does not send or sends broken is not read as
   }
 });
 
+test("rejects impossible calendar days", async () => {
+  const answer = async (startDate: string) => {
+    const { start } = clientWith((fake, message) => {
+      if (message.method === "initialize") fake.respond(requestId(message), {});
+      if (message.method === "account/usage/read") fake.respond(requestId(message), { summary: {}, dailyUsageBuckets: [{ startDate: "2026-11-30", tokens: 1 }, { startDate, tokens: 2 }] });
+    });
+    const client = await start({ readProtocolVersion: () => "0.178.0" });
+    try { return await client.readDailyUsage(); } finally { client.close(); }
+  };
+  for (const date of ["2026-11-31", "2026-11-32", "2026-02-29", "2026-13-01", "2026-00-10", "2026-11-00"]) {
+    await expect(answer(date)).rejects.toThrow("invalid daily bucket");
+  }
+  await expect(answer("2028-02-29")).resolves.toEqual(new Map([["2026-11-30", 1], ["2028-02-29", 2]]));
+});
+
 test("response ids require exact correlation while unknown and duplicate replies are quarantined", async () => {
   const mismatched = clientWith((fake, message) => {
     if (message.method === "initialize") fake.respond(requestId(message), {});

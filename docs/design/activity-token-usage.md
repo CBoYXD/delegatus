@@ -358,7 +358,9 @@ seat's turns by the author of each turn's opening message is deferred.
     already counted per session and model, for as long as the days that hold
     it (25 months), so only growth is added, filed under the hour the session
     was first counted: a repeat, a restart or a retry that re-attaches adds
-    nothing, and a larger later total replaces the figure. Each session and
+    nothing, and a larger later total replaces the figure. The reads of the
+    final message and the diff that follow the poll pass the newest total they
+    see through the same step, again with no extra request. Each session and
     model is one request, because a session does not report how many responses
     it made. A missing, all-zero or malformed entry counts nothing. The rows
     carry the lane's project, role, pipeline, stage and account, so per-task
@@ -390,13 +392,29 @@ seat's turns by the author of each turn's opening message is deferred.
       work. A negative difference shows nothing.
     - *Which days*: after the day counting began, within the 92 days of hourly
       rows, and read to their end (`activity_hosts.covered_until`). A day with
-      no local row counts the whole total. The current UTC day is marked not
-      final. While transcripts are still being read the card says the figures
+      no local row counts the whole total. A preset (Today, 7 days) counts back
+      from the current UTC date whatever day the page's zone is on; dates picked
+      by hand are read as the UTC dates of the same name. A day is final only
+      when the account was read after that day ended, so the current day never
+      is, and yesterday is not until the first read after midnight UTC. A day
+      the provider sent nothing for is counted as missing on the card, unlike a
+      day it reports as zero; an account with every day missing reads as not
+      counted. While transcripts are still being read the card says the figures
       may be too high.
     - *Accounts*: local tokens whose account is unknown or no longer listed are
       taken off every account's difference, since any of them may have spent
-      them. Two homes whose days, leaving out the two newest, are identical are
-      one login: their local tokens are summed and one row names both.
+      them. Two homes are one login only when their `auth.json` names the same
+      user of the same account: their local tokens are summed and one row names
+      both, also when one of them could not be read. Equal totals join nothing.
+      A login that cannot be named stays apart, and where another account spent
+      tokens here the card says the figures may be too high.
+    - *A login replaced in place*: the held totals and a read under way are
+      dropped at once. `activity/codex-logins.json` keeps, per account key, a
+      digest of the login last seen and when it replaced another, so a restart
+      keeps the boundary. Up to and including that UTC day the home's local
+      tokens may be another login's: they come off every difference, and the new
+      login is not compared. A change made before the first digest was written,
+      or while the Tokens tab was not opened, is seen late or not at all.
     - *Who*: the owner or solo operator, on the view of all projects and
       members with no role or model filter. Nobody else's request reads an
       account.
@@ -404,7 +422,9 @@ seat's turns by the author of each turn's opening message is deferred.
       account limits use, behind the page's 60-second refresh and never in the
       answer's way: a request serves what is held and starts the stale reads.
       A read is kept 10 minutes, a failed one is retried after 5, each ends
-      after 20 seconds, and nothing is stored or logged about an account.
+      after 20 seconds. Nothing about an account is logged, and only the login
+      digest above is stored. A bucket dated on a day that does not exist fails
+      that account's read alone.
       `LLV_ACCOUNT_QUOTA_DISABLED=1` turns it off with the other probes. An
       account that was not read says Codex Cloud is not counted; the others
       keep their figures.
@@ -413,8 +433,8 @@ seat's turns by the author of each turn's opening message is deferred.
       misses cloud work smaller than the threshold on a busy day, days whose
       transcripts were deleted before they were counted make it too high, and
       a re-added account's old local tokens lower the other accounts' figures.
-      Where two homes share a login and one cannot be read, the other's figure
-      includes that home's local work. The first answer after a restart has no
+      Whether the provider totals one user or a whole shared workspace is not
+      known; two users of one workspace are treated as two logins. The first answer after a restart has no
       figure.
 
 ## 5. Aggregation store
@@ -656,7 +676,8 @@ interface ActivityTokensResponse {
   /** §4 rule 12: UTC days; null when no account total was read or the view is narrowed. */
   codexOutside: { from: string; to: string; minShare: number; minTokens: number;
     accounts: Array<{ keys: string[]; names: string[];
-      days: Array<{ date: string; tokens: number; final: boolean }> | null }> } | null;
+      days: Array<{ date: string; tokens: number; final: boolean }> | null;
+      missing: number; ambiguous: boolean }> } | null;
 }
 ```
 

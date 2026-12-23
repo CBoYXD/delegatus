@@ -756,8 +756,8 @@ describe("the Tokens tab", () => {
     const account = (dates: string[], extra: Array<[string, number]> = []) => new Map<string, number>([...dates.map(date => [date, 5e6] as [string, number]), ...extra]);
     const earlier = ["2026-09-10", "2026-09-11", "2026-09-12", "2026-09-13", "2026-09-14", "2026-09-15", "2026-09-16"];
     codexReadings = [
-      { key: "codex:default", name: "Codex · Main", days: account(earlier, [["2026-09-23", 30e6], ["2026-09-24", 2e6]]), stamp: 1 },
-      { key: "codex:work", name: "Codex · Work", days: null, stamp: 1 },
+      { key: "codex:default", name: "Codex · Main", days: account(earlier, [["2026-09-23", 30e6], ["2026-09-24", 2e6]]), login: "main", since: null, readAt: Date.parse("2026-09-23T23:00:00Z"), stamp: 1 },
+      { key: "codex:work", name: "Codex · Work", days: null, login: "work", since: null, readAt: NOW, stamp: 1 },
     ];
     readHostTo(NOW);
     try {
@@ -774,6 +774,9 @@ describe("the Tokens tab", () => {
         const today = card.querySelector('[data-token-outside-day="2026-09-24"]')!;
         expect(today.textContent).toContain(say("activity.tokens.outside.today"));
         expect(today.textContent).toContain(compact(2e6, locale));
+        /* Read before the 23rd ended, so it is no more final than today. */
+        expect(card.querySelector('[data-token-outside-day="2026-09-23"]')!.textContent).toContain(say("activity.tokens.outside.provisional"));
+        expect(card.querySelector("[data-token-outside-missing]")!.textContent).toMatch(locale === "en" ? /^\d+ days have no account total/ : /^\d+ (?:дні|днів) без підсумку/);
         /* 30M by the account, less the 23M counted here whose account is not one of these. */
         expect(card.querySelector('[data-token-outside-day="2026-09-23"]')!.textContent).toContain(compact(7e6, locale));
         expect(card.querySelector("summary")!.textContent).toBe(locale === "en" ? "2 earlier days" : "Ще 2 давніші дні");

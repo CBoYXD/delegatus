@@ -1,6 +1,11 @@
 import { expect, spyOn, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 import { CODEX_USAGE_RETRY_MS, CODEX_USAGE_TTL_MS, createCodexAccountUsage, type CodexUsageDependencies } from "./codexAccountUsage";
+import { codexLogin } from "./codexLogin";
+import { codexOutsideAccounts } from "./codexOutside";
 
 /* The page's read of each account's daily total, over fake app-server clients:
    invented accounts, a clock the test moves and no process. */
@@ -8,6 +13,7 @@ import { CODEX_USAGE_RETRY_MS, CODEX_USAGE_TTL_MS, createCodexAccountUsage, type
 const account = (id: string, over: Partial<ReturnType<CodexUsageDependencies["accounts"]>[number]> = {}) =>
   ({ id, label: `Label ${id}`, home: `/fixture/homes/${id}`, createdAt: 1, authPresent: true, ...over });
 const days = (tokens: number) => new Map([["2026-12-20", tokens]]);
+const memory = () => { let held = {}; return { read: () => structuredClone(held), write: (next: object) => { held = structuredClone(next); } }; };
 type Answer = Map<string, number> | null | Error;
 
 function world(accounts: ReturnType<typeof account>[] = [account("alpha"), account("beta")]) {
@@ -15,6 +21,8 @@ function world(accounts: ReturnType<typeof account>[] = [account("alpha"), accou
   const usage = createCodexAccountUsage({
     accounts: () => state.accounts,
     now: () => state.now,
+    login: home => ({ login: home, generation: home }),
+    history: memory(),
     start: async home => {
       state.starts.push(home);
       await state.hold;
@@ -111,12 +119,111 @@ test("a removed or replaced account takes its reading with it", async () => {
   expect(read()).toEqual([["codex:alpha", null], ["codex:beta", [1]]]);
 });
 
+/** An `auth.json` as Codex writes it, for an invented user of an invented account. */
+const signIn = (home: string, user: string, renewed = 0) => fs.writeFileSync(path.join(home, "auth.json"), JSON.stringify({ tokens: {
+  id_token: ["{}", JSON.stringify({ sub: user, iat: renewed, "https://api.openai.com/auth": { chatgpt_user_id: user } }), "s"].map(part => Buffer.from(part).toString("base64url")).join("."),
+  access_token: `token ${user} ${renewed}`, account_id: "workspace" } }));
+
+test("same home re-login drops cached and in-flight totals before TTL", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "codex-relogin-")), before = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(home, "state");
+  try {
+    const answers: Array<PromiseWithResolvers<Map<string, number>>> = [];
+    let now = Date.parse("2026-12-20T10:00:00Z");
+    const make = () => createCodexAccountUsage({ accounts: () => [account("alpha", { home })], now: () => now,
+      start: async () => { const answer = Promise.withResolvers<Map<string, number>>(); answers.push(answer); return { readDailyUsage: () => answer.promise, close: () => {} }; } });
+    const usage = make();
+    const held = () => { const { days: read, since } = usage.readings()[0]!; return { tokens: read && [...read.values()], since }; };
+    const answered = async (index: number, tokens: number) => { await Bun.sleep(0); answers[index]!.resolve(days(tokens)); await usage.settled(); };
+
+    signIn(home, "first");
+    held(); await answered(0, 11);
+    expect(held()).toEqual({ tokens: [11], since: null });
+    // Renewed tokens of the same login keep its reading.
+    signIn(home, "first", 1);
+    expect(held()).toEqual({ tokens: [11], since: null });
+    expect(answers).toHaveLength(1);
+
+    // Another login in the same home: the cached totals go at once, well inside the TTL.
+    const stamp = usage.readings()[0]!.stamp;
+    now += 1_000; signIn(home, "second");
+    expect(held()).toEqual({ tokens: null, since: now });
+    expect(usage.readings()[0]!.stamp).not.toBe(stamp);
+
+    // A third one while that read is under way: neither its entry nor the next one takes the late answer.
+    const second = usage.settled();
+    now += 1_000; signIn(home, "third");
+    await Bun.sleep(0);
+    answers[1]!.resolve(days(22)); await second;
+    expect(held()).toEqual({ tokens: null, since: now });
+    await answered(2, 33);
+    expect(held()).toEqual({ tokens: [33], since: now });
+
+    // The change is still known to the next process, and holds nothing readable about a person.
+    const changed = now; now += 60_000;
+    const restarted = make();
+    expect(restarted.readings()[0]!.since).toBe(changed);
+    const saved = fs.readFileSync(path.join(home, "state", "activity", "codex-logins.json"), "utf8");
+    for (const secret of ["first", "second", "third", "workspace"]) expect(saved).not.toContain(secret);
+  } finally {
+    if (before === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = before;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a login that changes between a read's start and the next request gives its totals to nobody", async () => {
+  let login = "one";
+  const answer = Promise.withResolvers<Map<string, number>>();
+  const usage = createCodexAccountUsage({ accounts: () => [account("alpha")], now: () => 5, login: () => ({ login, generation: login }), history: memory(),
+    start: async () => ({ readDailyUsage: () => answer.promise, close: () => {} }) });
+  usage.readings();
+  const settled = usage.settled();
+  login = "two";
+  answer.resolve(days(1)); await settled;
+  // Back on the first login, the discarded answer is not served either.
+  login = "one";
+  expect(usage.readings()[0]!.days).toBeNull();
+});
+
+test("a home is named by its user and account together, and by nothing it cannot prove", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-login-"));
+  const home = (name: string) => { const at = path.join(root, name); fs.mkdirSync(at, { recursive: true }); return at; };
+  try {
+    signIn(home("a"), "one"); signIn(home("b"), "one", 9); signIn(home("c"), "two");
+    const [a, b, c] = ["a", "b", "c"].map(name => codexLogin(home(name)));
+    expect(a!.login).not.toBeNull();
+    expect(b).toEqual(a!);
+    expect(c!.login).not.toBe(a!.login);
+    fs.writeFileSync(path.join(home("d"), "auth.json"), JSON.stringify({ tokens: { account_id: "workspace" } }));
+    fs.writeFileSync(path.join(home("e"), "auth.json"), "broken");
+    for (const name of ["d", "e", "missing"]) expect(codexLogin(home(name)).login).toBeNull();
+    expect(codexLogin(home("d")).generation).not.toBe(codexLogin(home("e")).generation);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("pre-midnight reading stays provisional after UTC rollover until reread", async () => {
+  const { state, usage } = world([account("alpha")]);
+  const final = () => codexOutsideAccounts(usage.readings(), new Map(), { from: "2026-12-22", to: "2026-12-23" })[0]!.days;
+  state.answers.set("/fixture/homes/alpha", new Map([["2026-12-22", 1_000_000]]));
+  state.now = Date.parse("2026-12-22T23:59:00Z");
+  final(); await usage.settled();
+  expect(final()).toEqual([{ date: "2026-12-22", tokens: 1_000_000, final: false }]);
+  state.now = Date.parse("2026-12-23T00:01:00Z");
+  expect(final()).toEqual([{ date: "2026-12-22", tokens: 1_000_000, final: false }]);
+  expect(state.starts).toHaveLength(1);
+  state.now = Date.parse("2026-12-22T23:59:00Z") + CODEX_USAGE_TTL_MS;
+  state.answers.set("/fixture/homes/alpha", new Map([["2026-12-22", 1_200_000]]));
+  final(); await usage.settled();
+  expect(final()).toEqual([{ date: "2026-12-22", tokens: 1_200_000, final: true }]);
+});
+
 test("a read that never answers ends at its deadline, and the client it later gets is closed", async () => {
   const logged = spyOn(console, "warn").mockImplementation(() => {});
   try {
     const gate = Promise.withResolvers<void>();
     let closed = 0, asked = 0;
     const usage = createCodexAccountUsage({ accounts: () => [account("alpha")], now: () => 0, deadlineMs: 5,
+      login: () => ({ login: "one", generation: "one" }), history: memory(),
       start: async () => { await gate.promise; return { readDailyUsage: async () => { asked++; return days(1); }, close: () => { closed++; } }; } });
     usage.readings();
     await usage.settled();

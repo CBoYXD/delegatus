@@ -9073,6 +9073,7 @@ async function activityTokensMain(): Promise<void> {
   const { seedTokenEvidence, markTokenBackfill, evidenceRange, evidenceUncountedRange, EVIDENCE_TZ } = await import("../src/lib/activity/tokenEvidence.fixture");
   const { zonedDays } = await import("../src/lib/activity/method");
   const { exportLines, ledgerRowKey } = await import("../src/lib/activity/humanInput");
+  const { PRICE_TABLE_DATE } = await import("../src/lib/activity/tokenPrices");
   const activityDir = path.join(STATE_DIR, "activity");
   fs.mkdirSync(activityDir, { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(activityDir, "settings.json"), JSON.stringify({ v: 1, tz: EVIDENCE_TZ, billable: [] }));
@@ -9082,7 +9083,7 @@ async function activityTokensMain(): Promise<void> {
   const free = evidenceRange(now);
   const uncounted = evidenceUncountedRange(now);
   /* The Codex account totals a fake `codex` answers: what was counted for the signed-in account per UTC day,
-     raised past the threshold on most days, inside it yesterday, below the count three days ago; one more
+     raised past the threshold on most days, inside it yesterday, below the count three days ago, not sent at all for one day; one more
      account is signed out, so it reads as not counted. */
   process.env.LLV_CODEX_HOME = path.join(HOME, ".codex");
   const { localCodexDays, utcDate } = await import("../src/lib/activity/codexOutside");
@@ -9095,7 +9096,7 @@ async function activityTokensMain(): Promise<void> {
     const local = counted.get(startDate) ?? 0;
     const share = back === 0 ? 1.4 : back === 1 ? 1.05 : back === 3 ? 0.76 : back % 2 === 0 ? 1.7 : 1.6;
     return { startDate, tokens: Math.round(local * share) };
-  });
+  }).filter((_, back) => back !== 20);
   const fakeCodex = path.join(BASE, "codex-usage");
   fs.writeFileSync(fakeCodex, `#!${CAPTURE_BUN}
 if (process.argv.includes("--version")) { console.log("codex-cli 0.178.0"); process.exit(0); }
@@ -9371,8 +9372,9 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         must(!reading.outsideDays.includes(new Date(now - 86_400_000).toISOString().slice(0, 10)) && !reading.outsideDays.includes(new Date(now - 3 * 86_400_000).toISOString().slice(0, 10)), `${name}: a day inside the threshold or below the count is shown`);
         must(/Codex Cloud/.test(reading.cloudLine ?? "") && !/not counted|не враховано/.test(reading.cloudLine ?? ""), `${name}: the cloud line reads ${reading.cloudLine}`);
       }
+      if (state === "codex-outside") must((reading.outside ?? "").includes(lang === "uk" ? "1 день без підсумку акаунта" : "1 day has no account total"), `${name}: the day the provider did not send is not named: ${reading.outside}`);
       if (state === "project") must(reading.outside === null && /not counted|не враховано/.test(reading.cloudLine ?? ""), `${name}: a project view offers ${reading.outside} under ${reading.cloudLine}`);
-      if (state === "drawer") must(reading.drawer !== null && reading.drawer.inside && (reading.drawerText ?? "").includes("2026-10-18"), `${name}: the drawer ${JSON.stringify(reading.drawer)}`);
+      if (state === "drawer") must(reading.drawer !== null && reading.drawer.inside && (reading.drawerText ?? "").includes(PRICE_TABLE_DATE), `${name}: the drawer ${JSON.stringify(reading.drawer)}`);
       if (state === "time-range") {
         must(reading.timeChart || size.phone, `${name}: the Time tab draws no chart over the free range`);
         must(size.phone || !reading.cappedColumns.every((text) => text === "?"), `${name}: every column cap reads «?»: ${JSON.stringify(reading.cappedColumns)}`);

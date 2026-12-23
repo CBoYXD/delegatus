@@ -261,14 +261,15 @@ function modelRows(answer: ActivityTokensResponse, locale: Locale): ListEntry[] 
 const OUTSIDE_DAYS_SHOWN = 7;
 
 function OutsideDays({ days, ctx }: { days: ReadonlyArray<{ date: string; tokens: number; final: boolean }>; ctx: TokenCtx }) {
-  const { locale, t } = ctx;
+  const { answer, locale, t } = ctx;
+  const today = new Date(answer.generatedAt).toISOString().slice(0, 10);
   return (
     <ul>
       {days.map((day) => (
         <li key={day.date} className="flex items-baseline justify-between gap-3 py-0.5" data-token-outside-day={day.date}>
           <span className="min-w-0 text-secondary">
             {datesLabel(day.date, day.date, locale)}
-            {day.final ? null : <span className="text-muted"> · {t("activity.tokens.outside.today")}</span>}
+            {day.final ? null : <span className="text-muted"> · {t(day.date === today ? "activity.tokens.outside.today" : "activity.tokens.outside.provisional")}</span>}
           </span>
           <span className="shrink-0 font-semibold tabular-nums text-primary" title={exact(day.tokens, locale)}>{compact(day.tokens, locale)}</span>
         </li>
@@ -310,6 +311,8 @@ function CodexOutsideCard({ ctx }: { ctx: TokenCtx }) {
                     ) : null}
                   </>
                 )}
+              {days && account.missing > 0 ? <p className="text-muted" data-token-outside-missing="">{t("activity.tokens.outside.missing", { count: account.missing })}</p> : null}
+              {days?.length && account.ambiguous ? <p className="text-secondary" data-token-outside-ambiguous="">{t("activity.tokens.outside.ambiguous")}</p> : null}
             </div>
           );
         })}

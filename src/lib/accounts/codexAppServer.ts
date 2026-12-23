@@ -211,6 +211,12 @@ function requiredString(value: Record<string, unknown>, key: string, method: str
   return value[key] as string;
 }
 
+/** `YYYY-MM-DD` of a day that exists: `Date` rolls the 31st of a short month into the next one. */
+function isCalendarDate(value: string): boolean {
+  const at = /^\d{4}-\d{2}-\d{2}$/.test(value) ? Date.parse(`${value}T00:00:00Z`) : NaN;
+  return Number.isFinite(at) && new Date(at).toISOString().slice(0, 10) === value;
+}
+
 function optionalWindow(value: unknown, method: string): AppServerRateLimitWindow | null {
   if (value === null || value === undefined) return null;
   if (!isRecord(value) || typeof value.usedPercent !== "number" || !Number.isFinite(value.usedPercent) || value.usedPercent < 0 || value.usedPercent > 100) throw protocolError(`${method} response has an invalid rate-limit window`);
@@ -424,7 +430,7 @@ export class CodexAppServerClient {
     if (!Array.isArray(buckets)) throw protocolError("account/usage/read response has invalid daily buckets");
     const days = new Map<string, number>();
     for (const bucket of buckets) {
-      if (!isRecord(bucket) || typeof bucket.startDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(bucket.startDate)
+      if (!isRecord(bucket) || typeof bucket.startDate !== "string" || !isCalendarDate(bucket.startDate)
         || typeof bucket.tokens !== "number" || !Number.isSafeInteger(bucket.tokens) || bucket.tokens < 0) {
         throw protocolError("account/usage/read response has an invalid daily bucket");
       }

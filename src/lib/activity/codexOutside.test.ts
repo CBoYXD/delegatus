@@ -16,8 +16,10 @@ import { commitUsage } from "./tokenStore";
 const TODAY = "2026-12-23";
 const WINDOW = { from: "2026-12-17", to: TODAY };
 const days = (entries: Record<string, number>) => new Map(Object.entries(entries));
-const reading = (key: string, entries: Record<string, number> | null, name = key): CodexAccountDays =>
-  ({ key, name, days: entries === null ? null : days(entries) });
+const NOW = Date.parse("2026-12-23T15:00:00Z");
+/** Each key is a login of its own unless a case says otherwise. */
+const reading = (key: string, entries: Record<string, number> | null, name = key, over: Partial<CodexAccountDays> = {}): CodexAccountDays =>
+  ({ key, name, days: entries === null ? null : days(entries), login: `login of ${key}`, since: null, readAt: NOW, ...over });
 const local = (entries: Record<string, Record<string, number>>): LocalCodexDays =>
   new Map(Object.entries(entries).map(([key, value]) => [key, days(value)]));
 const figures = (account: { days: Array<{ date: string; tokens: number }> | null } | undefined) =>
@@ -46,40 +48,40 @@ test("a day whose account total is below the local count yields no figure and ne
   expect(outsideTokens(7_600_000, 10_000_000)).toBeNull();
   expect(outsideTokens(0, 10_000_000)).toBeNull();
   const [account] = codexOutsideAccounts([reading("codex:a", { "2026-12-20": 7_600_000 })],
-    local({ "codex:a": { "2026-12-20": 10_000_000, "2026-12-21": 5_000_000 } }), WINDOW, TODAY);
+    local({ "codex:a": { "2026-12-20": 10_000_000, "2026-12-21": 5_000_000 } }), WINDOW);
   expect(account!.days).toEqual([]);
 });
 
 test("the current day is marked as not final, and earlier days as final", () => {
   const [account] = codexOutsideAccounts([reading("codex:a", { "2026-12-22": 3_000_000, [TODAY]: 2_000_000 })],
-    local({}), WINDOW, TODAY);
+    local({}), WINDOW);
   expect(account!.days).toEqual([{ date: "2026-12-22", tokens: 3_000_000, final: true }, { date: TODAY, tokens: 2_000_000, final: false }]);
 });
 
 test("a day with no local row counts the whole total; a day outside the checked window is left alone", () => {
   const [account] = codexOutsideAccounts([reading("codex:a", { "2026-12-10": 9_000_000, "2026-12-19": 4_000_000, "2026-12-20": 1_050_000 })],
-    local({ "codex:a": { "2026-12-20": 1_000_000 } }), WINDOW, TODAY);
+    local({ "codex:a": { "2026-12-20": 1_000_000 } }), WINDOW);
   expect(figures(account)).toEqual([["2026-12-19", 4_000_000]]);
 });
 
 test("an unreadable account beside a readable one hides nothing and takes nothing from it", () => {
   const got = codexOutsideAccounts([reading("codex:a", null, "Codex · A"), reading("codex:b", { "2026-12-20": 3_000_000 }, "Codex · B")],
-    local({ "codex:a": { "2026-12-20": 8_000_000 } }), WINDOW, TODAY);
+    local({ "codex:a": { "2026-12-20": 8_000_000 } }), WINDOW);
   expect(got).toEqual([
-    { keys: ["codex:a"], names: ["Codex · A"], days: null },
-    { keys: ["codex:b"], names: ["Codex · B"], days: [{ date: "2026-12-20", tokens: 3_000_000, final: true }] },
+    { keys: ["codex:a"], names: ["Codex · A"], days: null, missing: 7, ambiguous: false },
+    { keys: ["codex:b"], names: ["Codex · B"], days: [{ date: "2026-12-20", tokens: 3_000_000, final: true }], missing: 6, ambiguous: false },
   ]);
 });
 
 test("each account is compared with its own local tokens", () => {
   const got = codexOutsideAccounts([reading("codex:a", { "2026-12-20": 10_200_000 }), reading("codex:b", { "2026-12-20": 6_000_000 })],
-    local({ "codex:a": { "2026-12-20": 10_000_000 }, "codex:b": { "2026-12-20": 1_000_000 } }), WINDOW, TODAY);
+    local({ "codex:a": { "2026-12-20": 10_000_000 }, "codex:b": { "2026-12-20": 1_000_000 } }), WINDOW);
   expect(got.map(figures)).toEqual([[], [["2026-12-20", 5_000_000]]]);
 });
 
 test("local tokens no listed account can be named for may belong to any, so they come off each difference", () => {
   const got = codexOutsideAccounts([reading("codex:a", { "2026-12-20": 5_000_000 }), reading("codex:b", { "2026-12-20": 9_000_000 })],
-    local({ unknown: { "2026-12-20": 3_000_000 }, "codex:removed": { "2026-12-20": 2_000_000 } }), WINDOW, TODAY);
+    local({ unknown: { "2026-12-20": 3_000_000 }, "codex:removed": { "2026-12-20": 2_000_000 } }), WINDOW);
   expect(got.map(figures)).toEqual([[], [["2026-12-20", 4_000_000]]]);
 });
 
@@ -87,9 +89,9 @@ test("two homes signed in to one account are one account, counted against the to
   // The provider answers both with the same account-wide days; the two newest may have moved between the two reads.
   const shared = { "2026-12-19": 2_000_000, "2026-12-20": 9_000_000 };
   const got = codexOutsideAccounts([
-    reading("codex:default", { ...shared, "2026-12-22": 50, [TODAY]: 100 }, "Codex · Main"),
-    reading("codex:work", { ...shared, "2026-12-22": 90, [TODAY]: 200 }, "Codex · Work"),
-  ], local({ "codex:default": { "2026-12-19": 2_000_000, "2026-12-20": 4_000_000 }, "codex:work": { "2026-12-20": 1_000_000 } }), WINDOW, TODAY);
+    reading("codex:default", { ...shared, "2026-12-22": 50, [TODAY]: 100 }, "Codex · Main", { login: "one" }),
+    reading("codex:work", { ...shared, "2026-12-22": 90, [TODAY]: 200 }, "Codex · Work", { login: "one" }),
+  ], local({ "codex:default": { "2026-12-19": 2_000_000, "2026-12-20": 4_000_000 }, "codex:work": { "2026-12-20": 1_000_000 } }), WINDOW);
   expect(got).toHaveLength(1);
   expect(got[0]!.keys).toEqual(["codex:default", "codex:work"]);
   expect(got[0]!.names).toEqual(["Codex · Main", "Codex · Work"]);
@@ -98,12 +100,60 @@ test("two homes signed in to one account are one account, counted against the to
 
 test("two accounts that merely have no usage are not taken for one", () => {
   const got = codexOutsideAccounts([reading("codex:a", {}), reading("codex:b", {}), reading("codex:c", { "2026-12-20": 0 }),
-    reading("codex:d", { "2026-12-20": 0 })], local({}), WINDOW, TODAY);
+    reading("codex:d", { "2026-12-20": 0 })], local({}), WINDOW);
   expect(got).toHaveLength(4);
 });
 
+test("shared login with only current usage subtracts both homes once", () => {
+  const got = codexOutsideAccounts([reading("codex:a", { [TODAY]: 1_000_000 }, "A", { login: "one" }), reading("codex:b", { [TODAY]: 1_000_000 }, "B", { login: "one" })],
+    local({ "codex:a": { [TODAY]: 500_000 }, "codex:b": { [TODAY]: 500_000 } }), WINDOW);
+  expect(got).toEqual([{ keys: ["codex:a", "codex:b"], names: ["A", "B"], days: [], missing: 6, ambiguous: false }]);
+});
+
+test("a home whose read failed still brings its local tokens to the login it shares", () => {
+  const got = codexOutsideAccounts([reading("codex:a", { "2026-12-20": 6_000_000 }, "A", { login: "one" }), reading("codex:b", null, "B", { login: "one" })],
+    local({ "codex:b": { "2026-12-20": 6_000_000 } }), WINDOW);
+  expect(got.map(figures)).toEqual([[]]);
+});
+
+test("distinct logins with identical older buckets keep independent differences", () => {
+  const older = { "2026-12-18": 2_000_000 };
+  const spent = local({ "codex:a": { "2026-12-18": 2_000_000, "2026-12-22": 1_000_000 }, "codex:b": { "2026-12-18": 2_000_000, "2026-12-22": 4_000_000 } });
+  const pair = (login?: null) => codexOutsideAccounts([reading("codex:a", { ...older, "2026-12-22": 3_000_000 }, "A", login === null ? { login } : {}),
+    reading("codex:b", { ...older, "2026-12-22": 9_000_000 }, "B", login === null ? { login } : {})], spent, WINDOW);
+  expect(pair().map(figures)).toEqual([[["2026-12-22", 2_000_000]], [["2026-12-22", 5_000_000]]]);
+  expect(pair().map(account => account.ambiguous)).toEqual([false, false]);
+  // With neither login named they stay apart too, and each says it may be missing the other's tokens.
+  expect(pair(null).map(figures)).toEqual(pair().map(figures));
+  expect(pair(null).map(account => account.ambiguous)).toEqual([true, true]);
+});
+
+test("an unnamed login puts nothing in doubt while it spent nothing here", () => {
+  const got = codexOutsideAccounts([reading("codex:a", { "2026-12-22": 3_000_000 }), reading("codex:b", null, "B", { login: null })], local({}), WINDOW);
+  expect(got.map(account => account.ambiguous)).toEqual([false, false]);
+});
+
+test("tokens an earlier login of the home spent are not compared with the new login's totals", () => {
+  const totals = { "2026-12-20": 9_000_000, "2026-12-21": 9_000_000, "2026-12-22": 9_000_000 };
+  const got = codexOutsideAccounts([reading("codex:a", totals, "A", { since: Date.parse("2026-12-21T10:00:00Z") }), reading("codex:b", totals, "B")],
+    local({ "codex:a": { "2026-12-20": 2_000_000, "2026-12-21": 3_000_000, "2026-12-22": 4_000_000 } }), WINDOW);
+  // Only the days after the change are the new login's; before it, those tokens may be any other login's.
+  expect(got.map(figures)).toEqual([[["2026-12-22", 5_000_000]], [["2026-12-20", 7_000_000], ["2026-12-21", 6_000_000], ["2026-12-22", 9_000_000]]]);
+  expect(got[0]!.missing).toBe(6);
+});
+
+test("empty and disjoint readings are unread beside an explicit zero day", () => {
+  const got = codexOutsideAccounts([reading("codex:empty", {}), reading("codex:older", { "2026-12-01": 9_000_000 }), reading("codex:zero", { "2026-12-20": 0 })], local({}), WINDOW);
+  expect(got.map(account => [account.days, account.missing])).toEqual([[null, 7], [null, 7], [[], 6]]);
+});
+
+test("a day read before it ended is not final until a read that began after it", () => {
+  const at = (readAt: string) => codexOutsideAccounts([reading("codex:a", { "2026-12-22": 3_000_000 }, "A", { readAt: Date.parse(readAt) })], local({}), WINDOW)[0]!.days![0]!.final;
+  expect(at("2026-12-22T23:59:00Z")).toBe(false);
+  expect(at("2026-12-23T00:01:00Z")).toBe(true);
+});
+
 /* The checked window: UTC dates this host has both counted and read in full. */
-const NOW = Date.parse("2026-12-23T15:00:00Z");
 const window = (over: Partial<Parameters<typeof codexOutsideWindow>[0]> = {}) => codexOutsideWindow({ from: "2026-12-17", to: "2026-12-23",
   now: NOW, countedFrom: Date.parse("2026-10-01T10:00:00Z"), readUntil: NOW - 60_000, ...over });
 
@@ -159,12 +209,12 @@ function seedHost() {
   readTo(NOW);
 }
 const reads = (over: Array<Partial<CodexUsageReading>> = []): CodexUsageReading[] => [
-  { key: "codex:default", name: "Codex · Main", days: days({ "2026-12-20": 16_100_000, "2026-12-22": 2_000_000 }), stamp: 1, ...over[0] },
-  { key: "codex:work", name: "Codex · Work", days: null, stamp: 1, ...over[1] },
+  { key: "codex:default", name: "Codex · Main", days: days({ "2026-12-20": 16_100_000, "2026-12-22": 2_000_000 }), login: "main", since: null, readAt: NOW, stamp: 1, ...over[0] },
+  { key: "codex:work", name: "Codex · Work", days: null, login: "work", since: null, readAt: NOW, stamp: 1, ...over[1] },
 ];
 let asked = 0;
-const report = (query = "range=7d", readings = reads(), viewer: Parameters<typeof activityTokensResponse>[1] = { mode: "solo", memberId: null, canChoose: true }) =>
-  activityTokensResponse(new URLSearchParams(query), viewer, { now: () => NOW, file: () => file, tz: () => "Europe/Kyiv", aliases: () => ({}),
+const report = (query = "range=7d", readings = reads(), viewer: Parameters<typeof activityTokensResponse>[1] = { mode: "solo", memberId: null, canChoose: true }, now = NOW, tz = "Europe/Kyiv") =>
+  activityTokensResponse(new URLSearchParams(query), viewer, { now: () => now, file: () => file, tz: () => tz, aliases: () => ({}),
     canonical: project => project, projectNames: async () => new Map(), roster: () => [], accounts: () => new Map(),
     codexUsage: () => { asked++; return readings; } });
 
@@ -172,8 +222,8 @@ test("the report offers the figure per account and UTC day, apart from the count
   seedHost();
   const got = await report();
   expect(got.codexOutside).toEqual({ from: "2026-12-17", to: "2026-12-23", minShare: 0.25, minTokens: 100_000, accounts: [
-    { keys: ["codex:default"], names: ["Codex · Main"], days: [{ date: "2026-12-20", tokens: 6_100_000, final: true }, { date: "2026-12-22", tokens: 2_000_000, final: true }] },
-    { keys: ["codex:work"], names: ["Codex · Work"], days: null },
+    { keys: ["codex:default"], names: ["Codex · Main"], days: [{ date: "2026-12-20", tokens: 6_100_000, final: true }, { date: "2026-12-22", tokens: 2_000_000, final: true }], missing: 5, ambiguous: false },
+    { keys: ["codex:work"], names: ["Codex · Work"], days: null, missing: 7, ambiguous: false },
   ] });
   // Nothing of the estimate is in the totals, the list or the chart.
   expect(got.totals.input + got.totals.cacheRead + got.totals.cacheWrite + got.totals.output).toBe(60_000_000);
@@ -207,6 +257,32 @@ test("with no account read, a range before counting or a host not read yet, noth
   expect((await report("range=7d", reads([{ days: null }]))).codexOutside).toBeNull();
   expect((await report("from=2026-11-01&to=2026-11-07")).codexOutside).toBeNull();
   expect((await report("range=7d", [])).codexOutside).toBeNull();
+  // Answers that hold no asked day are no answer for this range, so the page says Codex Cloud is not counted.
+  expect((await report("range=7d", reads([{ days: days({}) }, { days: days({ "2026-12-01": 5_000_000 }) }]))).codexOutside).toBeNull();
   readTo(null);
   expect((await report("range=7d&compare=previous")).codexOutside).toBeNull();
+});
+
+test("Today and 7d follow UTC across local midnight in Kyiv and Los Angeles", async () => {
+  seedHost();
+  readTo(Date.parse("2026-12-24T09:00:00Z"));
+  const totals = { "2026-12-16": 1e6, "2026-12-17": 1e6, "2026-12-18": 1e6, "2026-12-22": 2e6, "2026-12-23": 3e6, "2026-12-24": 4e6 };
+  let stamp = 10;
+  const shown = async (query: string, at: string, tz: string) => {
+    const now = Date.parse(at);
+    const got = (await report(query, reads([{ days: days(totals), readAt: now, stamp: ++stamp }]), undefined, now, tz)).codexOutside!;
+    return { from: got.from, to: got.to, last: got.accounts[0]!.days!.at(-1) };
+  };
+  for (const [at, tz, today, week, tokens] of [
+    ["2026-12-23T21:30:00Z", "Europe/Kyiv", "2026-12-23", "2026-12-17", 3e6],
+    ["2026-12-23T22:30:00Z", "Europe/Kyiv", "2026-12-23", "2026-12-17", 3e6],
+    ["2026-12-24T07:30:00Z", "America/Los_Angeles", "2026-12-24", "2026-12-18", 4e6],
+    ["2026-12-24T08:30:00Z", "America/Los_Angeles", "2026-12-24", "2026-12-18", 4e6],
+  ] as const) {
+    const last = { date: today, tokens, final: false };
+    expect(await shown("range=today", at, tz)).toEqual({ from: today, to: today, last });
+    expect(await shown("range=7d", at, tz)).toEqual({ from: week, to: today, last });
+  }
+  // Dates picked by hand are the UTC dates of the same name.
+  expect(await shown("from=2026-12-22&to=2026-12-23", "2026-12-23T22:30:00Z", "Europe/Kyiv")).toEqual({ from: "2026-12-22", to: "2026-12-23", last: { date: "2026-12-23", tokens: 3e6, final: false } });
 });

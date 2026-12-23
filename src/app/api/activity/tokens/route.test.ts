@@ -1,4 +1,4 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,6 +12,7 @@ const { GET } = await import("./route");
 const { GET: timeGET } = await import("../route");
 const { teamStore, resetTeamStoreForTests } = await import("@/lib/team/store");
 const { mintSession } = await import("@/lib/team/sessions");
+const { createManagedCodexAccount } = await import("@/lib/accounts/codex");
 const { ActivityStore, LOCAL_HOST_KEY } = await import("@/lib/activity/store");
 const { commitUsage, DAY } = await import("@/lib/activity/tokenStore");
 afterAll(() => { resetTeamStoreForTests(); for (const [key, value] of previous) { if (value === undefined) delete process.env[key]; else process.env[key]=value; } fs.rmSync(sandbox, { recursive: true, force: true }); });
@@ -52,28 +53,45 @@ test("an unreadable store returns a generic uncached failure without a private p
   } finally {process.env.LLV_STATE_DIR=state;}
 });
 
-/** A stand-in `codex` executable: it answers the handshake and the usage read, and writes down every method it is sent. */
-function fakeCodex(day: string, log: string): string {
-  const file = path.join(sandbox, "codex");
+const OWNER = "m_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", MEMBER = "m_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+/** A case's own state directory and default Codex home, its two members, and no reading held from another case. */
+async function isolated(run: (world: { dir: string; home: string; now: number; owner: Record<string, string>; member: Record<string, string> }) => Promise<void>) {
+  const dir = fs.mkdtempSync(path.join(sandbox, "case-")), held = new Map<string, string | undefined>(), now = Date.now();
+  const shared = globalThis as { __delegatusCodexAccountUsage?: unknown };
+  for (const key of ["LLV_STATE_DIR", "LLV_CODEX_HOME"]) { held.set(key, process.env[key]); process.env[key] = path.join(dir, key); fs.mkdirSync(process.env[key]!); }
+  held.set("LLV_CODEX_BINARY", process.env.LLV_CODEX_BINARY);
+  resetTeamStoreForTests(); delete shared.__delegatusCodexAccountUsage;
+  try {
+    const team = teamStore();
+    for (const [id, role] of [[OWNER, "owner"], [MEMBER, "member"]] as const) team.insertMember({ id, role, name: role, status: "active", color: "teal", telegram: null, createdAt: new Date(now).toISOString(), createdBy: "claim", revokedAt: null });
+    const cookie = (id: string) => ({ cookie: `llv_member=${mintSession(team, id, "claim", { surface: "desktop", browser: "chrome" }, now).value}` });
+    await run({ dir, home: process.env.LLV_CODEX_HOME!, now, owner: cookie(OWNER), member: cookie(MEMBER) });
+  } finally {
+    for (const [key, value] of held) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    resetTeamStoreForTests(); delete shared.__delegatusCodexAccountUsage;
+  }
+}
+/** A stand-in `codex` executable: it answers the handshake and the usage read, and writes down every method it is sent.
+    A home holding `day` answers for that date instead. */
+function fakeCodex(dir: string, day: string, log: string): string {
+  const file = path.join(dir, "codex");
   fs.writeFileSync(file, `#!${process.execPath}
 const fs = require("node:fs");
 if (process.argv.includes("--version")) { console.log("codex-cli 0.178.0"); process.exit(0); }
+let startDate = ${JSON.stringify(day)};
+try { startDate = fs.readFileSync(process.env.CODEX_HOME + "/day", "utf8"); } catch {}
 require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
   const message = JSON.parse(line);
   fs.appendFileSync(${JSON.stringify(log)}, message.method + "\\n");
   if (message.id === undefined) return;
-  const result = message.method === "account/usage/read" ? { summary: {}, dailyUsageBuckets: [{ startDate: ${JSON.stringify(day)}, tokens: 7000000 }] } : {};
+  const result = message.method === "account/usage/read" ? { summary: {}, dailyUsageBuckets: [{ startDate, tokens: 7000000 }] } : {};
   process.stdout.write(JSON.stringify({ id: message.id, result }) + "\\n");
 }).on("close", () => process.exit(0));
 `, { mode: 0o755 });
   return file;
 }
-test("the route reads a signed-in account's daily total for the owner alone, with account/usage/read and no turn", async () => {
-  const now = Date.now(), day = new Date(now - 2 * DAY).toISOString().slice(0, 10), log = path.join(sandbox, "codex-methods.log");
-  const home = process.env.LLV_CODEX_HOME!;
-  fs.writeFileSync(path.join(home, "auth.json"), "{}", { mode: 0o600 });
-  const before = process.env.LLV_CODEX_BINARY;
-  process.env.LLV_CODEX_BINARY = fakeCodex(day, log);
+/** A million local tokens of the default account on `day`, and counting that began well before it. */
+function seedCounted(day: string, now: number) {
   const store = ActivityStore.open();
   try {
     const counts = { input: 100_000, cacheRead: 700_000, cacheWrite: 0, cacheWrite1h: 0, output: 200_000, reasoning: 0, requests: 1 };
@@ -84,22 +102,50 @@ test("the route reads a signed-in account's daily total for the owner alone, wit
     }
     store.setHostState(LOCAL_HOST_KEY, { coveredUntil: now });
   } finally { store.close(); }
-  const team = teamStore();
-  const cookie = (id: string) => ({ cookie: `llv_member=${mintSession(team, id, "claim", { surface: "desktop", browser: "chrome" }, now).value}` });
-  const owner = cookie("m_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), member = cookie("m_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+}
+/** The page's refresh until the reads behind it have settled. */
+async function refreshed(owner: Record<string, string>) {
+  let body = null;
+  for (let tries = 0; tries < 200 && !body?.codexOutside; tries++) { await Bun.sleep(50); body = await (await get("", owner)).json(); }
+  return body;
+}
+test("the route reads a signed-in account's daily total for the owner alone, with account/usage/read and no turn", () => isolated(async ({ dir, home, now, owner, member }) => {
+  const day = new Date(now - 2 * DAY).toISOString().slice(0, 10), log = path.join(dir, "codex-methods.log");
+  fs.writeFileSync(path.join(home, "auth.json"), "{}", { mode: 0o600 });
+  process.env.LLV_CODEX_BINARY = fakeCodex(dir, day, log);
+  seedCounted(day, now);
+  const answer = await get("", member);
+  expect(answer.status).toBe(200);
+  const refused = await answer.text();
+  expect(JSON.parse(refused).codexOutside).toBeNull();
+  expect(refused).not.toContain("Codex · ");
+  expect(fs.existsSync(log)).toBe(false);
+  // The first answer does not wait for the read; a later refresh carries it.
+  const first = await get("", owner);
+  expect(first.status).toBe(200);
+  expect((await first.json()).codexOutside).toBeNull();
+  const body = await refreshed(owner);
+  expect(body.codexOutside.accounts).toEqual([{ keys: ["codex:default"], names: ["Codex · Main"], days: [{ date: day, tokens: 6_000_000, final: true }], missing: 6, ambiguous: false }]);
+  expect(fs.readFileSync(log, "utf8").trim().split("\n")).toEqual(["initialize", "initialized", "account/usage/read"]);
+}), 60_000);
+test("invalid date in one home preserves the other estimate", () => isolated(async ({ dir, home, now, owner }) => {
+  const day = new Date(now - 2 * DAY).toISOString().slice(0, 10), log = path.join(dir, "codex-methods.log");
+  const broken = createManagedCodexAccount("Broken");
+  for (const at of [home, broken.home]) fs.writeFileSync(path.join(at, "auth.json"), "{}", { mode: 0o600 });
+  // In the asked window by its letters, and a day that does not exist.
+  fs.writeFileSync(path.join(broken.home, "day"), `${day.slice(0, 7)}-32`);
+  process.env.LLV_CODEX_BINARY = fakeCodex(dir, day, log);
+  seedCounted(day, now);
+  const reads = () => fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").filter(line => line === "account/usage/read").length : 0;
+  const logged = spyOn(console, "warn").mockImplementation(() => {});
   try {
-    const refused = await (await get("", member)).text();
-    expect(JSON.parse(refused).codexOutside).toBeNull();
-    expect(refused).not.toContain("Codex · ");
-    expect(fs.existsSync(log)).toBe(false);
-    // The first answer does not wait for the read; a later refresh carries it.
-    expect((await (await get("", owner)).json()).codexOutside).toBeNull();
-    let body = null;
-    for (let tries = 0; tries < 200 && !body?.codexOutside; tries++) { await Bun.sleep(50); body = await (await get("", owner)).json(); }
-    expect(body.codexOutside.accounts).toEqual([{ keys: ["codex:default"], names: ["Codex · Main"], days: [{ date: day, tokens: 6_000_000, final: true }] }]);
-    expect(fs.readFileSync(log, "utf8").trim().split("\n")).toEqual(["initialize", "initialized", "account/usage/read"]);
-  } finally {
-    if (before === undefined) delete process.env.LLV_CODEX_BINARY; else process.env.LLV_CODEX_BINARY = before;
-    fs.rmSync(path.join(home, "auth.json"), { force: true });
-  }
-}, 60_000);
+    let body = await refreshed(owner);
+    for (let tries = 0; tries < 200 && (reads() < 2 || !logged.mock.calls.length); tries++) await Bun.sleep(50);
+    expect(reads()).toBe(2);
+    body = await (await get("", owner)).json();
+    expect(body.codexOutside.accounts).toEqual([
+      { keys: ["codex:default"], names: ["Codex · Main"], days: [{ date: day, tokens: 6_000_000, final: true }], missing: 6, ambiguous: false },
+      { keys: [`codex:${broken.id}`], names: ["Codex · Broken"], days: null, missing: 7, ambiguous: false },
+    ]);
+  } finally { logged.mockRestore(); }
+}), 60_000);

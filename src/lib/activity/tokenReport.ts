@@ -10,7 +10,7 @@ import { ActivityStore, activityStorePath, LOCAL_HOST_KEY } from "./store";
 import { ActivityMemberForbidden, catalogProjectNames, type ActivityRequestViewer } from "./report";
 import { readActivitySettings } from "./settings";
 import { codexOutsideAccounts, codexOutsideWindow, localCodexDays, OUTSIDE_MIN_SHARE, OUTSIDE_MIN_TOKENS, utcDate, type CodexOutsideAccount, type CodexUsageReading } from "./codexOutside";
-import { parseActivityDates, shiftDay, dateRangeDays, weekOfDay, type TokenPreset } from "./range";
+import { parseActivityDates, shiftDay, dateRangeDays, TOKEN_PRESETS, weekOfDay, type TokenPreset } from "./range";
 import { accountKey, addTokens, emptyTokens, tokenTotal, type TokenCounts } from "./tokenUsage";
 import { countsFromRow, dailyUsageCutoff, DAY, HOUR, LEGATUS_SEAT_ROW, SEAT_ADJUSTMENT, SUM_TOKENS, usageMeta, usageZones, type UsageMeta } from "./tokenStore";
 
@@ -139,7 +139,7 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
     const storeId = store?.db.query<{ store_id: string }, []>("SELECT store_id FROM activity_meta WHERE singleton=1").get()?.store_id ?? null;
     const key = JSON.stringify([file, storeId, meta, cutoff, range.from, range.to, range.tz, range.preset, bucket, stack, list, filters, scoped, member,
       search.get("compare") === "previous", listLimit, aliases, canChoose, viewer.memberId, viewer.workspaceProjects,
-      readings.map(reading => [reading.key, reading.name, reading.stamp])]);
+      readings.length ? [utcDate(now), readings.map(reading => [reading.key, reading.name, reading.stamp])] : null]);
     const cached = cache.get(key);
     if (cached && now - cached.at >= 0 && now - cached.at < CACHE_TTL_MS) {
       cache.delete(key); cache.set(key, cached);
@@ -279,10 +279,14 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
     })() : undefined;
     const codexOutside = ((): ActivityTokensResponse["codexOutside"] => {
       if (!store || !meta || !readings.some(reading => reading.days)) return null;
-      const window = codexOutsideWindow({ from: range.from, to: range.to, now, countedFrom: meta.counted_from,
+      /* The provider's days are UTC: a preset counts back from the UTC date, whatever
+         day the page's zone is on. Dates picked by hand are read as UTC dates. */
+      const today = utcDate(now);
+      const asked = range.preset ? { from: shiftDay(today, 1 - TOKEN_PRESETS[range.preset]), to: today } : { from: range.from, to: range.to };
+      const window = codexOutsideWindow({ ...asked, now, countedFrom: meta.counted_from,
         readUntil: store.hostState(LOCAL_HOST_KEY)?.coveredUntil ?? null });
       if (!window) return null;
-      const accounts = codexOutsideAccounts(readings, localCodexDays(store.db, window), window, utcDate(now))
+      const accounts = codexOutsideAccounts(readings, localCodexDays(store.db, window), window)
         .filter(account => !filters.account || account.keys.includes(filters.account));
       return accounts.some(account => account.days) ? { ...window, minShare: OUTSIDE_MIN_SHARE, minTokens: OUTSIDE_MIN_TOKENS, accounts } : null;
     })();
