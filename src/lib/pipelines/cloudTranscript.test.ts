@@ -200,6 +200,83 @@ test("nested sensitive tool values never enter the reply, as values or as the JS
   }
 });
 
+/** How a tool's output carries JSON when it is not the output's only word. */
+const LAYOUTS: [string, string, (one: string, pretty: string) => string][] = [
+  ["a diagnostic, then JSON", "warning: 2 entries skipped", (_one, pretty) => `warning: 2 entries skipped\n${pretty}\ndone in 3s`],
+  ["two JSON records", "kept-note", one => `${one}\n${one}`],
+  ["a named value in a log line", "from the store", one => `12:00:01 loaded ${one} from the store`],
+  ["JSON written inside a string", "request body=", one => `request body="${JSON.stringify(one).slice(1, -1)}" sent`],
+];
+test.each(LAYOUTS)("Claude and Codex mixed diagnostic and JSON output hides nested credentials: %s", async (_name, own, layout) => {
+  const output = layout(JSON.stringify(nested), JSON.stringify(nested, null, 2));
+  const replies = [
+    await convert("claude-cloud", [entry("1", { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "c", content: output }] } })]),
+    await convert("claude-cloud", [entry("1", { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "c", content: [{ type: "text", text: output }, { type: "text", text: "exit 0" }] }] } })]),
+    await convert("codex-cloud", [entry("1", { type: "commandExecution", id: "1", command: "show", status: "completed", aggregatedOutput: output })]),
+    await convert("codex-cloud", [entry("1", { type: "mcpToolCall", id: "1", server: "s", tool: "t", arguments: {}, status: "completed", result: { content: [{ type: "text", text: output }] } })]),
+  ].map(steps => JSON.stringify(steps));
+  for (const reply of replies) {
+    for (const plant of NESTED_PLANTS) expect(reply).not.toContain(plant);
+    for (const kept of [...NESTED_KEPT, own]) expect(reply).toContain(kept);
+  }
+});
+
+test("Claude and Codex mixed diagnostic and JSON output hides nested credentials: JSON on stdout beside words on stderr", async () => {
+  // The first stream is also cut off inside a field, as the provider cuts long output: it may not swallow the second one.
+  for (const stdout of [JSON.stringify(nested), JSON.stringify({ kept: "kept-note", credentials: [{ user: "planted-user", pin: 60417 }] }).slice(0, -3)]) {
+    const reply = JSON.stringify(await convert("claude-cloud", [entry("1", { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "c", content: [] }] }, tool_use_result: { stdout, stderr: "warning: read-only store" } })]));
+    for (const plant of NESTED_PLANTS) expect(reply).not.toContain(plant);
+    expect(reply).toContain("kept-note");
+    expect(reply).toContain("warning: read-only store");
+  }
+});
+
+test.each([
+  ["cut off inside the field", '{"kept":1,"credentials":{"user":"planted-user","pin":60417,"next":"plan'],
+  ["cut off inside the field's name", '{"kept":1,"credentials":{"pin":60417},"passw'],
+  ["with lines left out in the middle", '{"credentials":{"pin":60417,\n... 12 lines omitted ...\n"user":"planted-user"},"secret":{"value":"planted-structured"},"kept":1}'],
+  ["with its beginning gone", '"credentials": {"pin": 60417}, "passphrase": "planted-user two", "kept": 1}'],
+  ["with a word of its own among the fields", '{"kept":1, oops, "credentials":{"pin":60417}, "account_id":"acct-unrelated-0001"}'],
+  ["with a field written twice", '{"credentials":{"pin":60417},"credentials":null,"kept":1}'],
+  ["with a field named like an object's own machinery", '{"__proto__":{"credentials":{"pin":60417}},"kept":1}'],
+  ["in another language's notation", "credentials: {\n  holder: 'planted-user',\n  pin: 60417\n}\nkept"],
+  ["in single quotes", "{'credentials': {'user': 'planted-user', 'pin': 60417}, 'done': True, 'kept': None}"],
+])("a structure that is not whole JSON still hides its fields: %s", (_name, printed) => {
+  const reply = transcriptCleaner(value => value)(printed);
+  for (const plant of NESTED_PLANTS) expect(reply).not.toContain(plant);
+  expect(reply).toContain("kept");
+});
+
+test("a search that prints one line of a structure loses that line's value and keeps the lines after it", () => {
+  const clean = transcriptCleaner(value => value);
+  expect(clean("src/a.ts:12:  credentials: {\nsrc/b.ts:7: listLanes()\nsrc/c.ts:9: ok")).toBe("src/a.ts:12:  credentials: [redacted]\nsrc/b.ts:7: listLanes()\nsrc/c.ts:9: ok");
+  const code = "const rows = [1, 2];\nexport function pick(row: { id: number }) { return rows[row.id]; }\n- [ ] see [the report](docs/a.md)";
+  expect(clean(code)).toBe(code);
+});
+
+test("Codex multiword credential argument is fully removed", async () => {
+  const words = ["planted alpha", "beta 'gamma'", "delta\nepsilon"].join(" "), plants = ["alpha", "beta", "gamma", "delta", "epsilon"];
+  const flag = `--${FIELD.password}`;
+  for (const [command, kept] of [
+    [["deploy", flag, words, "--verbose", "src"], ["deploy", "--verbose src"]],
+    [["deploy", `${flag}=${words}`, "--verbose"], ["deploy", "--verbose"]],
+    [["env", `SERVICE_API_KEY=${words}`, "deploy", "--verbose"], ["env", "deploy --verbose"]],
+    [["curl", "-u", `me:${words}`, "--verbose"], ["curl", "--verbose"]],
+    [["deploy", `--db-${FIELD.password}`, words, "--verbose"], ["deploy", "--verbose"]],
+    [["bash", "-lc", `deploy ${flag} "planted alpha beta" --verbose; deploy ${flag}=gamma\\ delta'epsilon' --quiet`], ["deploy", "--verbose", "--quiet"]],
+  ] as [string[], string[]][]) {
+    const steps = await convert("codex-cloud", [entry("1", { type: "commandExecution", id: "1", command, cwd: "/workspace", status: "completed", commandActions: [] })]);
+    const reply = JSON.stringify(steps);
+    for (const plant of plants) expect(reply).not.toContain(plant);
+    for (const word of kept) expect(reply).toContain(word);
+    expect(drawn("codex-cloud", steps)[0]).toMatchObject({ kind: "tool" });
+  }
+  // The same list as a tool's argument.
+  const reply = JSON.stringify(await convert("claude-cloud", [entry("1", { type: "assistant", message: { content: [{ type: "tool_use", id: "c", name: "mcp__run", input: { args: [`${flag}=${words}`, "--verbose"] } }] } })]));
+  for (const plant of plants) expect(reply).not.toContain(plant);
+  expect(reply).toContain("--verbose");
+});
+
 test("an identity written into plain text goes by its field, and code that only names the field stays", () => {
   const clean = transcriptCleaner(value => value), organization = ["fedcba98", "1111", "4222", "8333", "444455556666"].join("-");
   expect(clean('GET /usage account_id=acct-unrelated-0001 {"organization_id": "' + organization + '"} orgId: 48213377')).not.toMatch(/acct-|fedcba98|48213377/);
@@ -228,15 +305,31 @@ function underWatchdog(script: string, deadlineMs: number) {
   return { returned: run.signal === null && (run.error as NodeJS.ErrnoException | undefined)?.code !== "ETIMEDOUT", status: run.status, out: run.stdout, err: run.stderr };
 }
 test("hostile page redaction terminates under an independent watchdog", () => {
-  const run = underWatchdog(`
+  const run = underWatchdog(String.raw`
     const { transcriptCleaner } = await import("./src/lib/pipelines/cloudTranscript.ts");
     const clean = transcriptCleaner(value => value), plant = ["password", "planted"].join("=");
     const hostile = ["a".repeat(90).concat(".").repeat(600), "a".repeat(290).concat(" ").repeat(200), "token".repeat(12000), "account".repeat(9000), "{".repeat(60000) + "}".repeat(60000),
-      "[".repeat(5000) + "]".repeat(5000), "}" + " ".repeat(60000) + "x", '{"a":'.repeat(3000) + "1" + "}".repeat(3000)];
+      "[".repeat(5000) + "]".repeat(5000), "}" + " ".repeat(60000) + "x", '{"a":'.repeat(3000) + "1" + "}".repeat(3000),
+      "credentials={".repeat(9000), 'credentials: {"'.repeat(8000), '{\\"'.repeat(30000), "{'a{\"b".repeat(20000), "--password \"".repeat(9000), "{" + " ".repeat(60000)];
     console.log(JSON.stringify(hostile.map(value => clean(value + " " + plant).includes("planted"))));
     process.exit(0);`, WATCHDOG_MS);
   expect({ returned: run.returned, status: run.status, err: run.status ? run.err : "" }).toEqual({ returned: true, status: 0, err: "" });
-  expect(JSON.parse(run.out.trim().split("\n").at(-1)!)).toEqual(Array(8).fill(false));
+  expect(JSON.parse(run.out.trim().split("\n").at(-1)!)).toEqual(Array(14).fill(false));
+}, WATCHDOG_MS + 15_000);
+
+test("watchdog exercises valid nested JSON redaction", () => {
+  // Nothing follows the value, so the whole of it is JSON and only its fields' names say what to hide.
+  const run = underWatchdog(`
+    const { transcriptCleaner } = await import("./src/lib/pipelines/cloudTranscript.ts");
+    const clean = transcriptCleaner(value => value);
+    const deep = "[".repeat(5000) + "1" + "]".repeat(5000), fields = '{"a":'.repeat(3000) + "1" + "}".repeat(3000);
+    const held = extra => '{"kept":"safe sibling","credentials":{"holder":"planted-holder","pin":60417,"deep":' + extra + '},"rows":' + extra + '}';
+    const values = [held("[]"), held(deep), held(fields), "note\\n" + held(deep), JSON.stringify(Array.from({ length: 4000 }, () => ({ credentials: { pin: 60417 }, kept: "safe sibling" })))];
+    for (const value of [held("[]"), held(deep), held(fields)]) JSON.parse(value);
+    console.log(JSON.stringify(values.map(value => { const said = clean(value); return [/planted|60417/.test(said), said.includes("safe sibling"), said.includes("credentials")]; })));
+    process.exit(0);`, WATCHDOG_MS);
+  expect({ returned: run.returned, status: run.status, err: run.status ? run.err : "" }).toEqual({ returned: true, status: 0, err: "" });
+  expect(JSON.parse(run.out.trim().split("\n").at(-1)!)).toEqual(Array(5).fill([false, true, true]));
 }, WATCHDOG_MS + 15_000);
 
 test("the watchdog itself catches a redaction that never returns", () => {

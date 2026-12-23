@@ -2,9 +2,10 @@ import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { accountManager } from "@/lib/accounts/manager";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { hardenedRedact } from "@/lib/view/compactText";
-import { HostedCloudError, HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, withoutCredentials } from "./cloudHostedErrors";
+import { HostedCloudError, HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, HostedSubmitterUnknown, withoutCredentials } from "./cloudHostedErrors";
 import { cloudEngine, isCloudRuntime, stageExecution, type CloudRuntime, type CloudStageAttempt, type CloudStageClient, type CloudTranscriptEntry, type CloudTranscriptPage } from "./cloudStage";
 import { TRANSCRIPT_BACKOFF_MAX_MS, TRANSCRIPT_REFUSALS, type CloudTranscriptRefusalCode, type CloudTranscriptReply, type CloudTranscriptStep } from "./cloudTranscriptContract";
+import { cleanStructuredText } from "./cloudStructuredText";
 import type { Pipeline, PipelineStage, PipelineStageAttempt } from "./types";
 
 /* A cloud stage's steps, read from its provider while somebody has the window
@@ -30,13 +31,23 @@ const SENSITIVE_KEY = /(?:api.?key|access.?token|refresh.?token|authorization|be
 const IDENTITY_KEY = /(?:account|organi[sz]ation|(?:^|[_.-])org)[_.-]?(?:uu)?ids?$/i;
 const IDENTITY_OWNER = /(?:account|organi[sz]ation|(?:^|[_.-])org)s?$/i;
 const IDENTITY_ASSIGNMENT = /((?:account|organi[sz]ation|\borg)[_-]?(?:uu)?id["']?\s{0,8}[:=]\s{0,8}["']?)(?:\d{4,}|(?=[\w-]{0,200}\d)[\w-]{8,})/gi;
-const FLAG_ALONE = /^--?(?:api-?key|(?:access-|auth-)?token|password|passwd|secret)$/i;
+/** The names a command line gives a credential, whatever stands before them: `--password`, `--db-password`. */
+const FLAG_NAME = "(?:[\\w-]{0,60}[-_])?(?:api[-_]?key|token|password|passwd|passphrase|secret|credentials?|private[-_]?key)";
+const FLAG_ALONE = new RegExp(`^--?${FLAG_NAME}$`, "i");
+const LOGIN_FLAG = /^(?:-u|--user|--proxy-user)$/;
+/** One argument that names its value itself: `--password=…`, `API_KEY=…`. */
+const NAMED_ARGUMENT = /^(-{0,2}([\w.-]{1,100})=)[\s\S]/;
 /** A run nobody reads: an exported diff block, an embedded file. The credential patterns cost time quadratic in its length, so none is left for them. */
 const ENCODED_RUN = /[A-Za-z0-9+/=_.-]{300,}/g;
 /** How long one page may hold the event loop before other requests get a turn. */
 const CONVERT_SLICE_MS = 20;
 const URL_USERINFO = /(\b[a-z][a-z0-9+.-]{0,20}:\/\/[^\s/:@]{0,200}:)[^\s/@]{1,500}@/gi;
-const CREDENTIAL_FLAG = /(--?(?:api-?key|(?:access-|auth-)?token|password|passwd|secret)[ =]+)(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)/gi;
+/** One word as a shell reads it: quoted, escaped and plain pieces together. A quote that never closes takes its line. */
+const SHELL_WORD = String.raw`(?:"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|["'][^\r\n]*|\\[\s\S]|[^\s"'\\])+`;
+const CREDENTIAL_FLAG = new RegExp(`(--?${FLAG_NAME}[ =]+)${SHELL_WORD}`, "gi");
+const LOGIN_ARGUMENT = new RegExp(`((?:^|\\s)(?:-u|--user|--proxy-user)[ =]+["']?[^\\s:"']{1,200}:)${SHELL_WORD}`, "g");
+/** A field and its plain value where the brackets around them are not in the text. */
+const QUOTED_FIELD = /(["']([\w.$-]{1,100})["']\s{0,8}:\s{0,8})(?!["']?\[redacted\])("(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|["']?[^\s,;}\]]+)/g;
 /** A key block whose end was cut off is still a key. */
 const OPEN_PRIVATE_KEY = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*$/;
 
@@ -45,9 +56,12 @@ export function transcriptCleaner(scrub: (text: string) => string): Clean {
   const clean: Clean = value => {
     if (!value) return value;
     if (/^data:image\//i.test(value)) return "[image]";
-    const plain = hardenedRedact(withoutCredentials(scrub(cleanJson(value, clean) ?? value)
+    const fields = cleanStructuredText(value, { hides, clean: (item, key) => cleanValue(item, clean, key) });
+    const plain = hardenedRedact(withoutCredentials(scrub(fields)
       .replace(ENCODED_RUN, run => `[${run.length} encoded characters]`)
+      .replace(QUOTED_FIELD, (whole, field: string, name: string) => hides(name) ? `${field}[redacted]` : whole)
       .replace(URL_USERINFO, "$1[redacted]@")
+      .replace(LOGIN_ARGUMENT, "$1[redacted]")
       .replace(CREDENTIAL_FLAG, "$1[redacted]"))
       .replace(IDENTITY_ASSIGNMENT, "$1[redacted]")).replace(OPEN_PRIVATE_KEY, "[redacted]");
     return plain.length > TEXT_LIMIT ? `${plain.slice(0, TEXT_LIMIT)}\n[…]` : plain;
@@ -55,35 +69,38 @@ export function transcriptCleaner(scrub: (text: string) => string): Clean {
   return clean;
 }
 
+/** Parts that arrived apart are cleaned apart, so one that is cut off cannot change how the next is read. */
+const cleanParts = (parts: string[], clean: Clean) => clean(parts.filter(Boolean).map(clean).join("\n"));
+
+const hides = (name: string) => SENSITIVE_KEY.test(name) || IDENTITY_KEY.test(name);
 const isPicture = (value: Row) => /image/i.test(text(value.type)) && ["data", "source", "url", "image_url", "imageUrl"].some(key => value[key] !== undefined);
 
 /** Plain values only, every string and key cleaned, pictures replaced by a word.
  * What a sensitive or identity field holds goes whole, whatever its shape. */
 function cleanValue(value: unknown, clean: Clean, key = "", depth = 0): unknown {
   if (value === null || value === "" || typeof value === "boolean") return value;
-  if (SENSITIVE_KEY.test(key) || IDENTITY_KEY.test(key)) return "[redacted]";
+  if (hides(key)) return "[redacted]";
   if (typeof value === "string") return clean(value);
   if (typeof value === "number") return value;
   if (depth > 12) return "[…]";
-  if (Array.isArray(value)) return value.map((item, index) => typeof value[index - 1] === "string" && FLAG_ALONE.test(value[index - 1] as string) ? "[redacted]" : cleanValue(item, clean, key, depth + 1));
+  if (Array.isArray(value)) return value.map((item, index) => cleanArgument(item, value[index - 1]) ?? cleanValue(item, clean, key, depth + 1));
   if (typeof value !== "object") return undefined;
   const row = value as Row;
   if (isPicture(row)) return { type: "text", text: "[image]" };
   // A header or variable written as a pair says in one field what the other one is.
-  const named = [row.name, row.key, row.header].some(name => typeof name === "string" && (SENSITIVE_KEY.test(name) || IDENTITY_KEY.test(name)));
+  const named = [row.name, row.key, row.header].some(name => typeof name === "string" && hides(name));
   const owner = IDENTITY_OWNER.test(key);
   return Object.fromEntries(Object.entries(row).map(([name, item]) => [clean(name),
     named && name === "value" || owner && /^(?:uu)?id$/i.test(name) ? "[redacted]" : cleanValue(item, clean, name, depth + 1)]));
 }
 
-/** Text that is JSON is cleaned by its fields. Null when it is not JSON, or its
- * fields give nothing away: then it stays as the tool printed it. */
-function cleanJson(value: string, clean: Clean): string | null {
-  if (!/^\s*[{[]/.test(value) || !/[}\]]\s*$/.test(value)) return null;
-  try {
-    const parsed = JSON.parse(value) as unknown, cleaned = cleanValue(parsed, clean);
-    return JSON.stringify(cleaned) === JSON.stringify(parsed) ? null : JSON.stringify(cleaned, null, value.trim().includes("\n") ? 2 : 0);
-  } catch { return null; }
+/** An item of a list that is a command's arguments: where a value begins and ends is known here and nowhere later. Null when it holds no credential. */
+function cleanArgument(item: unknown, previous: unknown): string | null {
+  if (typeof previous === "string" && FLAG_ALONE.test(previous)) return "[redacted]";
+  if (typeof item !== "string") return null;
+  if (typeof previous === "string" && LOGIN_FLAG.test(previous) && item.includes(":")) return "[redacted]";
+  const named = NAMED_ARGUMENT.exec(item);
+  return named && hides(named[2]!) ? `${named[1]}[redacted]` : null;
 }
 
 /** The provider's own clock reading and nothing else its field may carry. */
@@ -102,11 +119,11 @@ const claudeSystem = (at: string | null, id: string, value: string) => claudeRow
 function claudeResultContent(block: Row, result: unknown, clean: Clean): string {
   const content = block.content;
   const shown = typeof content === "string" ? content
-    : Array.isArray(content) ? content.map(part => isPicture(record(part)) || record(part).type === "image" ? "[image]" : text(record(part).text)).filter(Boolean).join("\n") : "";
-  if (shown) return clean(shown);
+    : Array.isArray(content) ? cleanParts(content.map(part => isPicture(record(part)) || record(part).type === "image" ? "[image]" : text(record(part).text)), clean) : "";
+  if (shown) return typeof content === "string" ? clean(shown) : shown;
   if (typeof result === "string") return clean(result);
   const { stdout, stderr } = record(result);
-  return clean([text(stdout), text(stderr)].filter(Boolean).join("\n"));
+  return cleanParts([text(stdout), text(stderr)], clean);
 }
 
 export function claudeTranscriptStep(entry: CloudTranscriptEntry, clean: Clean): CloudTranscriptStep {
@@ -117,11 +134,11 @@ export function claudeTranscriptStep(entry: CloudTranscriptEntry, clean: Clean):
   if (payload.type === "user") {
     const content = typeof message.content === "string" ? [{ type: "text", text: message.content }] : Array.isArray(message.content) ? message.content.map(record) : [];
     const results = content.filter(block => block.type === "tool_result");
-    const words = content.filter(block => block.type === "text").map(block => text(block.text)).filter(Boolean).join("\n");
+    const words = cleanParts(content.filter(block => block.type === "text").map(block => text(block.text)), clean);
     const lines = results.length ? [claudeRow(at, { type: "user", uuid: `event-${id}`, message: { role: "user", content: results.map(block => ({
       type: "tool_result", tool_use_id: clean(text(block.tool_use_id)), is_error: block.is_error === true,
       content: claudeResultContent(block, results.length === 1 ? payload.tool_use_result : undefined, clean) })) } })] : [];
-    if (words) lines.push(claudeSystem(at, `event-${id}`, clean(words)));
+    if (words) lines.push(claudeSystem(at, `event-${id}`, words));
     return step(lines, results.length ? "step" : "input");
   }
   if (payload.type === "assistant") {
@@ -155,13 +172,14 @@ export function codexTranscriptStep(entry: CloudTranscriptEntry, clean: Clean): 
   const lifecycle = (value: Row): CloudTranscriptStep => ({ id, kind: "step", ...(open ? { open } : {}), lines: [line("event_msg", { type: "item_completed", item: { ...value, id },
     ...(at ? { started_at_ms: milliseconds(at) } : {}), ...(endedAt ? { completed_at_ms: milliseconds(endedAt) } : {}) })] });
   if (kind === "usermessage") {
-    const words = (Array.isArray(item.content) ? item.content.map(record) : []).map(part => text(part.text) || (/image/i.test(text(part.type)) ? "[image]" : "")).filter(Boolean).join("\n");
-    return { id, kind: "input", lines: words ? [line("response_item", { type: "message", role: "system", content: [{ type: "input_text", text: clean(words) }] })] : [] };
+    const words = cleanParts((Array.isArray(item.content) ? item.content.map(record) : []).map(part => text(part.text) || (/image/i.test(text(part.type)) ? "[image]" : "")), clean);
+    return { id, kind: "input", lines: words ? [line("response_item", { type: "message", role: "system", content: [{ type: "input_text", text: words }] })] : [] };
   }
   if (kind === "commandexecution") {
-    // One string, so a flag and its value are redacted together.
+    // Cleaned as arguments while their boundaries are known, then once more as the line they are drawn as.
     const argv = Array.isArray(item.command) ? item.command.map(text) : null;
-    const command = argv ? argv.length === 3 && /(?:^|\/)(?:ba|z|da)?sh$/.test(argv[0]!) && /^-[a-z]*c$/.test(argv[1]!) ? argv[2]! : argv.join(" ") : text(item.command);
+    const script = argv?.length === 3 && /(?:^|\/)(?:ba|z|da)?sh$/.test(argv[0]!) && /^-[a-z]*c$/.test(argv[1]!) ? argv[2]! : null;
+    const command = argv && script === null ? (cleanValue(argv, clean) as string[]).join(" ") : script ?? text(item.command);
     return lifecycle({ ...cleanValue(item, clean) as Row, command: clean(command) });
   }
   // Both name a file of the cloud machine; the feed would look for it on this one.
@@ -306,6 +324,7 @@ export function createCloudTranscriptReader(overrides: Partial<CloudTranscriptPo
             throw new CloudTranscriptRefusal("rate_limited", until - now);
           }
           if (error instanceof HostedLoginChanged) throw new CloudTranscriptRefusal("login_changed");
+          if (error instanceof HostedSubmitterUnknown) throw new CloudTranscriptRefusal("submitter_unknown");
           // Embedded pictures can push a page past the byte limit; fewer steps then fit.
           if (error instanceof HostedReplyTooLarge && limit > 1 && !signal.aborted) continue;
           throw error;

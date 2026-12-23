@@ -2123,7 +2123,10 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
                 )}
               </button>
             ) : null}
-            {!compact && canRevealOlder && feed.items.length ? (
+            {/* Supplied lines can be a page that draws nothing with drawn steps
+                before it; with no row there is nothing to scroll either, so the
+                button is the only way back. */}
+            {!compact && canRevealOlder && (feed.items.length || suppliedTail) ? (
               <button
                 className="mb-3 flex w-full items-center justify-center gap-1.5 rounded-control border border-dashed border-border bg-sunken px-3 py-1.5 text-ui font-semibold text-muted [@media(pointer:coarse)]:min-h-11 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
                 disabled={tail.loadingOlder}
@@ -2291,7 +2294,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
                   ? t("common.loadingCap")
                   : tail.error
                     ? t("feed.readFailed", { error: tail.error })
-                    : tail.size === 0
+                    : tail.size === 0 && !tail.hasMore
                     ? t("feed.noOutput")
                     : feed.hiddenServiceCount
                       ? t("feed.onlyService", { count: feed.hiddenServiceCount })

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, jest, test } from "bun:test";
 import { Window as HappyWindow } from "happy-dom";
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -8,16 +8,23 @@ import type { CloudTranscriptStep } from "@/lib/pipelines/cloudTranscriptContrac
 import type { Pipeline } from "@/lib/pipelines/types";
 
 /* The cloud conversation window over the real hook and the real feed: only the
- * route's answers are scripted, and every request the window makes is kept. */
+ * route's answers are scripted, and every request the window makes is kept.
+ * Time stands still unless a case moves it, frames and page timers included. */
 
 const dom = new HappyWindow({ width: 1440, height: 900, url: "http://localhost/" });
 const { MOBILE_LAYOUT_QUERY } = await import("@/lib/attention/eligibility");
 let phone = false;
 (dom as unknown as { matchMedia: (query: string) => unknown }).matchMedia = (query: string) => ({ matches: phone && query === MOBILE_LAYOUT_QUERY, media: query,
   addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, onchange: null, dispatchEvent: () => false });
+/** The page's own timers and frames, on the clock the cases hold. Looked up when called, because each case installs that clock anew. */
+Object.assign(dom, {
+  setTimeout: (run: () => void, ms?: number) => setTimeout(run, ms), clearTimeout: (id: Timer) => clearTimeout(id),
+  setInterval: (run: () => void, ms?: number) => setInterval(run, ms), clearInterval: (id: Timer) => clearInterval(id),
+  requestAnimationFrame: (run: (at: number) => void) => setTimeout(() => run(performance.now()), 16), cancelAnimationFrame: (id: Timer) => clearTimeout(id),
+});
 class TestResizeObserver { observe() {} unobserve() {} disconnect() {} }
 const globals: Record<string, unknown> = {
-  ResizeObserver: TestResizeObserver, requestAnimationFrame: dom.requestAnimationFrame.bind(dom), cancelAnimationFrame: dom.cancelAnimationFrame.bind(dom),
+  ResizeObserver: TestResizeObserver, requestAnimationFrame: dom.requestAnimationFrame, cancelAnimationFrame: dom.cancelAnimationFrame,
   window: dom, document: dom.document, navigator: dom.navigator, Node: dom.Node, HTMLElement: dom.HTMLElement, HTMLButtonElement: dom.HTMLButtonElement, Element: dom.Element,
   Event: dom.Event, CustomEvent: dom.CustomEvent, MouseEvent: dom.MouseEvent, KeyboardEvent: dom.KeyboardEvent, FocusEvent: dom.FocusEvent, getComputedStyle: dom.getComputedStyle.bind(dom),
   sessionStorage: dom.sessionStorage, localStorage: dom.localStorage, IntersectionObserver: undefined, IS_REACT_ACT_ENVIRONMENT: true,
@@ -36,17 +43,26 @@ const claude = (id: string, record: Record<string, unknown>, kind: CloudTranscri
 const input = claude("1", { type: "user", isMeta: true, message: { role: "user", content: "Input part 1/1: build the window" } }, "input");
 const prose = (id: string, text: string) => claude(id, { type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } });
 
-let requests: string[] = [], answer: (url: string) => Response;
+let requests: string[] = [], answer: (url: string) => Response | Promise<Response>;
 const mounted: Root[] = [];
 const reply = (steps: CloudTranscriptStep[], live = true, before: string | null = null) => () => Response.json({ steps, before, live });
 beforeEach(() => {
+  jest.useFakeTimers({ now: Date.parse(AT) });
   phone = false; requests = []; setLocale("en"); answer = reply([input, prose("2", "Reading the brief.")]);
   globalThis.fetch = (async (target: string | URL | Request) => { const url = String(target instanceof Request ? target.url : target); requests.push(url); return answer(url); }) as unknown as typeof fetch;
 });
-afterEach(() => { for (const root of mounted.splice(0)) act(() => root.unmount()); dom.document.body.replaceChildren(); });
-afterAll(async () => { await new Promise(resolve => setTimeout(resolve, 20)); Object.assign(globalThis, kept); });
+afterEach(() => { for (const root of mounted.splice(0)) act(() => root.unmount()); dom.document.body.replaceChildren(); jest.useRealTimers(); });
+afterAll(() => { Object.assign(globalThis, kept); });
 
-const settle = () => act(async () => { for (let index = 0; index < 6; index++) await new Promise(resolve => setTimeout(resolve, 5)); });
+const drain = async () => { for (let index = 0; index < 40; index++) await Promise.resolve(); };
+/** Moves the clock, a frame at a time, and lets what each step released finish. */
+async function pass(ms: number, step = 16) {
+  for (let left = ms; left > 0; left -= step) await act(async () => { jest.advanceTimersByTime(Math.min(step, left)); await drain(); });
+}
+/** What is due now, and the few frames that draw it: far less than any refresh waits. */
+const settle = () => pass(80);
+/** An answer the case gives when it chooses to. */
+const held = () => { let release!: (response: Response) => void; const answered = new Promise<Response>(resolve => { release = resolve; }); return { answered, release }; };
 async function mount(node: React.ReactNode) {
   const root = createRoot(dom.document.body.appendChild(dom.document.createElement("div")) as unknown as HTMLElement);
   mounted.push(root);
@@ -106,6 +122,7 @@ const states: [string, "claude-cloud" | "codex-cloud", string, () => Response, s
   ["a silent Codex turn", "codex-cloud", "running", reply([input]), "codex-silent", "cloudConversation.codexSilent"],
   ["a Codex turn that lists nothing at all", "codex-cloud", "running", reply([]), "codex-silent", "cloudConversation.codexSilent"],
   ["a changed login", "claude-cloud", "running", () => Response.json({ code: "login_changed" }, { status: 409 }), "login_changed", "cloudConversation.loginChanged"],
+  ["a task with no record of its sign-in", "claude-cloud", "passed", () => Response.json({ code: "submitter_unknown" }, { status: 409 }), "submitter_unknown", "cloudConversation.submitterUnknown"],
   ["a session that is gone", "claude-cloud", "passed", () => Response.json({ code: "not_found" }, { status: 404 }), "not_found", "cloudConversation.unreadableHere"],
   ["a slow-down", "codex-cloud", "running", () => Response.json({ code: "rate_limited", retryAfterMs: 60_000 }, { status: 429 }), "rate_limited", "cloudConversation.slowDown"],
   ["an outage", "claude-cloud", "running", () => Response.json({ code: "unavailable" }, { status: 503 }), "late", "cloudConversation.lateFirst"],
@@ -139,7 +156,7 @@ test("Escape and × close the window, reading stops, and neither key nor press r
   expect(q("[data-cloud-conversation]")).toBeNull();
   expect(leaked).toEqual([]);
   const read = requests.length;
-  await settle();
+  await pass(60_000, 1_000);
   expect(requests).toHaveLength(read);
 });
 
@@ -215,4 +232,56 @@ for (const lang of ["en", "uk"] as Locale[]) test.each([
   expect(asked()).toBe(1);
   // The button that was pressed goes off while it loads; focus stays in the window.
   expect(q("[data-cloud-conversation]")!.contains(dom.document.activeElement as unknown as Node)).toBe(true);
+});
+
+for (const outcome of ["a refusal", "earlier steps"] as const) test(`dialog waits for controlled history completion and retains focus: ${outcome}`, async () => {
+  const history = held(), newest = reply([prose("9", "Done.")], false, "older");
+  answer = url => url.includes("before=") ? history.answered : newest();
+  await mount(<Opened pipeline={lane("claude-cloud", "passed")} />);
+  const dialog = q("[data-cloud-conversation]")!;
+  const load = () => all("[data-cloud-conversation] [data-log-feed-scroller] button").find(button => [translate("en", "feed.showEarlier"), translate("en", "common.loading")].includes(button.textContent ?? "")) as HTMLButtonElement | undefined;
+  act(() => load()!.focus());
+  expect(dom.document.activeElement as unknown).toBe(load()!);
+  click(load()!);
+  // Minutes pass, and the window goes on waiting for the one answer it asked for.
+  for (const wait of [0, 80, 120_000]) {
+    await pass(wait, 1_000);
+    expect([load()!.disabled, load()!.textContent]).toEqual([true, translate("en", "common.loading")]);
+    expect(q("[data-cloud-conversation-notice]")).toBeNull();
+    expect(dialog.contains(dom.document.activeElement as unknown as Node)).toBe(true);
+    expect((dom.document.activeElement as unknown as HTMLButtonElement).disabled).not.toBe(true);
+  }
+  expect(requests.filter(url => url.includes("before="))).toHaveLength(1);
+  await act(async () => { history.release(outcome === "a refusal" ? Response.json({ code: "rate_limited", retryAfterMs: 60_000 }, { status: 429 }) : reply([prose("8", "Before that.")], false)()); await drain(); });
+  if (outcome === "a refusal") {
+    expect(q("[data-cloud-conversation-notice]")!.getAttribute("data-cloud-conversation-notice")).toBe("older-rate_limited");
+    expect([load()!.disabled, load()!.textContent]).toEqual([false, translate("en", "feed.showEarlier")]);
+  } else {
+    await settle();
+    expect(all("[data-feed-kind='prose']").map(row => row.textContent!.includes("Before that."))).toEqual([true, false]);
+    expect(q("[data-cloud-conversation-notice]")).toBeNull();
+  }
+  expect(dialog.contains(dom.document.activeElement as unknown as Node)).toBe(true);
+});
+
+test.each([
+  ["claude-cloud", Array.from({ length: 100 }, (_, index): CloudTranscriptStep => ({ id: String(index + 10), kind: "step", lines: [] })), prose("9", "The first step drawn.")],
+  ["codex-cloud", [], { id: "9", kind: "step", lines: [JSON.stringify({ timestamp: AT, type: "event_msg", payload: { type: "item_completed", item: { type: "agentMessage", id: "9", text: "The first step drawn." } } })] } as CloudTranscriptStep],
+] as const)("desktop empty terminal page can open earlier visible steps: %s", async (runtime, silent, first) => {
+  const newest = reply([...silent], false, "older");
+  answer = url => url.includes("before=") ? reply([first], false)() : newest();
+  await mount(<Opened pipeline={lane(runtime, "passed")} />);
+  const asked = () => requests.filter(url => url.includes("/transcript?"));
+  expect(all("[data-feed-key]")).toHaveLength(0);
+  expect(asked()).toHaveLength(1);
+  // The session said things before this page, so the feed may not claim that it never did.
+  expect(q("[data-log-feed-scroller]")!.textContent).toContain(translate("en", "feed.empty"));
+  const load = all("[data-cloud-conversation] button").find(button => button.textContent === translate("en", "feed.showEarlier"));
+  expect(load).toBeDefined();
+  click(load!); await settle();
+  expect(all("[data-feed-key]").map(row => row.textContent!.includes("The first step drawn."))).toEqual([true]);
+  // Nothing earlier is left, and an ended session is not asked again.
+  expect(all("[data-cloud-conversation] button").some(button => button.textContent === translate("en", "feed.showEarlier"))).toBe(false);
+  await pass(120_000, 1_000);
+  expect(asked().map(url => new URL(url, "http://localhost").searchParams.get("before"))).toEqual([null, "older"]);
 });

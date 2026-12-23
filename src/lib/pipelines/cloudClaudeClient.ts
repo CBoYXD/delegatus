@@ -10,7 +10,7 @@ import { prepareClaudeCloudTask, ClaudeTaskError, CLAUDE_TASK_REASONS, claudeTas
 import type { CloudEnvironmentPreparation, PrepareCloudEnvironmentInput } from "@/lib/projects/codexCloudEnvironments";
 import { cloudInputTurn, splitCloudInput } from "./cloudStageInput";
 import { CloudSubmissionNotStartedError } from "./cloudHostedClient";
-import { HostedCloudError, HostedLoginChanged, HostedRateLimit, retryAfterMs, withoutSecrets } from "./cloudHostedErrors";
+import { HostedCloudError, HostedLoginChanged, HostedRateLimit, HostedSubmitterUnknown, retryAfterMs, withoutSecrets } from "./cloudHostedErrors";
 import { boundedJson } from "./cloudReply";
 import type { CloudStageClient, CloudStageSubmitInput, CloudSubmissionReceipt, CloudTaskAccess, CloudTranscriptPage } from "./cloudStage";
 
@@ -315,18 +315,14 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
     return null;
   }
 
-  /** The account's run call happens once. A cause that proves no session lets
+  /** The account's run call happens once, on the login its caller recorded. A cause that proves no session lets
    * the engine retry or fall back; any other answer is reconciled by the nonce. */
-  async function startRun(input: { account: AccountContext; signal: AbortSignal; taskId: string; nonce: string; journaled?: boolean; principal?: string; assertCurrent: () => void }): Promise<string> {
+  async function startRun(input: { account: AccountContext; signal: AbortSignal; taskId: string; nonce: string; journaled?: boolean; auth: ClaudeLogin; assertCurrent: () => void }): Promise<string> {
     const startedAt = dependencies.now();
     let response: Response | null = null;
     input.assertCurrent();
-    const auth = await login(input.account).catch((error: unknown) => {
-      throw error instanceof HostedCloudError ? never(error.message, error.category) : never("Claude Cloud login could not be read", "cloud-limit");
-    });
     try {
-      response = await request(input.account, input.signal, "POST", `/v1/code/triggers/${encodeURIComponent(input.taskId)}/run`, { text: `Delegatus stage run, nonce ${input.nonce}` },
-        { principal: input.principal ?? claudePrincipal(input.account, auth), assertCurrent: input.assertCurrent });
+      response = await claudeRequest(dependencies, input.auth, input.signal, "POST", `/v1/code/triggers/${encodeURIComponent(input.taskId)}/run`, { text: `Delegatus stage run, nonce ${input.nonce}` });
     } catch (error) {
       if (neverOpened(error)) throw never("Claude Cloud could not be reached", "unavailable");
     }
@@ -423,10 +419,13 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
     },
     readTranscript: async (input): Promise<CloudTranscriptPage> => {
       const { sessionId, token } = sessionOf(input);
+      // An organization has many users: with no record of which one submitted, nobody's session is asked for.
+      const submission = input.claudeSubmission;
+      if (!submission?.login) throw new HostedSubmitterUnknown("Claude Cloud");
       // Read once: the login checked here is the one that asks, and the one removed from the answer.
       const auth = await login(input.account);
       if (input.environmentPrincipal && input.environmentPrincipal !== claudePrincipal(input.account, auth)
-        || input.claudeSubmission?.login && input.claudeSubmission.login !== claudeLoginDigest(input.account, auth)) throw new HostedLoginChanged("Claude Cloud");
+        || submission.login !== claudeLoginDigest(input.account, auth)) throw new HostedLoginChanged("Claude Cloud");
       input.assertCurrent();
       const query = new URLSearchParams({ limit: String(input.limit), sort_order: "desc", ...(input.before ? { cursor: input.before } : {}) });
       const body = await answered(() => claudeRequest(dependencies, auth, input.signal, "GET", `/v1/code/sessions/${encodeURIComponent(sessionId)}/events?${query}`), "read", TRANSCRIPT_LIMIT_BYTES);
@@ -434,7 +433,7 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
       if (!Array.isArray(body.data)) throw new HostedCloudError("Claude Cloud events returned an unknown shape", "invalid");
       const rows = body.data.map(record);
       const senders = [...new Set(rows.map(row => row.sent_by_account_id).filter((id): id is string => typeof id === "string" && id.length >= 8))];
-      const unframed = withoutFraming(token, input.claudeSubmission?.nonce);
+      const unframed = withoutFraming(token, submission.nonce);
       return {
         entries: rows.flatMap(row => {
           const sequence = Number(row.sequence_num), payload = record(row.payload);
@@ -465,10 +464,10 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
       if (journal && input.checkpointSubmission) await input.checkpointSubmission(structuredClone(journal));
       input.assertCurrent();
     };
-    /* The user whose login starts the session: its conversation is read back under the same one. */
-    const submitter = claudeLoginDigest(input.account, auth);
-    if (journal && !journal.sessionId && !recovering && submitter) journal.login = submitter;
     if (recovering && !journal) throw new HostedCloudError("Claude Cloud submission has no saved identity", "invalid");
+    /* The user whose login starts the session: it is recovered, and its conversation read, under the same one. */
+    const submitter = claudeLoginDigest(input.account, auth);
+    if (recovering && journal!.login && journal!.login !== submitter) throw new HostedLoginChanged("Claude Cloud");
     let sessionId = journal?.sessionId;
     if (!sessionId && recovering) {
       const list = await read(input.account, input.signal, `/v1/code/sessions?${new URLSearchParams({ trigger_id: input.environmentId, limit: "20" })}`, "read", fence);
@@ -488,7 +487,14 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
       if (matches.length !== 1) throw new HostedCloudError("Claude Cloud submission has no unique nonce match; absence is unproved", "invalid");
       sessionId = matches[0]!;
     }
-    if (!sessionId) sessionId = await startRun({ ...shared, taskId: input.environmentId, nonce, journaled: !!journal, principal });
+    if (!sessionId) {
+      if (journal) {
+        // Saved before the run and sent on this same login, so neither a stop nor a switch between the two can name another user.
+        if (submitter) journal.login = submitter; else delete journal.login;
+        await save().catch(() => { throw never("Claude Cloud submission could not be recorded before its run", "unavailable"); });
+      }
+      sessionId = await startRun({ ...shared, taskId: input.environmentId, nonce, journaled: !!journal, auth });
+    }
     input.assertCurrent();
     if (journal) { journal.sessionId = sessionId; await save(); }
     const receipt = (): CloudSubmissionReceipt => ({ taskId: sessionId!, taskUrl: `https://claude.ai/code/${sessionId!.replace(/^cse_/, "session_")}`,
@@ -559,8 +565,8 @@ function sessionOf(input: CloudTaskAccess): { sessionId: string; token: string }
 /** The conversation window's text without the tokens that bind this session's parts
  * and export to its attempt. They are derived from the nonce, so the nonce goes too.
  * Receipts are matched on the events themselves, never on this text. */
-function withoutFraming(lastToken: string, nonce?: string): (text: string) => string {
-  const known = new Set([lastToken, ...(nonce ? [nonce, ...Array.from({ length: INPUT_PARTS }, (_, part) => partToken(nonce, part))] : [])]);
+function withoutFraming(lastToken: string, nonce: string): (text: string) => string {
+  const known = new Set([lastToken, nonce, ...Array.from({ length: INPUT_PARTS }, (_, part) => partToken(nonce, part))]);
   return text => text
     .replace(/^(Input part \d+\/\d+), nonce [a-f0-9]{32}, token [a-f0-9]{32}, sha256 [a-f0-9]{64}/, "$1")
     .replace(/^\s*Receipt [a-f0-9]{32}[ \t]*(?:\r?\n)*/, "")

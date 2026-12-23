@@ -68,7 +68,7 @@ export type CloudThreadReference = { threadId: string; turnId: string;
 export type ClaudeSubmission = {
   nonce: string;
   startedAt: number;
-  /** Digest of the user who submitted, beside the organization `environmentPrincipal` names. */
+  /** Digest of the user whose login starts the run, beside the organization `environmentPrincipal` names. Saved before that request. */
   login?: string;
   sessionId?: string;
   sent: string[];

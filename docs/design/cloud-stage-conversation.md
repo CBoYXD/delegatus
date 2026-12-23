@@ -10,6 +10,7 @@ nothing it reads is stored.
 | Part | What it does |
 | --- | --- |
 | `CloudStageClient.readTranscript({ before, limit })` | One page, newest first, per call. Claude reads the session's events. Codex uses `thread/read`, `thread/turns/list` and `thread/items/list`, and never `thread/resume`, `turn/*` or `command/exec`. |
+| `src/lib/pipelines/cloudStructuredText.ts` | Finds the JSON inside a tool's output, so it can be redacted by its fields. |
 | `src/lib/pipelines/cloudTranscript.ts` | Finds the attempt and the account that submitted it, limits the reads, redacts every string and turns provider rows into the lines `feed/parse.ts` already reads. |
 | `GET /api/pipelines/[id]/transcript` | `stageId`, `attempt`, `limit` (1 to 100), `before`. The member gate treats it as a raw transcript, like `/api/log`. |
 | `src/hooks/useCloudTail.ts` | Rhythm, catch-up, back-off and scroll back, as a `LogTailState`. |
@@ -37,6 +38,15 @@ nothing it reads is stored.
   and load again on the way back. Further back the newest go, a system row says
   so, refreshes stop, and the end is read afresh when the reader returns to it.
   The parsed feed goes with the window; it takes no place in the local pool.
+- **A page weighs at most half of what a window holds.** A heavier one is asked
+  for again with fewer steps, because the provider continues only from where a
+  page ends, and the size that fitted is used for the next one. A single step
+  heavier than a page is named in its place and not drawn.
+- **A history read belongs to the edge it was asked from.** If the window let
+  its oldest steps go meanwhile, the answer is dropped, and the next scroll back
+  asks from the edge there is now.
+- **A page can hold nothing to draw** (a run of subagent events, an empty last
+  turn). "Show earlier" stays on screen then, on the desktop too.
 - **A continuation leaves sealed.** It is the provider's own text and comes back
   in an address, so it is encrypted for its task with a key that lives as long
   as the process. After a restart an open window says that earlier steps need it
@@ -46,19 +56,28 @@ nothing it reads is stored.
 - **A 429 rests the whole account** for its `Retry-After`, however long, or 60
   seconds; of two at once the later deadline holds. A Codex RPC refused with
   429 or `rateLimitExceeded` counts as one. Other
-  failures double the window's wait up to 60 seconds. Neither touches the
+  failures double the window's wait up to 60 seconds, also for a reader who has
+  just come back to the end: only the ordinary rhythm is skipped on a return. Neither touches the
   attempt's record, so the engine's own failure count is unaffected. The rest is
   kept in memory: after a restart one request finds out again.
 - **A changed login is refused.** The principal recorded at submission is
   compared before the session is read. For Claude it names the organization, so
-  the submission journal also keeps a digest of the user (`login`). The login is
-  read once: the one that was checked is the one that asks and the one removed
-  from the answer. Attempts recorded before those fields existed are read under
-  the recorded account, and the provider decides.
+  the submission journal also keeps a digest of the user (`login`). It is saved
+  before the run is requested, and the run is sent on that same login, so a stop
+  or a switch between the two cannot name another user. Recovery keeps it, and
+  asks nothing under anybody else. To read, the login is looked up once: the one
+  that was checked is the one that asks and the one removed from the answer.
+- **An unproven submitter is refused too.** A Claude attempt recorded before
+  `login` existed, or submitted by a login that names no user, cannot show whose
+  session it is. The window says that there is no record of the sign-in, and the
+  link to the provider's own page stays.
 - **Redaction precedes the line.** The transport removes its own token,
   organization and account ids, then the shared redactors run over each string.
   A field named like a secret, or like an account or organization id, loses its
-  whole value whatever its shape, also in JSON a tool printed. Time fields must
+  whole value whatever its shape. That holds for JSON inside other output too:
+  after a diagnostic, several values in a row, cut off, or written inside a
+  string. Arguments are cleaned while they are still a list, because a value of
+  several words has no end once they are joined. Time fields must
   parse as a time. Claude's part, receipt and export tokens are removed from the
   text; the engine matches them on the events themselves.
   Runs of 300 or more encoded characters are replaced by their length: nobody

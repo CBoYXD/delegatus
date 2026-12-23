@@ -41,7 +41,7 @@ function describedFile(conversation: StageCloudConversation, title: string, live
 
 /** The one line that says why the newest steps are not here, or null when they are. */
 function notice(t: TFunction, locale: Locale, provider: string, conversation: StageCloudConversation, tail: CloudTailState): { kind: string; words: string } | null {
-  if (tail.refused) return { kind: tail.refused, words: t(tail.refused === "login_changed" ? "cloudConversation.loginChanged" : "cloudConversation.unreadableHere") };
+  if (tail.refused) return { kind: tail.refused, words: t(tail.refused === "login_changed" ? "cloudConversation.loginChanged" : tail.refused === "submitter_unknown" ? "cloudConversation.submitterUnknown" : "cloudConversation.unreadableHere") };
   if (tail.late) {
     const next = clock(tail.late.retryAt, locale);
     if (tail.late.reason === "rate_limited") return { kind: "rate_limited", words: t("cloudConversation.slowDown", { provider, next }) };

@@ -15,7 +15,7 @@ afterAll(() => { for (const name of Object.keys(process.env)) if (!(name in save
 
 const { claudeCliSender, createClaudeCloudStageClient, sameClaudeModel } = await import("./cloudClaudeClient");
 const { CloudSubmissionNotStartedError } = await import("./cloudHostedClient");
-const { HostedCloudError, HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge } = await import("./cloudHostedErrors");
+const { HostedCloudError, HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, HostedSubmitterUnknown } = await import("./cloudHostedErrors");
 const { fakeClaudeCloud, sessionShellEnvironment } = await import("./claudeCloud.fixture");
 const { setClaudeCloudTasks } = await import("@/lib/projects/settings");
 const { transcriptSteps } = await import("./cloudTranscript");
@@ -750,17 +750,27 @@ test("a changed subscription principal cannot adopt a saved session receipt", as
   expect(fake.calls).toHaveLength(0);
 });
 
-test("revoking authority during the run's login read prevents the remote write", async () => {
+test.each(["the login is read", "its user is saved"])("authority revoked while %s prevents the remote write", async moment => {
   const fake = provider();
-  let current = true, reads = 0;
+  let current = true;
   const client = createClaudeCloudStageClient({ ...fake.dependencies, readLogin: async account => {
     const login = await fake.dependencies.readLogin!(account);
-    if (++reads === 3) current = false;
+    if (moment === "the login is read") current = false;
     return login;
   } });
-  await expect(client.submit(submitInput({ claudeSubmission: submissionJournal(), assertCurrent: () => { if (!current) throw new Error("superseded"); } }))).rejects.toThrow();
-  expect(fake.runCalls()).toBe(0);
+  await expect(client.submit(submitInput({ claudeSubmission: submissionJournal(), checkpointSubmission: async () => { current = false; },
+    assertCurrent: () => { if (!current) throw new Error("superseded"); } }))).rejects.toThrow();
+  expect(fake.calls).toHaveLength(0);
   expect(fake.sent).toHaveLength(0);
+});
+
+test("a submitting user that cannot be saved proves no run and allows a retry", async () => {
+  const fake = provider();
+  const error = await createClaudeCloudStageClient(fake.dependencies).submit(submitInput({ claudeSubmission: submissionJournal(),
+    checkpointSubmission: async () => { throw new Error("the store is busy"); } })).catch(failure => failure);
+  expect(error).toBeInstanceOf(CloudSubmissionNotStartedError);
+  expect(error.category).toBe("unavailable");
+  expect(fake.calls).toHaveLength(0);
 });
 
 test("a changed prompt cannot replay an already delivered input digest", async () => {
@@ -776,8 +786,10 @@ test("a changed prompt cannot replay an already delivered input digest", async (
 /* ── The conversation window's read ── */
 
 const principalOf = (organization = "org-fixture") => createHash("sha256").update(JSON.stringify([account.home, organization])).digest("hex");
+const loginOf = (user = "user-fixture", organization = "org-fixture") => createHash("sha256").update(JSON.stringify([account.home, organization, user])).digest("hex");
 const openSession = (fake: ReturnType<typeof provider>, count: number) => { fake.open(fake.sessionId, "saved prompt"); for (let index = 1; index <= count; index++) fake.assistant(fake.sessionId, [{ type: "text", text: `step ${index}` }]); };
-const reading = (fake: ReturnType<typeof provider>, overrides: Record<string, unknown> = {}) => ({ ...access({ taskId: fake.sessionId, thread: { threadId: fake.sessionId, turnId: "token" } }), environmentPrincipal: principalOf(), before: null, limit: 5, ...overrides });
+const reading = (fake: ReturnType<typeof provider>, overrides: Record<string, unknown> = {}) => ({ ...access({ taskId: fake.sessionId, thread: { threadId: fake.sessionId, turnId: "token" } }), environmentPrincipal: principalOf(),
+  claudeSubmission: { nonce: "c0ffee".padEnd(32, "0123456789"), login: loginOf() }, before: null, limit: 5, ...overrides });
 
 test("a transcript read is one page, newest first, and its continuation reaches the session's start", async () => {
   const fake = provider(), client = createClaudeCloudStageClient(fake.dependencies);
@@ -826,7 +838,7 @@ test("a transcript page removes the login's token, organization and account ids 
   const fake = provider(), accessToken = ["login", "value", "fixture"].join("-");
   const client = createClaudeCloudStageClient({ ...fake.dependencies, readLogin: async () => ({ accessToken, organization: "org-fixture", expiresAt: 0, accountUuid: "account-uuid-fixture" }),
     fetch: (async () => Response.json({ data: [{ sequence_num: "1", created_at: "2026-11-01T00:00:00Z", sent_by_account_id: "sender-fixture", payload: { type: "assistant" } }], next_cursor: null })) as unknown as typeof fetch });
-  const page = await client.readTranscript!(reading(fake));
+  const page = await client.readTranscript!(reading(fake, { claudeSubmission: { nonce: "c0ffee".padEnd(32, "0123456789"), login: loginOf("account-uuid-fixture") } }));
   expect(page.entries).toEqual([{ id: "1", at: "2026-11-01T00:00:00Z", payload: { type: "assistant" } }]);
   expect(page.scrub(`${accessToken} org-fixture account-uuid-fixture sender-fixture kept`)).toBe("[redacted] [redacted] [redacted] [redacted] kept");
 });
@@ -874,11 +886,71 @@ test("a sign-in that changes around the check never sends a token that was not c
   expect(sent).toHaveLength(1);
 });
 
-test("an attempt recorded before the user was kept, or by a login that names none, is still read by its organization", async () => {
+test("same-organization switch between submit and run cannot misbind the journal", async () => {
+  const fake = provider(), saves: ClaudeSubmission[] = [];
+  let user = "user-a";
+  const client = createClaudeCloudStageClient({ ...fake.dependencies, readLogin: async () => signedInAs(user) });
+  // The other user of the organization signs in once the submission is on record and before its run is asked for.
+  const submitted = await client.submit(submitInput({ claudeSubmission: submissionJournal(), checkpointSubmission: async (next: ClaudeSubmission) => {
+    expect(validClaudeSubmission(JSON.parse(JSON.stringify(next)))).toBe(true);
+    if (!saves.length) expect(fake.runCalls()).toBe(0);
+    saves.push(structuredClone(next)); user = "user-b";
+  } }));
+  const run = fake.calls.find(call => call.path.endsWith("/run"))!;
+  expect([run.login, run.organization]).toEqual(["Bearer login-of-user-a", "org-fixture"]);
+  expect(saves[0]).toMatchObject({ login: loginOf("user-a") });
+  expect(saves[0]!.sessionId).toBeUndefined();
+  expect(new Set(saves.map(save => save.login))).toEqual(new Set([loginOf("user-a")]));
+  const journal = saves.at(-1)!, asked = fake.calls.length;
+  const page = () => client.readTranscript!(reading(fake, { taskId: submitted.taskId, thread: submitted.thread, claudeSubmission: { nonce: journal.nonce, login: journal.login } }));
+  await expect(page()).rejects.toBeInstanceOf(HostedLoginChanged);
+  expect(fake.calls).toHaveLength(asked);
+  // Whoever is let in to read is the one the run was sent as.
+  user = "user-a";
+  expect((await page()).entries.length).toBeGreaterThan(0);
+  expect(fake.calls.at(-1)!.login).toBe(run.login);
+});
+
+test("recovery after run before receipt retains the original user", async () => {
+  const fake = provider();
+  let journal = submissionJournal(), stopped = false, user = "user-a";
+  const client = () => createClaudeCloudStageClient({ ...fake.dependencies, readLogin: async () => signedInAs(user) });
+  const input = () => submitInput({ claudeSubmission: journal, checkpointSubmission: async (next: ClaudeSubmission) => {
+    // Everything the stopped controller had written is what the next one starts from.
+    if (!stopped && next.sessionId) { stopped = true; throw new Error("fixture controller stopped"); }
+    journal = JSON.parse(JSON.stringify(next)) as ClaudeSubmission;
+  } });
+  await expect(client().submit(input())).rejects.toThrow("fixture controller stopped");
+  expect(journal).toMatchObject({ login: loginOf("user-a"), sent: [] });
+  expect(journal.sessionId).toBeUndefined();
+  user = "user-b";
+  const asked = fake.calls.length;
+  expect((await client().recoverSubmission!(input())).state).toBe("unknown");
+  expect([fake.calls.length - asked, fake.sent.length, journal.login]).toEqual([0, 0, loginOf("user-a")]);
+  user = "user-a";
+  const recovered = await client().recoverSubmission!(input());
+  if (recovered.state !== "found") throw new Error("missing receipt");
+  expect([journal.login, journal.complete, fake.runCalls()]).toEqual([loginOf("user-a"), true, 1]);
+  const page = () => client().readTranscript!(reading(fake, { taskId: recovered.receipt.taskId, thread: recovered.receipt.thread, claudeSubmission: { nonce: journal.nonce, login: journal.login } }));
+  user = "user-b";
+  const known = fake.calls.length;
+  await expect(page()).rejects.toBeInstanceOf(HostedLoginChanged);
+  expect(fake.calls).toHaveLength(known);
+  expect(fake.calls.some(call => call.login === "Bearer login-of-user-b")).toBe(false);
+  user = "user-a";
+  expect((await page()).entries.length).toBeGreaterThan(0);
+});
+
+test("unbound Claude attempts refuse a replacement login before events GET", async () => {
+  // A login that names no user submits as before; its conversation has no proven reader.
   const s = await submittedBy(undefined);
   expect(s.saved().login).toBeUndefined();
-  s.signIn(signedInAs("user-b"));
-  expect((await s.client.readTranscript!(s.page())).entries.length).toBeGreaterThan(0);
+  expect(s.saved().complete).toBe(true);
+  for (const reader of [signedInAs("user-b"), signedInAs(undefined)]) for (const claudeSubmission of [{ nonce: s.saved().nonce, login: s.saved().login }, undefined]) {
+    s.signIn(reader);
+    await expect(s.client.readTranscript!(s.page({ claudeSubmission }))).rejects.toBeInstanceOf(HostedSubmitterUnknown);
+  }
+  expect(s.reads()).toBe(0);
 });
 
 test("multipart input and final receipt hide part tokens", async () => {
@@ -888,14 +960,14 @@ test("multipart input and final receipt hide part tokens", async () => {
   const lastToken = tokens.at(-1)!;
   // The agent may repeat a token anywhere, not only where the framing put it.
   s.fake.assistant(s.fake.sessionId, [{ type: "text", text: `The last part carried ${lastToken}, the first ${tokens[1]}.` }]);
+  // Another attempt's nonce knows none of these tokens; the framing's own places, and the last token, still are.
   for (const known of [true, false]) {
     let before: string | null = null, reply = "", pages = 0;
     do {
-      const page: CloudTranscriptPage = await s.client.readTranscript!(s.page({ before, limit: 4, ...(known ? {} : { claudeSubmission: undefined }) }));
+      const page: CloudTranscriptPage = await s.client.readTranscript!(s.page({ before, limit: 4, claudeSubmission: { nonce: known ? s.saved().nonce : "d".repeat(32), login: s.saved().login } }));
       reply += JSON.stringify(await transcriptSteps("claude-cloud", page)); before = page.before; pages++;
     } while (before);
     expect(pages).toBeGreaterThan(2);
-    // Without the journal only the framing's own places, and the last token, are known.
     for (const token of known ? tokens : [lastToken]) expect(reply).not.toContain(token);
     expect(reply).not.toMatch(/Receipt (?:[a-f0-9]{32}|\[redacted\])/);
     expect(reply).toContain("Input part 3/3");

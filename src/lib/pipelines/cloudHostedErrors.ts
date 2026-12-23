@@ -29,6 +29,11 @@ export class HostedLoginChanged extends HostedCloudError {
   constructor(label: string) { super(`${label} login changed since the task was submitted`, "account-limit", true); }
 }
 
+/** Nothing records which user of the account submitted the task, so no login can be shown to be theirs. */
+export class HostedSubmitterUnknown extends HostedCloudError {
+  constructor(label: string) { super(`${label} task has no record of the login that submitted it`, "account-limit", true); }
+}
+
 /** One reply was larger than the transport reads; a smaller page may fit. */
 export class HostedReplyTooLarge extends HostedCloudError {
   constructor(label: string) { super(`${label} reply exceeded its byte limit`, "unavailable", true); }

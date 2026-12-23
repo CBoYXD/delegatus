@@ -106,7 +106,12 @@ describe("a cloud stage's conversation", () => {
     { type: "commandExecution", id: "i3", command: "bun test src/lib/export.test.ts", cwd: "/workspace/project", status: failed ? "failed" : "completed", exitCode: failed ? 1 : 0, durationMs: 4_100, commandActions: [], aggregatedOutput: failed ? "error: Cannot find module './lanes'\n0 pass\n1 fail" : "6 pass\n0 fail" },
     { type: "agentMessage", id: "i4", text: failed ? "The test cannot load: `src/lib/lanes.ts` is missing from this checkout." : "No defects found. The filter keeps finished lanes only, and the empty lane has a test." },
   ];
+  const COMMAND = "bun test src/lib/export.test.ts", OUTPUT = ["6 pass", "0 fail"];
+  /** The same item twice, as Codex lists it: running, then ended with its output and a step after it. */
+  const commandRows = (ended: boolean): Row[] => ended ? codexRows(false) : codexRows(false).slice(0, 4).map((row) => row.id === "i3"
+    ? { type: row.type, id: row.id, command: row.command, cwd: row.cwd, status: "inProgress", commandActions: [] } : row);
   const STATES = {
+    command: { runtime: "codex-cloud", attempt: "running", rows: commandRows(false), live: true, shows: "live" },
     running: { runtime: "claude-cloud", attempt: "running", rows: claudeRows(false), live: true, shows: "live" },
     finished: { runtime: "claude-cloud", attempt: "passed", rows: claudeRows(true), live: false, shows: "ended" },
     failed: { runtime: "codex-cloud", attempt: "failed", rows: codexRows(true), live: false, shows: "ended" },
@@ -115,12 +120,14 @@ describe("a cloud stage's conversation", () => {
     silent: { runtime: "codex-cloud", attempt: "running", rows: codexRows(false).slice(0, 1), live: true, shows: "codex-silent" },
     refused: { runtime: "claude-cloud", attempt: "running", rows: [], live: true, shows: "login_changed" },
   } as const;
-  for (const state of Object.keys(STATES) as (keyof typeof STATES)[]) browserTest(`cloud conversation from the mobile lane and desktop stages: ${state} reads at every width, in both languages and themes`, async () => {
+  const LATER: Partial<Record<keyof typeof STATES, Row[]>> = { command: commandRows(true), running: claudeRows(true).slice(0, 10) };
+  for (const state of Object.keys(STATES) as (keyof typeof STATES)[]) browserTest(state === "command" ? "running Codex command becomes completed in place"
+    : `cloud conversation from the mobile lane and desktop stages: ${state} reads at every width, in both languages and themes`, async () => {
     const { transcriptSteps } = await import("@/lib/pipelines/cloudTranscript");
     const { runtime, attempt, rows, live, shows } = STATES[state];
-    const entries = (list: readonly Row[]) => list.map((payload, index) => ({ id: typeof payload.id === "string" ? payload.id : String(index + 1), at: at(index * 20), endedAt: at(index * 20 + 4), payload })).reverse();
+    const entries = (list: readonly Row[]) => list.map((payload, index) => ({ id: typeof payload.id === "string" ? payload.id : String(index + 1), at: at(index * 20), endedAt: payload.status === "inProgress" ? null : at(index * 20 + 4), payload })).reverse();
     const steps = await transcriptSteps(runtime, { entries: entries(rows), before: null, scrub: (value) => value });
-    const later = state === "running" ? await transcriptSteps(runtime, { entries: entries(claudeRows(true).slice(0, 10)), before: null, scrub: (value) => value }) : steps;
+    const later = LATER[state] ? await transcriptSteps(runtime, { entries: entries(LATER[state]), before: null, scrub: (value) => value }) : steps;
     const cases = (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).flatMap((theme) => [1280, 768, 390].map((width) => ({ lang, theme, width, name: `${state}-${width}-${lang}-${theme}` }))));
     const reads = new Map<string, number>();
     const out = path.join(OUT, state);
@@ -144,6 +151,11 @@ describe("a cloud stage's conversation", () => {
       await page.goto(`${served.base}?case=cloud-conversation&lang=${lang}&runtime=${runtime}&state=${attempt}&pipeline=${name}`);
       const asked: string[] = [];
       page.on("request", (request) => asked.push(new URL(request.url()).pathname));
+      /* A mark that lets the pointer through still hides what is under it, so while places are measured everything answers for its own. */
+      const solid = async <T,>(measure: () => Promise<T>): Promise<T> => {
+        const style = await page.addStyleTag({ content: "* { pointer-events: auto !important; }" });
+        try { return await measure(); } finally { await style.evaluate((node) => (node as Element).remove()); }
+      };
       try {
         const open = page.locator('[data-open-cloud-conversation="build"]');
         await open.waitFor();
@@ -162,11 +174,68 @@ describe("a cloud stage's conversation", () => {
           await page.getByText("All six tests pass.").waitFor();
           if (before.includes("All six tests pass.")) fail("the later step was there from the start");
         }
+        if (state === "command") {
+          /* Whether these words are wholly on screen: every glyph inside each box that cuts, the feed's own edges among them, and nothing else on top. */
+          const unseen = (words: readonly string[]) => solid(() => page.evaluate((wanted) => {
+            const row = document.querySelector("[data-cloud-conversation] [data-watched]");
+            if (!row) return ["the row was replaced"];
+            const nodes: Text[] = [], walk = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+            for (let node = walk.nextNode(); node; node = walk.nextNode()) if (node.parentElement!.checkVisibility()) nodes.push(node as Text);
+            const all = nodes.map((node) => node.data).join("");
+            const place = (offset: number): [Text, number] => { for (const node of nodes) { if (offset <= node.length) return [node, offset]; offset -= node.length; } throw new Error("offset outside the row"); };
+            const why = (from: number, length: number): string | null => {
+              const range = document.createRange(), [start, end] = [place(from + 1), place(from + length)];
+              range.setStart(start[0], start[1] - 1); range.setEnd(...end);
+              let left = 0, top = 0, right = innerWidth, bottom = innerHeight;
+              for (let up: Element | null = start[0].parentElement; up; up = up.parentElement) {
+                const style = getComputedStyle(up), own = up.getBoundingClientRect();
+                if (style.overflowX !== "visible") { left = Math.max(left, own.left); right = Math.min(right, own.right); }
+                if (style.overflowY !== "visible") { top = Math.max(top, own.top); bottom = Math.min(bottom, own.bottom); }
+              }
+              const rects = [...range.getClientRects()].filter((rect) => rect.width >= 1 && rect.height >= 1);
+              if (!rects.length) return "not drawn";
+              for (const rect of rects) {
+                if (rect.left < left - 1 || rect.right > right + 1 || rect.top < top - 1 || rect.bottom > bottom + 1) return `cut at ${[rect.left, rect.top, rect.right, rect.bottom].map(Math.round)} by ${[left, top, right, bottom].map(Math.round)}`;
+                for (const x of [rect.left + 1, (rect.left + rect.right) / 2, rect.right - 1]) {
+                  const hit = document.elementFromPoint(x, (rect.top + rect.bottom) / 2);
+                  if (!hit || !row.contains(hit)) return `covered by ${hit?.outerHTML.slice(0, 80)}`;
+                }
+              }
+              return null;
+            };
+            return wanted.flatMap((text) => {
+              const reasons: string[] = [];
+              for (let from = all.indexOf(text); from >= 0; from = all.indexOf(text, from + 1)) { const reason = why(from, text.length); if (!reason) return []; reasons.push(reason); }
+              return [`${text}: ${reasons.join("; ") || "absent"}`];
+            });
+          }, words));
+          const row = page.locator("[data-cloud-conversation] [data-feed-key]", { has: page.locator('[data-tool-row="running"]') });
+          await row.waitFor();
+          const order = () => page.locator("[data-cloud-conversation] [data-feed-key]").evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-feed-kind")));
+          const before = await order();
+          await row.evaluate((node) => node.setAttribute("data-watched", ""));
+          await row.locator("summary").first().click();
+          await page.clock.runFor(500);
+          const hidden = await unseen([COMMAND]);
+          if (hidden.length) fail(`the running command cannot be read: ${hidden.join(", ")}`);
+          if ((await row.innerText()).includes(OUTPUT[0]!)) fail("the output was there from the start");
+          await page.screenshot({ path: path.join(out, `${name}-running.png`) });
+          await page.clock.runFor(15_000);
+          const ended = page.locator('[data-cloud-conversation] [data-watched] [data-tool-row="done"]');
+          await ended.waitFor({ timeout: 10_000 }).catch(() => fail("the row did not end in place"));
+          await page.clock.runFor(500);
+          const lost = await unseen([COMMAND, ...OUTPUT]);
+          if (lost.length) fail(`the ended command cannot be read: ${lost.join(", ")}`);
+          if (await page.locator("[data-cloud-conversation] [data-tool-row]").count() !== 1) fail("the command has a second row");
+          const after = await order();
+          if (JSON.stringify(after) !== JSON.stringify([...before, "prose"]) || before.at(-1) !== "tool") fail(`the rows moved: ${JSON.stringify([before, after])}`);
+          if (reads.get(name) !== 2) fail(`the end took ${reads.get(name)} reads`);
+        }
         if (state === "lagging") await page.clock.runFor(5_000);
         if (state === "history" && !await page.locator("[data-cloud-conversation-notice]").count()) await page.locator("[data-cloud-conversation] [data-log-feed-scroller] button").first().click();
         await page.locator(`[data-cloud-conversation-state="${shows}"]`).waitFor();
         await page.clock.runFor(500);
-        const reading = await page.evaluate(() => {
+        const reading = await solid(() => page.evaluate(() => {
           const dialog = document.querySelector<HTMLElement>("[data-cloud-conversation]")!, box = dialog.getBoundingClientRect();
           const text = (selector: string) => dialog.querySelector(selector)?.textContent ?? null;
           const feed = dialog.querySelector<HTMLElement>("[data-log-feed-scroller]")!, seen = feed.getBoundingClientRect();
@@ -179,7 +248,7 @@ describe("a cloud stage's conversation", () => {
             if (!words || !parent.checkVisibility() || parent.closest(".sr-only")) continue;
             const range = document.createRange();
             range.selectNodeContents(node);
-            let left = 0, top = 0, right = innerWidth, bottom = innerHeight, scrolls = false;
+            let left = 0, top = 0, right = innerWidth, bottom = innerHeight, scrolls = false, slides = false;
             for (let up: Element | null = parent; up; up = up.parentElement) {
               const style = getComputedStyle(up), own = up.getBoundingClientRect();
               if (style.overflowX !== "visible") {
@@ -189,16 +258,22 @@ describe("a cloud stage's conversation", () => {
                 scrolls ||= inFeed && style.textOverflow === "ellipsis" && up.closest("button, summary, [role='button']") !== null;
                 scrolls ||= up !== feed && style.overflowX !== "hidden" && up.scrollWidth > up.clientWidth;
               }
-              if (style.overflowY !== "visible") { top = Math.max(top, own.top); bottom = Math.min(bottom, own.bottom); }
+              if (style.overflowY !== "visible") {
+                top = Math.max(top, own.top); bottom = Math.min(bottom, own.bottom);
+                slides ||= inFeed && up !== feed && style.overflowY !== "hidden" && up.scrollHeight > up.clientHeight;
+              }
             }
             for (const rect of range.getClientRects()) {
               if (rect.width < 1 || rect.height < 1) continue;
-              // A row scrolled out of the feed is reached by scrolling; what stands beside the feed has no such way.
-              if (inFeed && (rect.bottom <= seen.top + 1 || rect.top >= seen.bottom - 1)) continue;
+              // A line past the feed's edge, or across it, is reached by scrolling while the feed has further to go that way.
+              const above = inFeed && rect.top < seen.top - 1, below = inFeed && rect.bottom > seen.bottom + 1;
+              if (above && feed.scrollTop > 0 || below && feed.scrollTop + feed.clientHeight < feed.scrollHeight - 1) continue;
               glyphs += 1;
-              if (!scrolls && (rect.left < left - 1 || rect.right > right + 1) || !inFeed && (rect.top < top - 1 || rect.bottom > bottom + 1)) { unread.push(`cut: ${words.slice(0, 60)}`); break; }
+              if (!scrolls && (rect.left < left - 1 || rect.right > right + 1) || !slides && (rect.top < top - 1 || rect.bottom > bottom + 1)) { unread.push(`cut: ${words.slice(0, 60)}`); break; }
               const x = (Math.max(rect.left, left) + Math.min(rect.right, right)) / 2, y = (Math.max(rect.top, top) + Math.min(rect.bottom, bottom)) / 2;
-              if (x > left && x < right && y > top && y < bottom && !dialog.contains(document.elementFromPoint(x, y))) { unread.push(`covered: ${words.slice(0, 60)}`); break; }
+              const hit = document.elementFromPoint(x, y), row = parent.closest("[data-feed-key]");
+              // Its own elements may answer for its place, and in a feed row the row's (its control is stretched over the label). Any other part of the window on top hides it.
+              if (x > left && x < right && y > top && y < bottom && !(hit && dialog.contains(hit) && (hit.contains(parent) || parent.contains(hit) || row?.contains(hit)))) { unread.push(`covered: ${words.slice(0, 60)}`); break; }
             }
           }
           const opener = document.querySelector<HTMLElement>("#root [data-open-cloud-conversation]")!.getBoundingClientRect();
@@ -212,7 +287,7 @@ describe("a cloud stage's conversation", () => {
             box: [box.left, box.top, box.right, box.bottom].map(Math.round), view: [innerWidth, innerHeight],
             fileLinks: dialog.querySelectorAll("[data-file-link], img").length, composers: dialog.querySelectorAll("textarea").length,
           };
-        });
+        }));
         readings[name] = { ...reading, reads: reads.get(name), asked: [...new Set(asked)] };
         await page.screenshot({ path: path.join(out, `${name}.png`) });
         if (pageErrors.length) fail(`page errors ${JSON.stringify(pageErrors)}`);

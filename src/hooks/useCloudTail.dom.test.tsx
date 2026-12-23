@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 
 import { buildFeed } from "@/components/feed/parse";
 import { setLocale } from "@/lib/i18n";
-import { TRANSCRIPT_RETAINED, type CloudTranscriptStep } from "@/lib/pipelines/cloudTranscriptContract";
+import { TRANSCRIPT_PAGE_CHARS, TRANSCRIPT_RETAINED, type CloudTranscriptStep } from "@/lib/pipelines/cloudTranscriptContract";
 import type { FileEntry } from "@/lib/types";
 import { gapLine, mergeNewest, useCloudTail, type CloudTailSource, type CloudTailState } from "./useCloudTail";
 
@@ -26,6 +26,8 @@ const range = (from: number, to: number) => Array.from({ length: to - from + 1 }
 type Read = { at: number; before: string | null; limit: number; signal: AbortSignal };
 let session: CloudTranscriptStep[], live: boolean, reads: Read[], answer: ((read: Read) => Response | Promise<Response> | null) | null;
 let root: Root | null = null, state: CloudTailState;
+/** Looks at every state the feed is ever given, not only the one a wait ends on. */
+let watch: ((tail: CloudTailState) => void) | null = null;
 /** One Codex command under one id: running, or ended with its output. */
 const command = (status: "inProgress" | "completed", id = "cmd"): CloudTranscriptStep => ({ id, kind: "step", ...(status === "inProgress" ? { open: true as const } : {}),
   lines: [JSON.stringify({ type: "event_msg", payload: { type: "item_completed", item: { type: "commandExecution", id, command: "sleep 9", status, ...(status === "completed" ? { aggregatedOutput: "the output", exitCode: 0 } : {}) } } })] });
@@ -40,7 +42,7 @@ async function pass(ms: number) {
 }
 function Probe({ source, following }: { source: CloudTailSource; following: boolean }) {
   const tail = useCloudTail(source, following);
-  useLayoutEffect(() => { state = tail; });
+  useLayoutEffect(() => { state = tail; watch?.(tail); });
   return null;
 }
 /** `following` is whether the reader is at the end of the feed. */
@@ -56,7 +58,7 @@ const words = () => buildFeed({ engine: "claude", fmt: "claude", path: "cloud", 
 beforeEach(() => {
   jest.useFakeTimers({ now: Date.UTC(2026, 10, 1) });
   setLocale("en");
-  hidden = false; session = range(1, 3); live = true; reads = []; answer = null;
+  hidden = false; session = range(1, 3); live = true; reads = []; answer = null; watch = null;
   globalThis.fetch = (async (target: string, init: RequestInit) => {
     const query = new URL(target, "http://localhost").searchParams;
     const read = { at: Date.now(), before: query.get("before"), limit: Number(query.get("limit")), signal: init.signal! };
@@ -442,6 +444,119 @@ test("a reader far back in a full window keeps what is on screen while the stage
   expect(state.lines.at(-1)).toBe(session.at(-1)!.lines[0]!);
   session = range(1, 1_411); await pass(5_250);
   expect(state.lines.at(-1)).toBe(session.at(-1)!.lines[0]!);
+});
+
+/** The steps on screen by number, without the markers. */
+const numbers = (lines = state.lines) => lines.flatMap(entry => { const id = (JSON.parse(entry) as { uuid?: string }).uuid; return id === undefined ? [] : [Number(id)]; });
+const chars = (lines = state.lines) => lines.reduce((total, entry) => total + entry.length, 0);
+const unbroken = (ids: number[]) => ids.every((id, index) => !index || id === ids[index - 1]! + 1);
+const pending = () => { let release!: (response: Response) => void; const held = new Promise<Response>(resolve => { release = resolve; }); return { held, release }; };
+
+test.each([true, false])("detached return backs off after 503 (stage running: %p)", async running => {
+  session = range(1, 1_400);
+  await open(claude, false);
+  while (state.lines.length < 1_000) { await older(); await settle(); }
+  session = range(1, 1_410);
+  await pass(5_250);
+  expect(state.lines.at(-1)).toBe(gapLine("claude-cloud", "en", "newer"));
+  live = running;
+  answer = () => Response.json({ code: "unavailable" }, { status: 503 });
+  const from = reads.length;
+  // The return itself does not wait for the rhythm.
+  await open(claude, true); await pass(250);
+  expect(reads).toHaveLength(from + 1);
+  const at = () => reads.slice(from).map(read => read.at - reads[from]!.at);
+  await pass(9_500);
+  expect(at()).toEqual([0]);
+  await pass(750);
+  expect(at()).toEqual([0, 10_000]);
+  await pass(19_250);
+  expect(at()).toHaveLength(2);
+  answer = null;
+  await pass(1_000);
+  expect(at()).toEqual([0, 10_000, 30_000]);
+  expect([state.late, state.lines.at(-1)]).toEqual([null, session.at(-1)!.lines[0]!]);
+});
+
+test("oversized opening and history pages stay bounded and reload in order", async () => {
+  const heavy = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, index) => step(String(from + index), "x".repeat(100_000)));
+  let most = 0, broken = 0;
+  watch = tail => { most = Math.max(most, chars(tail.lines)); if (!unbroken(numbers(tail.lines))) broken++; };
+  session = heavy(1, 230);
+  await open(claude);
+  expect(numbers().at(-1)).toBe(230);
+  expect(chars()).toBeLessThanOrEqual(TRANSCRIPT_PAGE_CHARS);
+  expect(state.lines.length).toBeGreaterThan(20);
+  // Followed at the end, where the oldest go.
+  for (let count = 240; count <= 330; count += 15) { session = heavy(1, count); await pass(5_250); expect(numbers().at(-1)).toBe(count); }
+  live = false; await pass(5_250);
+  // Back to the first step: one page at a time, each joined to the one after it.
+  await open(claude, false);
+  const met = new Set(numbers()), sizes: number[] = [];
+  while (state.hasMore) {
+    const first = numbers()[0]!, asked = reads.length;
+    expect(await older()).toBeGreaterThan(0); await settle();
+    expect(numbers()).toContain(first);
+    for (const id of numbers()) met.add(id);
+    sizes.push(reads.length - asked);
+  }
+  expect(numbers()[0]).toBe(1);
+  expect(met.size).toBe(330);
+  // What fits was found once; later pages are not asked for twice.
+  expect(sizes.slice(1).every(size => size === 1)).toBe(true);
+  await open(claude, true); await pass(250);
+  expect(numbers().at(-1)).toBe(330);
+  expect(most).toBeLessThanOrEqual(TRANSCRIPT_RETAINED.chars);
+  expect(broken).toBe(0);
+});
+
+test("one step heavier than a page is named in its place, and the steps around it load", async () => {
+  let most = 0;
+  watch = tail => { most = Math.max(most, chars(tail.lines)); };
+  const huge = { ...command("inProgress", "2"), lines: ["x".repeat(TRANSCRIPT_RETAINED.chars + 1)] };
+  session = [step("1"), huge, ...range(3, 120)];
+  await open(codex, false);
+  expect(await older()).toBeGreaterThan(0); await settle();
+  expect([state.lines[0], state.lines[1], state.lines[2]]).toEqual([step("1").lines[0]!, gapLine("codex-cloud", "en", "large"), step("3").lines[0]!]);
+  act(() => setLocale("uk"));
+  expect(state.lines[1]).toBe(gapLine("codex-cloud", "uk", "large"));
+  // It ends, and nothing looks for its end any longer.
+  session = [step("1"), { ...huge, open: undefined }, ...range(3, 120)];
+  await pass(15_250);
+  const asked = reads.length;
+  await pass(15_000);
+  expect(reads.slice(asked).map(read => read.limit)).toEqual([30]);
+  expect(state.lines).toHaveLength(120);
+  expect(most).toBeLessThanOrEqual(TRANSCRIPT_RETAINED.chars);
+});
+
+test.each(["answers", "says its position is lost"])("history crossing a live front trim cannot skip the trimmed interval: the late read %s", async kind => {
+  session = range(1, 1_400);
+  await open(claude, false);
+  while (state.lines.length < 1_000) { await older(); await settle(); }
+  expect([numbers()[0], numbers().at(-1)]).toEqual([401, 1_400]);
+  const late = pending();
+  answer = read => read.before === "400" ? late.held : null;
+  let added = -1;
+  await act(async () => { void state.loadOlder().then(count => { added = count; }); await drain(); });
+  expect(state.loadingOlder).toBe(true);
+  // The reader goes back to the end, and the window lets its oldest steps go under the pending read.
+  await open(claude, true);
+  session = range(1, 1_420);
+  await pass(5_250);
+  expect(numbers().at(-1)).toBe(1_420);
+  const trimmed = numbers()[0]!;
+  expect(trimmed).toBeGreaterThan(401);
+  late.release(kind === "answers" ? Response.json({ steps: range(301, 400), before: "300", live: true }) : Response.json({ code: "position_lost" }, { status: 410 }));
+  await settle();
+  expect([added, state.loadingOlder, state.hasMore, numbers()[0]]).toEqual([0, false, true, trimmed]);
+  expect(unbroken(numbers())).toBe(true);
+  answer = null;
+  await open(claude, false);
+  const met = new Set(numbers());
+  while (state.hasMore) { expect(await older()).toBeGreaterThan(0); await settle(); expect(unbroken(numbers())).toBe(true); for (const id of numbers()) met.add(id); }
+  expect(numbers()[0]).toBe(1);
+  expect(met.size).toBe(1_420);
 });
 
 /* ── The merge on its own ── */
