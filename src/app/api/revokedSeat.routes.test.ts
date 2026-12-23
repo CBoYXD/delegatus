@@ -20,6 +20,7 @@ const { installSpawnCapabilityResolver, internalServiceHeaders } = await import(
 const { VIEWER_SPAWN_CAPABILITY_HEADER } = await import("@/lib/agent/capabilityHeader");
 const { productionSpawnCommandDependencies } = await import("@/lib/agent/spawnCommand");
 const { installSeatWriteJudge } = await import("@/lib/orchestrator/seatMutationGate");
+const { addStoredSeatRows, damageStoredRevocation } = await import("@/lib/orchestrator/seatStoreFixture");
 const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, orchestratorSeatFor } = await import("@/lib/orchestrator/seats");
 const { setSeatCommandDependenciesForTests } = await import("@/lib/orchestrator/seatCommand");
 const { installSpawnCapabilityResolverAtStartup } = await import("@/lib/viewerInstrumentation");
@@ -40,6 +41,7 @@ const AT = "2026-12-23T12:00:00.000Z";
 const productionSpawn = { ...productionSpawnCommandDependencies };
 let registry: InstanceType<typeof AgentRegistry>;
 let effects: string[] = [];
+let summarized = 0;
 let sequence = 0;
 
 function agent(name: string) {
@@ -64,7 +66,7 @@ beforeEach(async () => {
   setAgentRegistryForTests(registry);
   // The wiring a serving Viewer installs, not a copy of it.
   await installSpawnCapabilityResolverAtStartup();
-  effects = [];
+  effects = []; summarized = 0;
   retired = agent("retired"); active = agent("active");
   designate(retired.id, "seat-retired-http");
   designate(active.id, "rotation-that-replaced-http");
@@ -74,7 +76,7 @@ beforeEach(async () => {
     spawn: async () => { effects.push("rotation"); return { status: 200, body: { ok: true, conversationId: agent("successor").id, path: path.join(root, "successor.jsonl") } }; },
     deliver: async () => ({ ok: true, outcome: "delivered" }),
     conversationTarget: conversationId => ({ kind: "eligible", conversationId, path: path.join(root, "seat.jsonl"), cwd: root, project: PROJECT, engine: "claude" }),
-    summarizeHandoffs: async () => ({ kind: "fallback", reason: "unavailable" }), launchSettlement: () => ({ kind: "unknown" }), stampRegistryIdentity: () => {},
+    summarizeHandoffs: async () => { summarized++; return { kind: "fallback", reason: "unavailable" }; }, launchSettlement: () => ({ kind: "unknown" }), stampRegistryIdentity: () => {},
     runtimeIdentity: () => ({ engine: null, model: null }), resolvedConversation: conversationId => ({ conversationId, path: path.join(root, "seat.jsonl"), holdsTurns: true, cwd: root }), now: () => AT,
   });
   const account = { engine: "claude" as const, accountId: "fixture-account", kind: "managed" as const, home: path.join(root, "account"), transcriptRoot: path.join(root, "projects"), env: { NODE_ENV: "test" as const } };
@@ -187,4 +189,85 @@ test("a Viewer that has not installed the judge holds a known agent's write, and
   // Its tool policy asked the same question with the call's arguments in hand.
   expect(await send({ method: "POST", path: "/api/prototype-reviews", body: {} }, retired.capability, { headers: internalServiceHeaders("mcp") })).toMatchObject({ by: "next" });
   expect(await send({ method: "POST", path: "/api/prototype-reviews", body: {} }, retired.capability, { headers: { "x-llv-internal-service": `mcp.${"0".repeat(64)}` } })).toMatchObject({ by: "proxy", status: 403 });
+});
+
+/* The successor's mandate carries history after one rotation, so a repeat that
+   re-enters the command pays a summarizer run before it finds the seat (#5490). */
+test("a retired replay only returns its recorded rotation", async () => {
+  const first = await send(rotation("first-real-rotation"), active.capability);
+  expect(first).toMatchObject({ status: 200, by: "route" });
+  const successor = orchestratorSeatFor(PROJECT).active!;
+  const before = { ...world(), summarized };
+  for (const proxied of [true, false]) {
+    expect(await send(rotation("first-real-rotation"), active.capability, { proxied })).toMatchObject({ status: 200, body: {
+      ok: true, replayed: true, conversationId: successor.conversationId, seat: { seatEpoch: successor.seatEpoch }, rotatedFrom: { conversationId: active.id, seatEpoch: (first.body.rotatedFrom as { seatEpoch: number }).seatEpoch }, triggeredBy: first.body.triggeredBy, project: PROJECT } });
+  }
+  expect({ ...world(), summarized }).toEqual(before);
+  // Somebody else's launch is under way, and its key is no way in: not for the
+  // seat replaced now, not for the one replaced before it.
+  const pending = beginOrchestratorSeatIntent({ project: PROJECT, mandate: "Take over.", clientRequestId: "unrelated-launch", mode: "spawn", now: AT });
+  const under = { ...world(), summarized };
+  for (const capability of [active.capability, retired.capability])
+    expect(await send(rotation("unrelated-launch"), capability)).toMatchObject({ status: 403, body: { code: "orchestrator_seat_revoked", admission: "refused" } });
+  // Nor is a rotation that replaced another seat.
+  expect(await send(rotation("first-real-rotation"), retired.capability)).toMatchObject({ status: 403, body: { code: "orchestrator_seat_revoked" } });
+  expect({ ...world(), summarized }).toEqual(under);
+  expect(orchestratorSeatFor(PROJECT).pending).toEqual(pending.seat);
+});
+
+test("a dropped revocation row defers HTTP writes until repaired", async () => {
+  const before = world();
+  const repair = damageStoredRevocation(retired.id, value => { delete value.revokedAt; return value; });
+  for (const capability of [retired.capability, active.capability]) for (const proxied of [true, false])
+    expect(await send(newTask("one-key"), capability, { proxied })).toMatchObject({ status: 503, body: { code: "orchestrator_seat_authority_unavailable", retryable: true, admission: "refused" } });
+  expect(world()).toEqual(before);
+  repair();
+  expect(await send(newTask("one-key"), retired.capability)).toMatchObject({ status: 403, body: { code: "orchestrator_seat_revoked" } });
+  expect(await send(newTask("one-key"), active.capability)).toMatchObject({ status: 200, by: "route" });
+});
+
+test("the operator's own registered session writes through an outage, and an agent beside it waits", async () => {
+  const spawn = registry.beginSpawnRequest({ engine: "claude", cwd: root, explicitProject: PROJECT, launchProfile: { cwd: root, title: "Operator root fixture", role: "root" } });
+  if (spawn.kind !== "created") throw new Error("fixture spawn was not created");
+  registry.completeSpawn(spawn.receipt.launchId, { key: { engine: "claude", sessionId: "operator-root" }, artifactPath: path.join(root, "operator-root.jsonl"),
+    cwd: root, accountId: null, status: "starting", host: null, claimEpoch: 0, claimOwner: null, pendingAction: "spawn" });
+  const operator = registry.rotateSpawnCapabilityForReceipt(spawn.receipt.launchId);
+  process.env.LLV_ROOT_CONVERSATION_ID = spawn.receipt.conversationId;
+  try {
+    damageStoredRevocation(retired.id, () => null);
+    expect(await send(newTask("root-in-outage"), operator)).toMatchObject({ status: 200, by: "route" });
+    expect(await send(newTask("agent-in-outage"), active.capability)).toMatchObject({ status: 503 });
+  } finally { delete process.env.LLV_ROOT_CONVERSATION_ID; }
+});
+
+/* The proxy and the handler both ask, so one mutation used to resolve every
+   revocation ever written, twice, each through its own registry read. */
+test("warm task admission uses bounded alias reads as revocations grow", async () => {
+  const keyed = AgentRegistry.prototype as unknown as { readKeyed: (...args: unknown[]) => unknown };
+  const original = keyed.readKeyed;
+  const judge = () => installedJudge(new Request("http://127.0.0.1/", { headers: { [VIEWER_SPAWN_CAPABILITY_HEADER]: active.capability } }));
+  const readsOf = (run: () => unknown) => {
+    let reads = 0;
+    keyed.readKeyed = function (...args) { reads++; return original.apply(this, args); };
+    try { run(); return reads; } finally { keyed.readKeyed = original; }
+  };
+  const { agentSeatWriteRefusal: installedJudge } = await import("@/lib/orchestrator/seatAuthority");
+  expect(judge()).toBeNull();
+  const few = readsOf(judge);
+  addStoredSeatRows(Array.from({ length: 2_000 }, (_, index) => ({ key: `revocation:${String(5_000 + index).padStart(12, "0")}`,
+    value: { project: PROJECT, conversationId: `conversation_old-${index}`, seatEpoch: 1, revokedAt: AT, successorConversationId: null } })));
+  expect(judge()).toBeNull();
+  expect({ many: readsOf(judge), few: few > 0 }).toEqual({ many: few, few: true });
+  // A revocation, and an identity that turns out to be a revoked one, count at once.
+  const other = agent("other");
+  designate(other.id, "seat-other-http");
+  expect(judge()).toMatchObject({ code: "orchestrator_seat_revoked" });
+  const late = agent("late");
+  const lateJudge = () => installedJudge(new Request("http://127.0.0.1/", { headers: { [VIEWER_SPAWN_CAPABILITY_HEADER]: late.capability } }));
+  expect(lateJudge()).toBeNull();
+  addStoredSeatRows([{ key: "revocation:000000009000", value: { project: PROJECT, conversationId: "conversation_before-migration", seatEpoch: 1, revokedAt: AT, successorConversationId: other.id } }]);
+  expect(lateJudge()).toBeNull();
+  (registry as unknown as { mutate: (change: (file: { conversationAliases: Record<string, string> }) => void) => void })
+    .mutate(file => { file.conversationAliases["conversation_before-migration"] = late.id; });
+  expect(lateJudge()).toMatchObject({ code: "orchestrator_seat_revoked", seat: { successorConversationId: other.id } });
 });

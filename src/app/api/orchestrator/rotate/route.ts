@@ -6,8 +6,8 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { productionDeputyPrincipal } from "@/lib/orchestrator/deputies";
-import { closeStuckSeatIntent, handleOrchestratorRotationRequest, type StuckIntentCloser } from "@/lib/orchestrator/seatCommand";
-import { agentSeatWriteRefusal, repeatsSeatDesignation } from "@/lib/orchestrator/seatAuthority";
+import { closeStuckSeatIntent, handleOrchestratorRotationRequest, recordedRotationAnswer, type StuckIntentCloser } from "@/lib/orchestrator/seatCommand";
+import { agentSeatWriteRefusal, recordedReplacementOf, registryIdentities } from "@/lib/orchestrator/seatAuthority";
 import { seatWriteRefusalResponse } from "@/lib/orchestrator/seatMutationGate";
 import { existingTeamStore } from "@/lib/team/store";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
@@ -25,8 +25,8 @@ import type { ApiError } from "@/lib/types";
    whatever actor reaches this route rotates, whichever surface it came from.
    The contract bans nobody and names everybody — cross-origin is still refused
    below, because that is the perimeter and not an actor rule. A seat that was
-   replaced is the one exception (#5490): it may repeat the rotation that
-   replaced it, which starts nothing, and orders no other. */
+   replaced is the one exception (#5490): it reads back the rotation that
+   replaced it, from the record alone, and orders no other. */
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
@@ -51,8 +51,13 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<Record<stri
   }
   try {
     const replaced = agentSeatWriteRefusal(req);
-    if (replaced && (replaced.retryable || body.closeStuckIntent !== undefined || typeof body.project !== "string" || typeof body.clientRequestId !== "string"
-      || !repeatsSeatDesignation(body.project, body.clientRequestId))) return seatWriteRefusalResponse(replaced);
+    if (replaced) {
+      const recorded = !replaced.retryable && body.closeStuckIntent === undefined && typeof body.project === "string" && typeof body.clientRequestId === "string"
+        ? recordedReplacementOf(callerConversationId(req), body.project, body.clientRequestId, registryIdentities) : null;
+      if (!recorded) return seatWriteRefusalResponse(replaced);
+      const answer = recordedRotationAnswer(recorded);
+      return NextResponse.json(answer.body, { status: answer.status });
+    }
     const actor = teamActor(req);
     /* Closing a stuck intent is not a rotation: it is admitted for the
        operator (their own browser, the Viewer itself, or the team owner),

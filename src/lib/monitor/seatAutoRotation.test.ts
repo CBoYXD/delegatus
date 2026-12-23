@@ -130,6 +130,29 @@ describe("context auto-rotation decision", () => {
       const again = autoRotationStep({ ...base, seat: { ...seat, conversationId: "conversation_3", seatEpoch: 4 }, now: NOW + 48 * 60 * 60_000, state: { ...base.state, autoRotation: auto }, usage: reading(62_000) });
       expect(again).toMatchObject({ kind: "wait", paused: true });
     });
+    /* The pause waits for work the seat may never do. The age limit asks for no
+       work, and it used to be read only while the context asked for nothing. */
+    test("a paused context rotation still honors the independent age limit", () => {
+      const { auto } = run(Array.from({ length: 4 }, () => idle));
+      const check = (hours: number, over: object = {}, autoRotation = auto) => autoRotationStep({ ...base, seat: { ...seat, conversationId: "conversation_3", seatEpoch: 4 }, now: NOW + hours * 3_600_000,
+        state: { ...base.state, autoRotation }, usage: reading(62_000, { startTokens: 60_000, startedAt: at(0) }), ...over });
+      const aged = (maxAgeHours: number) => ({ settings: { ...settings, autoRotate: { ...settings.autoRotate!, maxAgeHours } } });
+      expect(check(5.9)).toMatchObject({ kind: "wait", paused: true });
+      expect(check(6)).toMatchObject({ kind: "rotate", reason: "age", idleReplacements: 3 });
+      expect(check(6).lowered).toBeUndefined();
+      expect(check(11.9, aged(12))).toMatchObject({ kind: "wait", paused: true });
+      expect(check(12, aged(12))).toMatchObject({ kind: "rotate", reason: "age" });
+      expect(check(200, aged(0))).toMatchObject({ kind: "wait", paused: true });
+      // Due, and still only at an idle moment, unasked, and after the hour a failure costs.
+      const mid = check(6, { seat: { ...busy, conversationId: "conversation_3", seatEpoch: 4 } });
+      expect(mid.kind).toBe("wait"); expect(mid.next?.nudged).toBeUndefined();
+      const failed = { ...auto, lastAttempt: { ...attempt("failed", 350), conversationId: "conversation_3", seatEpoch: 4, idleReplacements: 3 } };
+      expect(check(6, {}, failed)).toMatchObject({ kind: "wait", detail: expect.stringContaining("cooldown") });
+      expect(check(6.9, {}, failed)).toMatchObject({ kind: "rotate", reason: "age" });
+      // The replacement carries the count: starting at the trigger again, it waits for its own age.
+      const next = { ...check(6).next!, lastAttempt: { ...attempt("rotated", 360), conversationId: "conversation_3", seatEpoch: 4, successorConversationId: "conversation_4", idleReplacements: 3 } };
+      expect(check(6.1, { seat: { ...seat, conversationId: "conversation_4", seatEpoch: 5 }, usage: reading(62_000, { startTokens: 60_000, startedAt: at(360) }) }, next)).toMatchObject({ kind: "wait", paused: true });
+    });
     test("a seat that worked rotates at once and starts the count again", () => {
       const worked = { start: 20_000, end: 60_000 };
       expect(run([idle, idle, idle, worked, idle, idle, idle, idle]).kinds).toEqual(["rotate", "rotate", "rotate", "rotate", "rotate", "rotate", "rotate", "paused"]);
@@ -184,7 +207,7 @@ describe("context auto-rotation decision", () => {
 describe("context auto-rotation board card", () => {
   const attempt = (over: Partial<AutoRotationAttempt>): AutoRotationAttempt => ({
     id: "seat-autorotate:viewer:3:2026-10-09T02:29:00.000Z", seatEpoch: 3, conversationId: "conversation_before", startedAt: "2026-10-09T02:29:00.000Z",
-    tokens: 720000, windowTokens: 1000000, thresholdPercent: 60, state: "rotated", told: { report: false, card: false }, ...over,
+    tokens: 720000, windowTokens: 1000000, thresholdPercent: 60, triggerTokens: 600000, state: "rotated", told: { report: false, card: false }, ...over,
   });
   const rotated = attempt({ successorConversationId: "conversation_after" });
   const failed = attempt({ state: "failed", error: "successor launch failed; the predecessor was restored" });

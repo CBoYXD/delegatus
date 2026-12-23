@@ -112,7 +112,7 @@ import {
   unbindAccountFromProject,
   type BindingEngine,
 } from "@/lib/accounts/projectBindings";
-import { agentRegistry, readOnlyConversationLookupFromSnapshot, RegistryWriterBusyError, type AgentRegistry, type ConversationLookup, type DeliveryUncertaintyAcknowledgement } from "@/lib/agent/registry";
+import { agentRegistry, conversationIdsResolvingTo, readOnlyConversationLookupFromSnapshot, RegistryWriterBusyError, type AgentRegistry, type ConversationLookup, type DeliveryUncertaintyAcknowledgement } from "@/lib/agent/registry";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { ENGINE_MODELS, validateLaunchModel } from "@/lib/agent/models";
 import { nativeCallerSources } from "@/lib/attention/nativeCallerSources";
@@ -225,8 +225,8 @@ import { checkoutDeploymentByIdempotencyKey } from "@/lib/selfUpdate/deployments
 import { statePath } from "@/lib/configDir";
 import { readStateCollectionRevisions } from "@/lib/state/sqliteStateStore";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
-import { activeOrchestratorSeats, canonicalOrchestratorProject, orchestratorRevocations, orchestratorSeatFor, orchestratorSeatIdentityForConversation, orchestratorSeatSlotFor, readOrchestratorSeatFileOrNull, revokedOrchestratorSeatConversationsOrUnknown, rotationRecordOrUnknown, type OrchestratorSeat } from "@/lib/orchestrator/seats";
-import { formerSeatHandoff, repeatsSeatDesignation, revokedSeatPipelineRefusal, seatWriteRefusal, SeatRevocationStoreUnavailableError, type RevokedSeat } from "@/lib/orchestrator/seatAuthority";
+import { activeOrchestratorSeats, canonicalOrchestratorProject, designationStanding, orchestratorRevocations, orchestratorSeatFor, orchestratorSeatIdentityForConversation, orchestratorSeatSlotFor, readOrchestratorSeatFileOrNull, revokedOrchestratorSeatConversationsOrUnknown, rotationRecordOrUnknown, type OrchestratorSeat } from "@/lib/orchestrator/seats";
+import { formerSeatHandoff, recordedReplacementOf, registryIdentities, revokedSeatPipelineRefusal, seatWriteRefusal, SeatRevocationStoreUnavailableError, type ConversationIdentities, type RevokedSeat } from "@/lib/orchestrator/seatAuthority";
 import { isCurrentOperatorSeat, productionManagerAuthoritySources } from "@/lib/orchestrator/managerAuthoritySources";
 import { cloneFileCallBudgetMs } from "@/lib/externalRelay/cloneToolBudget";
 import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SYSTEM_PROMPT } from "@/lib/orchestrator/prompt";
@@ -930,7 +930,9 @@ async function dispatchViewerControl(
       ...(text(result.code) ? { code: text(result.code) } : {}),
       // The failed condition behind a stable refusal code, a short identifier.
       ...(/^[a-z][a-z_]{0,63}$/.test(text(result.reason)) ? { reason: text(result.reason) } : {}),
-      ...(result.admission === "refused" ? { admission: "refused" } : {}),
+      ...(result.admission === "refused" ? { admission: "refused",
+        // The rotation route refused before it looked at the seat, and says the same request may come again.
+        ...(pathname === "/api/orchestrator/rotate" && result.retryable === true ? { retryable: true } : {}) } : {}),
       ...(typeof result.expectedRevision === "number" || result.expectedRevision === null ? { expectedRevision: result.expectedRevision } : {}),
       ...(typeof result.retryAfterSeconds === "number" ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
       ...(pathname === "/api/external-relay/clone-requests" && result.code === "clone_request_open" && objectRecord(result.open) ? { open: result.open } : {}),
@@ -2894,10 +2896,10 @@ const PIPELINE_CREATION_QUEUED_NOTE = "Pipeline state is not writable right now 
 
 function assertPipelineSeatAuthority(dependencies: ViewerMcpDomainDependencies, src?: unknown): void {
   const caller = attributionOf(dependencies).conversationId;
-  const snapshot = dependencies.registrySnapshot?.();
-  const lookup = snapshot ? readOnlyConversationLookupFromSnapshot(snapshot) : null;
-  const source = !caller && typeof src === "string" ? lookup?.conversationForPath(src.trim()) : null;
-  const refusal = revokedSeatPipelineRefusal(caller ?? source?.id ?? null, id => lookup?.canonicalConversationId(id as `conversation_${string}`) ?? id);
+  if (caller && caller === operatorConversation(dependencies)) return;
+  const source = !caller && typeof src === "string" && dependencies.registrySnapshot
+    ? readOnlyConversationLookupFromSnapshot(dependencies.registrySnapshot()).conversationForPath(src.trim()) : null;
+  const refusal = revokedSeatPipelineRefusal(caller ?? source?.id ?? null, seatIdentities(dependencies));
   if (refusal) throw new McpToolRefusal(refusal, { code: "orchestrator_seat_revoked", status: 403 });
 }
 
@@ -3114,8 +3116,8 @@ function pipelineSourceAuthority(dependencies: ViewerMcpDomainDependencies, cont
     const principal = conversationWorkspacePrincipal(dependencies.workspaceConversation ?? registry, authority.conversationId);
     const caller = attributionOf(dependencies);
     for (const id of new Set([authority.conversationId, caller.conversationId])) {
-      const revoked = revokedSeatPipelineRefusal(id,
-        value => readOnlyConversationLookupFromSnapshot(registry).canonicalConversationId(value as `conversation_${string}`) ?? value);
+      if (id === operatorConversation(dependencies)) continue;
+      const revoked = revokedSeatPipelineRefusal(id, seatIdentities(dependencies));
       if (revoked) throw new McpToolRefusal(revoked, { code: "orchestrator_seat_revoked", status: 403 });
     }
     return JSON.stringify([authority, caller, generation.id, generation.path, conversation.projectOwnership, principal]);
@@ -5489,6 +5491,10 @@ function orchestratorProjectBinding(
         return await run(resolved.get(args) ?? await resolve(args), context);
       } catch (error) {
         const refusal = orchestratorDispatchRefusal(error);
+        // Nothing was admitted and the condition passes: the key stays usable.
+        if (refusal?.details.retryable === true) throw new McpUnadmittedRefusal(refusal.message, {
+          ...refusal.details, code: text(refusal.details.code) || "orchestrator_refused",
+        });
         if (refusal) throw new McpToolRefusal(refusal.message, {
           ...refusal.details,
           code: text(refusal.details.code) || "orchestrator_refused",
@@ -5554,6 +5560,8 @@ async function getOrchestrator(args: McpToolArgs, dependencies: ViewerMcpDomainD
   const project = canonicalOrchestratorProject(required(args, "project"));
   const full = fullAnswer(args);
   const { active, pending, history } = orchestratorSeatFor(project);
+  const designation = text(args.designation) ? { designation: designationStanding(project, text(args.designation), Date.now(),
+    pending?.intent.clientRequestId === text(args.designation) ? agentRegistry().spawnReceiptForClientAttempt(text(args.designation))?.createdAt : null) } : {};
   const remote = await readRemoteAgentRows(project);
   const linkedSeats = linkedContext().links.filter(link => link.projects.has(project)).map(link => {
     const row = remote.rows.find(row => row.install === link.install && row.seat === 1);
@@ -5599,7 +5607,7 @@ async function getOrchestrator(args: McpToolArgs, dependencies: ViewerMcpDomainD
     readMore: "get_orchestrator with full:true returns the mandate, the role table, the pending intent, intentHistory and lineage in full.",
   };
   if (!active?.conversationId) {
-    return redactPayload({ ...base, designated: false, seat: null, health: null, rotation: null });
+    return redactPayload({ ...base, ...designation, designated: false, seat: null, health: null, rotation: null });
   }
 
   const registry = agentRegistry();
@@ -5669,6 +5677,7 @@ async function getOrchestrator(args: McpToolArgs, dependencies: ViewerMcpDomainD
     : [];
   return redactPayload({
     ...base,
+    ...designation,
     designated: true,
     seat: full ? active : compactOrchestratorSeat(active),
     seatEpoch: active.seatEpoch,
@@ -7214,8 +7223,9 @@ export function captureBoardCaller(dependencies: ViewerMcpDomainDependencies, co
     const id = authority && authority.kind !== "unidentified" ? authority.conversationId : caller.via?.deputy ?? caller.conversationId;
     const inspect = (lookup: Pick<ConversationLookup, "conversation" | "canonicalConversationId"> | null, registry?: RegistrySnapshot) => {
       for (const owner of new Set([id, caller.conversationId])) {
+        if (authority?.kind === "root" && owner === authority.conversationId) continue;
         try {
-          if (revokedSeatPipelineRefusal(owner, value => lookup?.canonicalConversationId(value as `conversation_${string}`) ?? value)) {
+          if (revokedSeatPipelineRefusal(owner, seatIdentities(dependencies))) {
             throw new McpToolRefusal("the caller's orchestrator designation was revoked", { code: "orchestrator_seat_revoked", retryable: false });
           }
         } catch (error) {
@@ -9154,36 +9164,49 @@ function handsOffToSuccessor(tool: McpToolName, args: McpToolArgs, seat: Revoked
   }
 }
 
-/** Registry aliases for a seat lookup, read once and only when a revocation
-    has to be compared. An unreadable registry throws: it proves no identity. */
-function seatAliasResolver(dependencies: Pick<ViewerMcpDomainDependencies, "registrySnapshot">): (id: string) => string {
-  let lookup: ReturnType<typeof readOnlyConversationLookupFromSnapshot> | null = null;
+/** Every id a seat row may name a caller by. An unreadable registry throws: it
+    proves no identity. */
+function seatIdentities(dependencies: Partial<Pick<ViewerMcpDomainDependencies, "registrySnapshot">>): ConversationIdentities {
+  const read = dependencies.registrySnapshot;
+  if (typeof read !== "function") return id => [id];
+  if (read === productionDomainDependencies.registrySnapshot) return registryIdentities;
   return id => {
-    if (typeof dependencies.registrySnapshot !== "function") return id;
-    lookup ??= readOnlyConversationLookupFromSnapshot(dependencies.registrySnapshot());
-    return lookup.canonicalConversationId(id as `conversation_${string}`) ?? id;
+    // A reader without a registry has no aliases to add, as in the board read above it.
+    const snapshot = read() as RegistrySnapshot | null;
+    if (!snapshot) return [id];
+    const canonical = readOnlyConversationLookupFromSnapshot(snapshot).canonicalConversationId(id as `conversation_${string}`);
+    return [id, ...conversationIdsResolvingTo(snapshot, canonical)];
   };
+}
+
+/** The operator's own identified session, or null. No seat record decides for
+    it (#5490); an agency or a deputy the same call is attributed to is still
+    asked about. */
+function operatorConversation(dependencies: Partial<Pick<ViewerMcpDomainDependencies, "attentionAuthority">>): string | null {
+  if (typeof dependencies.attentionAuthority !== "function") return null;
+  const authority = authorityOf(dependencies as Pick<ViewerMcpDomainDependencies, "attentionAuthority">);
+  return authority.kind === "root" ? authority.conversationId : null;
 }
 
 /** The replaced seat behind a send_message_to_orchestrator that names its own
     project, whose seat a successor holds now (#5490). */
 function formerSeatRelaySender(args: McpToolArgs, conversationId: string | null, dependencies: ViewerMcpDomainDependencies): ReturnType<typeof formerSeatHandoff> {
   if (!conversationId || !text(args.project) || text(args.machine)) return null;
-  const resolve = seatAliasResolver(dependencies);
+  const identities = seatIdentities(dependencies);
   // Most callers never held a seat; they end here before any project lookup.
-  const refusal = seatWriteRefusal(conversationId, resolve);
+  const refusal = seatWriteRefusal(conversationId, identities);
   if (refusal?.code !== "orchestrator_seat_revoked") return null;
-  return formerSeatHandoff(conversationId, resolveOrchestratorToolProject(text(args.project), dependencies), resolve);
+  return formerSeatHandoff(conversationId, resolveOrchestratorToolProject(text(args.project), dependencies), identities);
 }
 
-/** The rotation or designation behind the current or launching seat, asked for
-    again under its own key. */
-function repeatsSeatIntent(tool: McpToolName, args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): boolean {
-  if ((tool !== "rotate_orchestrator" && tool !== "create_orchestrator") || args.closeStuckIntent !== undefined) return false;
+/** The rotation that replaced this caller, asked for again under its own key:
+    the route answers it from the seat record and starts nothing. */
+function repeatsOwnRotation(tool: McpToolName, args: McpToolArgs, caller: string, dependencies: ViewerMcpDomainDependencies): boolean {
+  if (tool !== "rotate_orchestrator" || args.closeStuckIntent !== undefined) return false;
   const key = text(args.clientRequestId);
   if (!text(args.project) || !key) return false;
   try {
-    return repeatsSeatDesignation(resolveOrchestratorToolProject(text(args.project), dependencies, false), spawnAttemptId(key));
+    return recordedReplacementOf(caller, resolveOrchestratorToolProject(text(args.project), dependencies, false), spawnAttemptId(key), seatIdentities(dependencies)) !== null;
   } catch {
     return false;
   }
@@ -9191,19 +9214,20 @@ function repeatsSeatIntent(tool: McpToolName, args: McpToolArgs, dependencies: V
 
 /** A mutating call of a seat whose revocation is recorded (#5490, #1509), or of
     an agent whose standing cannot be read. The caller is the server's own
-    attribution, never an argument; the operator is no conversation and is not
-    asked about. What a replaced seat may still do needs no record. */
+    attribution, never an argument; the operator is not asked about, whether the
+    call names no conversation or the operator's own session. What a replaced seat may still do needs no record. */
 function revokedSeatVerdict(tool: McpToolName, args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): McpToolVerdict {
   if (typeof dependencies.attentionAuthority !== "function" || revokedSeatMayCall(tool, args)) return { allowed: true };
   const authority = authorityOf(dependencies);
   const attribution = attributionOf(dependencies);
   const callers = new Set([authority.kind === "unidentified" ? null : authority.conversationId, attribution.conversationId, attribution.via?.deputy]);
-  const resolveAlias = seatAliasResolver(dependencies);
+  callers.delete(operatorConversation(dependencies));
+  const identities = seatIdentities(dependencies);
   for (const caller of callers) {
-    const refusal = caller ? seatWriteRefusal(caller, resolveAlias) : null;
+    const refusal = caller ? seatWriteRefusal(caller, identities) : null;
     if (!refusal) continue;
     if (refusal.code === "orchestrator_seat_authority_unavailable") return { allowed: false, code: refusal.code, error: refusal.error, retryable: true };
-    return repeatsSeatIntent(tool, args, dependencies) || handsOffToSuccessor(tool, args, refusal.seat, dependencies)
+    return repeatsOwnRotation(tool, args, caller!, dependencies) || handsOffToSuccessor(tool, args, refusal.seat, dependencies)
       ? { allowed: true } : { allowed: false, code: refusal.code, error: `${refusal.error}. This conversation was replaced, so ${tool} changes nothing. Hand anything still owed to the successor with send_message; reads still work.` };
   }
   return { allowed: true };
@@ -9540,8 +9564,7 @@ function nativeOrchestratorRelayCaller(onlyLegatus = false): (() => string) | nu
     const pinned = generation();
     const seat = onlyLegatus ? undefined : authorizedManagerSeats(productionManagerAuthoritySources())
       .find(candidate => candidate.conversationId === id);
-    const canonical = (value: string) => agentRegistry().canonicalConversationId(value as `conversation_${string}`);
-    const standing = seat?.project || legatus ? null : seatWriteRefusal(id, canonical);
+    const standing = seat?.project || legatus ? null : seatWriteRefusal(id, registryIdentities);
     const former = standing?.code === "orchestrator_seat_revoked" ? standing.seat.project : null;
     // This handoff repairs relays of a seat, designated or replaced, only. Other
     // producers retain their existing authenticated capability and operator paths.
@@ -9555,7 +9578,7 @@ function nativeOrchestratorRelayCaller(onlyLegatus = false): (() => string) | nu
         || orchestratorSeatFor(project).active?.seatEpoch !== epoch
         || ((onlyLegatus || !authorizedManagerSeats(productionManagerAuthoritySources()).some(candidate => candidate.conversationId === id && candidate.project === project))
           && currentLegatusSeat(id)?.project !== project
-          && !(former && formerSeatHandoff(id, project, canonical)))) return refused();
+          && !(former && formerSeatHandoff(id, project, registryIdentities)))) return refused();
       return id;
     };
   });

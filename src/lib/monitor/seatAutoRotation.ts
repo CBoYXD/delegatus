@@ -50,8 +50,12 @@ export interface AutoRotationAttempt {
   reason?: AutoRotationReason;
   /** The age limit an age rotation crossed. */
   maxAgeHours?: number;
-  /** Set when a context rotation fired below the configured percentage: the
-      trigger in force, and the compaction point it was lowered for. */
+  /** The context size that was the trigger when a context rotation fired.
+      Absent on attempts an earlier release recorded: their size says how far
+      the context got, never which trigger it crossed on the way (#5490). */
+  triggerTokens?: number;
+  /** Set when that trigger sat below the configured percentage: the trigger,
+      and the compaction point it was lowered for. */
   lowered?: { triggerTokens: number; compactAtTokens: number };
   /** Automatic replacements in a row, this one included, of seats that had
       done no work. Absent when this one had. */
@@ -61,9 +65,18 @@ export interface AutoRotationAttempt {
   error?: string;
   told: { report: boolean; card: boolean };
 }
+/** The wrap-up message as it was handed to the transport, kept while nobody can
+    say whether it arrived. The same key and the same bytes go out again only
+    once its holder proves the first send lost. */
+export interface AutoRotationNudgeSend {
+  clientMessageId: string;
+  text: string;
+  operationId: string | null;
+  lost?: true;
+}
 export interface SeatAutoRotationState {
   overSince?: { seatEpoch: number; at: string };
-  nudged?: { seatEpoch: number; at: string };
+  nudged?: { seatEpoch: number; at: string; send?: AutoRotationNudgeSend };
   lastAttempt?: AutoRotationAttempt;
   failureTold?: { seatEpoch: number; id: string; resolved: boolean };
   /** The context size at which Claude last compacted this project's seat on
@@ -140,17 +153,17 @@ function attemptUsage(a: AutoRotationAttempt): string {
     : a.tokens !== null ? `${a.tokens} tokens, provider-reported` : "not reported";
 }
 
-/** A context rotation recorded before `lowered` existed, that fired below its
-    configured percentage. Which lower trigger it crossed was never recorded. */
+/** A context rotation of a release that did not record its trigger. A delayed
+    check can find the context far past a lowered trigger and past the
+    configured percentage too, so the size settles neither. */
 function triggerUnrecorded(a: AutoRotationAttempt): boolean {
-  return (a.reason ?? "context") === "context" && !a.lowered && a.tokens !== null && !!a.windowTokens
-    && a.tokens < a.windowTokens * a.thresholdPercent / 100;
+  return (a.reason ?? "context") === "context" && !a.lowered && a.triggerTokens === undefined;
 }
 
 /** The configured percentage, and the trigger in force when that was lower. */
 function thresholdWords(a: AutoRotationAttempt, locale: "en" | "uk"): string {
   const percent = locale === "en" ? `threshold ${a.thresholdPercent}%` : `поріг ${a.thresholdPercent}%`;
-  if (triggerUnrecorded(a)) return locale === "en" ? `${percent}, lower trigger in force not recorded` : `${percent}, нижчу межу, що діяла тоді, не записано`;
+  if (triggerUnrecorded(a)) return locale === "en" ? `${percent}, trigger in force not recorded` : `${percent}, межу, що діяла тоді, не записано`;
   if (!a.lowered) return percent;
   return locale === "en"
     ? `${percent}, trigger lowered to ${a.lowered.triggerTokens} tokens below Claude's compaction at ${a.lowered.compactAtTokens}`
@@ -161,7 +174,7 @@ function attemptCause(a: AutoRotationAttempt): string {
   if (a.reason === "compaction") return `Claude had already compacted this conversation on its own${a.tokens !== null ? ` at ${a.tokens} tokens` : ""}`;
   if (a.reason === "age") return `the conversation was older than ${a.maxAgeHours ?? "the configured"} hours`;
   if (a.lowered) return `the context reached the rotation trigger of ${a.lowered.triggerTokens} tokens, lowered from the ${a.thresholdPercent}% threshold to stay under the ${a.lowered.compactAtTokens} tokens at which Claude compacted this model's seat`;
-  if (triggerUnrecorded(a)) return `the context reached ${a.tokens} tokens, under the configured ${a.thresholdPercent}% threshold; the lower trigger in force then was not recorded`;
+  if (triggerUnrecorded(a)) return `the context had reached ${a.tokens} tokens; the trigger in force then was not recorded`;
   return `the context reached the threshold of ${a.thresholdPercent}%`;
 }
 
@@ -204,12 +217,13 @@ export function autoRotationCardNotice(a: AutoRotationAttempt, locale: "en" | "u
 }
 
 /** What the board card says while automatic replacement is paused. */
-function pauseCardNotice(tenure: NonNullable<SeatAutoRotationState["tenure"]>, usage: SeatContextUsage | null, locale: "en" | "uk"): AutoRotationCardNotice {
+function pauseCardNotice(tenure: NonNullable<SeatAutoRotationState["tenure"]>, usage: SeatContextUsage | null, locale: "en" | "uk", maxAgeHours: number): AutoRotationCardNotice {
   const count = tenure.idleReplacements;
+  const age = !maxAgeHours ? "" : locale === "en" ? ` or its conversation is ${maxAgeHours} h old` : ` чи його розмові не мине ${maxAgeHours} год`;
   return {
     text: locale === "en"
-      ? `Automatic rotation paused\nThe last ${count} orchestrators filled up before doing any work. The current one stays until it has worked, or until you change the rotation setting.`
-      : `Автоматичну ротацію призупинено\nОстанні ${count} оркестратори заповнилися, ще не попрацювавши. Поточний лишається, доки не попрацює або доки ви не зміните налаштування ротації.`,
+      ? `Automatic rotation paused\nThe last ${count} orchestrators filled up before doing any work. The current one stays until it has worked${age}, or until you change the rotation setting.`
+      : `Автоматичну ротацію призупинено\nОстанні ${count} оркестратори заповнилися, ще не попрацювавши. Поточний лишається, доки не попрацює${age} або доки ви не зміните налаштування ротації.`,
     record: `Automatic rotation paused after ${count} replacements in a row without work between them. Current orchestrator: ${tenure.conversationId}; context at its start ${tenure.startTokens ?? "not reported"}, now ${usage?.tokens ?? "not reported"} of ${usage?.windowTokens ?? "unknown"} tokens.`,
   };
 }
@@ -288,9 +302,10 @@ export function autoRotationStep(input: {
   }
   const maxAgeHours = autoRotateMaxAgeHours(settings.autoRotate);
   const started = usage?.startedAt ? Date.parse(usage.startedAt) : NaN;
+  const aged = maxAgeHours > 0 && Number.isFinite(started) && now - started >= maxAgeHours * 3_600_000;
   if (windowKnown && measured && usage!.tokens! >= triggerTokens!) reason = "context";
   else if ((usage?.compaction?.count ?? 0) > 0) reason = "compaction";
-  else if (maxAgeHours > 0 && Number.isFinite(started) && now - started >= maxAgeHours * 3_600_000) reason = "age";
+  else if (aged) reason = "age";
   if (!reason) {
     if (!windowKnown) return answer("none", `no context window is known for ${usage?.engine ?? "unknown"} ${usage?.model ?? "unknown"}`);
     if (!measured) return answer("wait", "usage is an estimate; waiting for a provider-reported figure");
@@ -304,7 +319,10 @@ export function autoRotationStep(input: {
   const worked = tenure.startTokens !== null && peak - tenure.startTokens >= (triggerTokens ?? peak) * AUTO_ROTATE_WORK_SHARE;
   idleReplacements = reason === "age" ? tenure.idleReplacements : worked ? 0 : tenure.idleReplacements + 1;
   if (reason !== "age" && idleReplacements > AUTO_ROTATE_IDLE_REPLACEMENTS) {
-    return { ...answer("wait", `paused: the last ${tenure.idleReplacements} automatic replacements had no work between them`), paused: true };
+    if (!aged) return { ...answer("wait", `paused: the last ${tenure.idleReplacements} automatic replacements had no work between them`), paused: true };
+    // The pause holds what the context asks for. The age limit is hours apart and still due.
+    reason = "age";
+    idleReplacements = tenure.idleReplacements;
   }
   /* The hour stops retry loops. A rotation that succeeded has nothing to retry,
      and holding its successor let a fresh seat run far past its trigger (#5490). */
@@ -317,7 +335,7 @@ export function autoRotationStep(input: {
       : reason === "age" ? `conversation older than ${maxAgeHours} hours; rotating at an idle point` : "context threshold reached at an idle point");
   }
   // An old conversation waits for its next idle moment; only context pressure asks the seat to wrap up.
-  if (reason !== "age" && busy && settings.enabled && next?.nudged?.seatEpoch !== seat.seatEpoch
+  if (reason !== "age" && busy && settings.enabled && (next?.nudged?.seatEpoch !== seat.seatEpoch || next.nudged.send?.lost)
     && now - Date.parse(next!.overSince!.at) >= AUTO_ROTATE_NUDGE_AFTER_MS) {
     next = { ...next, nudged: { seatEpoch: seat.seatEpoch, at: new Date(now).toISOString() } };
     return answer("nudge", "seat is mid-turn; asking it to finish and hand off");
@@ -430,6 +448,21 @@ export async function runSeatAutoRotation(
   };
   // Complete unfinished notices before replacing their attempt with a retry.
   if (!await tell()) return "auto-rotation: operator notice write is pending";
+  /* A send that named an operation and reached nobody yet is asked about, by
+     the holder's own evidence, until it landed or is proven lost (#5490). Any
+     other answer keeps it: sending twice is worse than waiting. */
+  const nudged = auto?.nudged;
+  if (nudged?.send && !nudged.send.lost && input.seat && nudged.seatEpoch === input.seat.seatEpoch) {
+    const { send, ...settled } = nudged;
+    let fate: string | null = null;
+    try {
+      const answer = await sources.wakeState({ clientMessageId: send.clientMessageId, conversationId: input.seat.conversationId, seatEpoch: nudged.seatEpoch,
+        operationId: send.operationId, text: send.text, preparedAt: nudged.at,
+        commit: { proposal: false, reasons: [], fingerprint: "auto-rotation-nudge", eventsThrough: input.state.eventsThrough ?? 0, children: [] } });
+      fate = typeof answer === "string" ? answer : answer.state;
+    } catch { /* A holder that cannot answer proves nothing. */ }
+    if (fate === "landed" || fate === "dropped") { auto = { ...auto, nudged: fate === "landed" ? settled : { ...settled, send: { ...send, lost: true } } }; persist(); }
+  }
   const usage = input.seat ? sources.seatContextUsage?.(input.seat.conversationId) ?? null : null;
   const decision = autoRotationStep({ settings: input.settings, seat: input.seat,
     pendingSeat: !!sources.seatFor(input.project).pending, state: input.state, usage, now: input.now,
@@ -441,7 +474,7 @@ export async function runSeatAutoRotation(
   const pause = decision.paused ? pauseId : null;
   // Over once this seat may rotate or no longer needs to; a check that could not tell leaves the card.
   closePause(decision.kind === "rotate" || (decision.kind === "none" && usage?.estimated === false) ? null : pauseId);
-  if (pause && auto?.pauseTold !== pause && card(pause, pauseCardNotice(auto!.tenure!, usage, operatorLocale() === "en" ? "en" : "uk"), "open")) {
+  if (pause && auto?.pauseTold !== pause && card(pause, pauseCardNotice(auto!.tenure!, usage, operatorLocale() === "en" ? "en" : "uk", autoRotateMaxAgeHours(input.settings.autoRotate)), "open")) {
     auto = { ...auto, pauseTold: pause }; persist();
   }
   if (decision.kind === "nudge" && input.seat && usage) {
@@ -457,16 +490,21 @@ export async function runSeatAutoRotation(
       : `Delegatus auto-rotation: your context is at ${Math.round(usage.tokens! / usage.windowTokens! * 100)}% of the window (provider-reported), over this project's auto-rotation trigger (threshold ${input.settings.autoRotate!.thresholdPercent}%${decision.lowered
         ? `, lowered to ${decision.lowered.triggerTokens} tokens because Claude compacts at ${decision.lowered.compactAtTokens}`
         : decision.triggerTokens != null ? `, ${Math.round(decision.triggerTokens)} tokens` : ""}).`;
+    const lost = auto?.nudged?.seatEpoch === incumbent.seatEpoch && auto.nudged.send?.lost ? auto.nudged.send : null;
+    const send: AutoRotationNudgeSend = { operationId: null,
+      clientMessageId: lost?.clientMessageId ?? `${seatMessageKeys.nudge}${createHash("sha256").update(`${input.project}:${incumbent.seatEpoch}`).digest("hex")}`,
+      text: lost?.text ?? `${decision.reason === "compaction" ? "Delegatus auto-rotation: " : ""}${pressure} Delegatus rotates this seat through the normal rotation at your next idle point. Finish or park the current step, record what your successor must know in your monitor note (seat_tick_settings appendLine), and end your turn. If you prefer to write the handoff yourself, call rotate_orchestrator with handoffNotes as your last action. Start no new long work.` };
+    const record = (unresolved: AutoRotationNudgeSend | null) => {
+      auto = { ...auto, nudged: { seatEpoch: incumbent.seatEpoch, at, ...(unresolved ? { send: unresolved } : {}) } }; persist();
+    };
     let outcome: Awaited<ReturnType<typeof deliver>>;
-    try { outcome = await deliver({ conversationId: input.seat.conversationId, path: input.seat.path ?? "", pid: null,
-      clientMessageId: `${seatMessageKeys.nudge}${createHash("sha256").update(`${input.project}:${input.seat.seatEpoch}`).digest("hex")}`,
-      text: `${decision.reason === "compaction" ? "Delegatus auto-rotation: " : ""}${pressure} Delegatus rotates this seat through the normal rotation at your next idle point. Finish or park the current step, record what your successor must know in your monitor note (seat_tick_settings appendLine), and end your turn. If you prefer to write the handoff yourself, call rotate_orchestrator with handoffNotes as your last action. Start no new long work.`,
-      images: [], origin: delegatusMessageOrigin("seat-tick", input.project), policy: "steer-or-queue",
+    try { outcome = await deliver({ conversationId: incumbent.conversationId, path: incumbent.path ?? "", pid: null,
+      clientMessageId: send.clientMessageId, text: send.text, images: [], origin: delegatusMessageOrigin("seat-tick", input.project), policy: "steer-or-queue",
       admissionGuard: stillIncumbent, recoveryAuthorityGuard: stillIncumbent }); }
     catch (error) {
       if (!(error instanceof DeliveryAdmissionRefusedError)) {
         // Its fate is unknown: record it as sent, so one failing transport cannot fail every later check here.
-        auto = { ...auto, nudged: decision.next?.nudged }; persist();
+        record(send);
         throw error;
       }
       outcome = { ok: false, outcome: "failed", status: 409, code: error.code, error: error.message, admission: "refused" };
@@ -475,7 +513,7 @@ export async function runSeatAutoRotation(
     if (!outcome.ok && !outcome.operationId && outcome.actuation !== "started" && outcome.resend !== "verify-first") {
       return `auto-rotation: the wrap-up message was not delivered (${redactMonitorText(outcome.code ?? outcome.error).slice(0, 200)}); the next check retries it`;
     }
-    auto = { ...auto, nudged: decision.next?.nudged }; persist();
+    record(outcome.ok && !["held", "queued", "delivering", "pending"].includes(outcome.outcome ?? "") ? null : { ...send, operationId: outcome.operationId ?? null });
   }
   const pending = auto?.lastAttempt?.state === "pending" ? auto.lastAttempt : undefined;
   const pendingSeat = sources.seatFor(input.project).pending;
@@ -496,6 +534,7 @@ export async function runSeatAutoRotation(
       windowTokens: usage.windowTokens && Number.isFinite(usage.windowTokens) ? usage.windowTokens : null,
       thresholdPercent: input.settings.autoRotate!.thresholdPercent, reason,
       ...(reason === "age" ? { maxAgeHours: autoRotateMaxAgeHours(input.settings.autoRotate) } : {}),
+      ...(decision.triggerTokens != null && reason === "context" ? { triggerTokens: decision.triggerTokens } : {}),
       ...(decision.lowered && reason === "context" ? { lowered: decision.lowered } : {}),
       ...(decision.idleReplacements ? { idleReplacements: decision.idleReplacements } : {}),
       state: "pending", told: { report: false, card: false },
@@ -503,6 +542,12 @@ export async function runSeatAutoRotation(
     a.startedAt = new Date(sources.now()).toISOString();
     advanceCooldown(a, a.startedAt);
     auto = { ...auto, lastAttempt: a }; persist();
+    /* The launch outlived the request that made it: its intent still stands
+       under this attempt's key, and only its settlement says how it ended. */
+    const launchOpen = () => {
+      const open = sources.seatFor(input.project).pending;
+      return open?.intent.clientRequestId === seatAutoRotationKey(a.id) && open.intent.error === null;
+    };
     try {
       // This fence travels through the normal command. Idle registry evidence
       // is synchronous; only a stale busy row needs a fresh liveness reading.
@@ -518,16 +563,21 @@ export async function runSeatAutoRotation(
       current = sources.seatFor(input.project).active;
       if (result.body.code === "launch_held_for_update" || result.body.code === "AUTO_UPDATE_DRAIN") return "auto-rotation: held for the automatic update";
       if (result.body.code === "rotation_turn_unsettled") return "auto-rotation: waiting for the incumbent turn to end";
-      if (current?.intent.clientRequestId === seatAutoRotationKey(a.id) && current.seatEpoch !== a.seatEpoch && result.status >= 200 && result.status < 300 && result.body.ok !== false) {
+      // The seat record decides: a replay whose launch settled first is answered as a changed incumbent.
+      if (current?.intent.clientRequestId === seatAutoRotationKey(a.id) && current.seatEpoch !== a.seatEpoch) {
         a.state = "rotated"; a.successorConversationId = current.conversationId ?? undefined;
       } else if (result.body.code === "incumbent_changed" || current?.seatEpoch !== a.seatEpoch) a.state = "superseded";
+      else if (launchOpen()) return "auto-rotation: successor launched; it takes the seat once the launch settles at an idle point";
       else {
         a.state = "failed";
         // A poll may have terminalized this launch before its request returned.
         const terminalError = sources.seatFor(input.project).history?.find(row => row.seat.intent.clientRequestId === seatAutoRotationKey(a.id))?.seat.intent.error;
         a.error = redactMonitorText(String(terminalError ?? result.body.error ?? "rotation failed")).slice(0, 500);
       }
-    } catch (error) { a.state = "failed"; a.error = redactMonitorText(error instanceof Error ? error.message : "rotation failed").slice(0, 500); }
+    } catch (error) {
+      if (launchOpen()) return "auto-rotation: the rotation request was lost; its launch is still settling";
+      a.state = "failed"; a.error = redactMonitorText(error instanceof Error ? error.message : "rotation failed").slice(0, 500);
+    }
     advanceCooldown(a, new Date(sources.now()).toISOString());
     persist(); await tell();
     return `auto-rotation: ${a.state} ${a.id}${a.error ? `: ${a.error}` : ""}${a.successorConversationId ? ` → ${a.successorConversationId}` : ""}`;

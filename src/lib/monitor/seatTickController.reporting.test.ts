@@ -1,5 +1,5 @@
 import { OPEN_LANE, OVERDUE } from "./seatTickController.fixture";
-import { describe, expect, test, fs, path, spawn, SANDBOX, RESTORE, SESSIONS, reconcileSeatTick, runSeatTickCheck, startSeatTick, DEFAULT_SEAT_TICK_POLICY, defaultSeatTickSettings, readSeatTickState, writeSeatTickState, FileRuntimeEventStore, statePath, AgentRegistry, setAgentRegistryForTests, emptyLaunchProfile, PROJECT, NOW, MINUTE, pipelineRecord, harness, outstandingWake, childFixture, childRig, ago, agendaOf, idleWakeRig, finishIdleWorker } from "./seatTickController.fixture";
+import { describe, expect, test, fs, path, spawn, SANDBOX, RESTORE, SESSIONS, reconcileSeatTick, runSeatTickCheck, startSeatTick, DEFAULT_SEAT_TICK_POLICY, defaultSeatTickSettings, readSeatTickState, writeSeatTickState, FileRuntimeEventStore, statePath, AgentRegistry, setAgentRegistryForTests, emptyLaunchProfile, PROJECT, NOW, MINUTE, pipelineRecord, harness, outstandingWake, childFixture, childRig, ago, agendaOf, idleWakeRig, finishIdleWorker, SEAT_TICK_COMMAND } from "./seatTickController.fixture";
 import type { AgentLivenessRecord } from "./seatTickController.fixture";
 
 
@@ -291,6 +291,58 @@ describe("seat auto-rotation through production seams", () => {
     expect(sends).toBe(1);
     expect(f.state().autoRotation?.nudged).toBeDefined();
   }));
+  /* #5490: the delivery layer can prove a send lost before it reached the
+     journal and still name its operation. Recorded as sent, it was never
+     looked at again and the seat was never asked to wrap up. */
+  test.each(["dropped", "uncertain", "delivered"] as const)("a reserved nudge proved %s after restart", fate => fixture(async f => {
+    const { defaultSeatTickSources } = await import("./seatTickSources");
+    const sent: { key: string; text: string }[] = [];
+    const reserve = (message: { conversationId?: string | null; clientMessageId?: string | null; text: string }) => {
+      const held = f.registry.holdDelivery(message.conversationId as never, message.text, message.clientMessageId!, "text", [], null, SEAT_TICK_COMMAND as never);
+      const claimed = f.registry.beginDeliveryAttempt(held.id, held.generationId!);
+      if (!claimed) throw new Error("the reservation could not be claimed");
+      return claimed;
+    };
+    f.rig.deps.sources!.wakeState = defaultSeatTickSources().wakeState;
+    f.rig.deps.deliver = async message => {
+      if (!message.clientMessageId?.startsWith("seat-autorotate-nudge-")) return { ok: true, target: "structured", outcome: "delivered", structured: true };
+      message.admissionGuard?.();
+      sent.push({ key: message.clientMessageId, text: message.text });
+      const claimed = reserve(message);
+      if (sent.length > 1) { f.registry.recordDeliveryOutcome(claimed.id, "delivered", null, "delivered"); return { ok: true, target: "structured", outcome: "delivered", structured: true, operationId: claimed.command.operationId }; }
+      if (fate === "dropped") f.registry.recordDeliveryOutcome(claimed.id, "failed", "delivery admission deadline passed", "lost");
+      if (fate === "uncertain") f.registry.recordDeliveryOutcome(claimed.id, "failed", "the journal did not answer", "unverified");
+      if (fate === "delivered") f.registry.recordDeliveryOutcome(claimed.id, "delivered", null, "delivered");
+      return { ok: false, outcome: "failed", error: "delivery admission deadline passed", status: 503, operationId: claimed.command.operationId };
+    };
+    f.turn(true);
+    for (let i = 0; i < 4; i++) { await f.check(); f.advance(5); }
+    expect(sent).toHaveLength(1);
+    expect(f.state().autoRotation?.nudged?.send).toMatchObject({ clientMessageId: sent[0]!.key, operationId: expect.any(String) });
+    const restarted = () => runSeatTickCheck(PROJECT, { ...f.rig.deps, sources: { ...f.rig.deps.sources! } });
+    // Growth between the two sends changes what the message would say; the key keeps its bytes.
+    f.appendUsage(740_000);
+    for (let i = 0; i < 4; i++) { await restarted(); f.advance(5); }
+    expect(sent).toHaveLength(fate === "dropped" ? 2 : 1);
+    expect(sent.at(-1)).toEqual(sent[0]!);
+    if (fate === "uncertain") expect(f.state().autoRotation?.nudged?.send).toMatchObject({ clientMessageId: sent[0]!.key });
+    else expect(f.state().autoRotation?.nudged?.send).toBeUndefined();
+    expect(f.state().autoRotation?.nudged).toMatchObject({ seatEpoch: f.original.seatEpoch });
+    expect(f.spawns).toHaveLength(0);
+  }));
+  test("a lost nudge is not sent again to a seat whose successor is launching", () => fixture(async f => {
+    const { beginOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
+    let sends = 0;
+    f.rig.deps.sources!.wakeState = async () => "dropped";
+    f.rig.deps.deliver = async () => { sends++; return { ok: false, outcome: "failed", error: "lost before the journal", status: 503, operationId: "nudge-operation" }; };
+    f.turn(true);
+    for (let i = 0; i < 4; i++) { await f.check(); f.advance(5); }
+    expect(sends).toBe(1);
+    beginOrchestratorSeatIntent({ project: PROJECT, mandate: "Take over.", clientRequestId: "manual_rotation_fixture", mode: "spawn", now: new Date(f.now()).toISOString() });
+    await f.check(); f.advance(5); await f.check();
+    expect(sends).toBe(1);
+    expect(f.state().autoRotation?.nudged?.send?.lost).toBe(true);
+  }));
   test("a transport that throws on the nudge is not asked again at every later check", () => fixture(async f => {
     let sends = 0;
     f.rig.deps.deliver = async () => { sends++; throw new Error("fixture transport is gone"); };
@@ -559,14 +611,43 @@ describe("seat auto-rotation through production seams", () => {
     await f.check();
     expect(f.spawns).toHaveLength(1); expect(f.state().autoRotation?.lastAttempt?.state).toBe("rotated");
   }));
-  test("a turn starting while spawn is awaited keeps incumbent authority and reports one failed replacement", () => fixture(async f => {
+  /* #5490: the launch is accepted and only waits for the incumbent's turn, so
+     calling it failed announced a failure, spent an hour and reset the count. */
+  test.each(["commits", "fails"] as const)("a turn change after launch reconciles the same automatic attempt after restart, and it %s", outcome => fixture(async f => {
+    // The seat being replaced is itself the second automatic replacement in a row that did no work.
+    writeSeatTickState(PROJECT, { ...f.state(), autoRotation: { compactionPoint: { model: "opus", tokens: 750_000, at: AT }, tenure: { conversationId: f.original.conversationId!, startTokens: 700_000, idleReplacements: 2 } } });
     const spawn = f.command.spawn;
     f.command.spawn = async (...args) => { const result = await spawn(...args); f.turn(true); return result; };
     await f.check();
+    const attempt = f.state().autoRotation!.lastAttempt!;
     expect(f.active().conversationId).toBe(f.original.conversationId);
-    expect(f.state().autoRotation?.lastAttempt?.state).toBe("failed");
-    expect(f.reports()).toHaveLength(1);
-    await f.check(); expect(f.spawns).toHaveLength(1); expect(f.reports()).toHaveLength(1);
+    expect(attempt).toMatchObject({ state: "pending", idleReplacements: 3 }); expect(attempt.error).toBeUndefined();
+    // Checks of a fresh controller while the turn runs: nothing launched, nothing said.
+    const restarted = () => runSeatTickCheck(PROJECT, { ...f.rig.deps, sources: { ...f.rig.deps.sources! } });
+    f.advance(5); await restarted();
+    expect(f.state().autoRotation!.lastAttempt).toMatchObject({ id: attempt.id, state: "pending" });
+    expect({ spawns: f.spawns.length, reports: f.reports().length, cards: f.cards().length }).toEqual({ spawns: 1, reports: 0, cards: 0 });
+    if (outcome === "fails") {
+      const { failOrchestratorSeatIntent, orchestratorSeatFor } = await import("@/lib/orchestrator/seats");
+      failOrchestratorSeatIntent(PROJECT, orchestratorSeatFor(PROJECT).pending!.intent.clientRequestId, "fixture launch died", new Date(f.now()).toISOString());
+      f.advance(5); f.turn(false); await restarted();
+      expect(f.state().autoRotation!.lastAttempt).toMatchObject({ id: attempt.id, state: "failed", error: "fixture launch died" });
+      expect(f.reports().map(report => report.class)).toEqual(["failed"]);
+      f.advance(5); expect((await restarted())?.detail).toContain("cooldown"); expect(f.spawns).toHaveLength(1);
+      return;
+    }
+    f.advance(5); f.turn(false); await restarted();
+    expect(f.spawns).toHaveLength(1);
+    expect(f.active().predecessorConversationId).toBe(f.original.conversationId);
+    expect(f.state().autoRotation!.lastAttempt).toMatchObject({ id: attempt.id, state: "rotated", successorConversationId: f.active().conversationId });
+    expect(f.reports().map(report => report.class)).toEqual(["status"]); expect(f.cards().map(card => card.status)).toEqual(["done"]);
+    // The successor carries the count and owes no hour: at its trigger it is paused, not cooling down.
+    f.appendUsage(700_000, f.active().path!);
+    f.registry.reconcileConversations([{ engine: "claude", path: f.active().path!, accountId: f.account.id, launchProfile: emptyLaunchProfile({ cwd: f.account.home, model: "opus", title: "Rotation fixture seat" }),
+      turn: { state: "idle", source: "assistant", terminalAt: new Date(f.now()).toISOString() }, observedAt: new Date(f.now()).toISOString() }]);
+    f.advance(5); const next = await restarted();
+    expect(f.state().autoRotation!.tenure).toMatchObject({ conversationId: f.active().conversationId, idleReplacements: 3 });
+    expect(next?.detail).toContain("paused"); expect(next?.detail).not.toContain("cooldown");
   }));
   test("panel reconciliation during spawn preserves a predecessor that started a turn", () => fixture(async f => {
     const { reconcileOrchestratorSeatLaunch } = await import("@/lib/orchestrator/seatCommand");
@@ -581,10 +662,9 @@ describe("seat auto-rotation through production seams", () => {
     };
     await f.check();
     expect(f.active().conversationId).toBe(f.original.conversationId);
-    expect(f.state().autoRotation?.lastAttempt?.state).toBe("failed");
-    expect(f.state().autoRotation?.lastAttempt?.error).toContain("busy or unknown");
-    expect(f.reports()).toHaveLength(1);
-    await f.check(); expect(f.spawns).toHaveLength(1); expect(f.reports()).toHaveLength(1);
+    expect(f.state().autoRotation?.lastAttempt?.state).toBe("pending");
+    expect(f.reports()).toHaveLength(0);
+    await f.check(); expect(f.spawns).toHaveLength(1); expect(f.reports()).toHaveLength(0);
   }));
   test.each(["busy", "unknown", "idle"] as const)("a fresh process reconciles a lost automatic request with a %s predecessor", state => fixture(async f => {
     const spawnSuccessor = f.command.spawn;
@@ -603,7 +683,7 @@ describe("seat auto-rotation through production seams", () => {
     // Leave only the pending checkpoint on disk, as with a request lost at launch.
     let loseOutcome = state !== "idle";
     f.rig.deps.writeState = (project, row) => {
-      if (loseOutcome && row.autoRotation?.lastAttempt?.state === "failed") { loseOutcome = false; throw new Error("fixture lost outcome checkpoint"); }
+      if (loseOutcome && row.autoRotation?.lastAttempt?.state === "rotated") { loseOutcome = false; throw new Error("fixture lost outcome checkpoint"); }
       writeSeatTickState(project, row);
     };
     const checking = f.check();
@@ -627,7 +707,15 @@ describe("seat auto-rotation through production seams", () => {
     } finally { resume(); await checking; }
     await runSeatTickCheck(PROJECT, { ...f.rig.deps, sources: { ...f.rig.deps.sources! } });
     expect(f.spawns).toHaveLength(1);
-    expect(f.state().autoRotation?.lastAttempt?.state).toBe(state === "idle" ? "rotated" : "failed");
+    if (state !== "idle") {
+      // The launch still waits for the turn. Its end seats the same launch, and the first write of that outcome is lost.
+      expect(f.state().autoRotation?.lastAttempt?.state).toBe("pending"); expect(f.reports()).toHaveLength(0);
+      f.advance(5); f.turn(false); await f.check().catch(() => null);
+      expect(loseOutcome).toBe(false);
+      await f.check();
+    }
+    expect(f.spawns).toHaveLength(1);
+    expect(f.state().autoRotation?.lastAttempt?.state).toBe("rotated");
     expect(f.reports()).toHaveLength(1);
     await f.check(); expect(f.reports()).toHaveLength(1);
   }));

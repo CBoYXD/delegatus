@@ -19,7 +19,7 @@ import { productionManagerAuthoritySources } from "./managerAuthoritySources";
 import { linkedSeatRelayMessageText, relayMessageText } from "./relayText";
 import { canonicalOrchestratorProject, orchestratorRevocations, orchestratorSeatFor } from "./seats";
 import { nativeRelayConversation } from "./nativeRelayHandoff";
-import { formerSeatHandoff } from "./seatAuthority";
+import { formerSeatHandoff, registryIdentities } from "./seatAuthority";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 
 /** Why a relay was refused under the stable `orchestrator_relay_refused` code.
@@ -85,8 +85,6 @@ export function orchestratorRelayPayload(text: string, seat: AuthorizedManagerSe
   };
 }
 
-const canonicalConversation = (id: string): string => agentRegistry().canonicalConversationId(id as ViewerConversationId);
-
 /** A seat relay grants no designation or operator authority. Resolve its author
  * from the request capability and durable seats, never a caller-supplied role.
  * The shared conversation-host handlers apply this on both HTTP paths.
@@ -129,7 +127,7 @@ export function admitOrchestratorRelay(
      (#5490). It holds no authority there: it is a sender, to one recipient. */
   let former: AuthorizedManagerSeat | null = null;
   if (conversationId && !designated && !gateway?.ok && !owner && !requester) {
-    try { former = formerSeatHandoff(conversationId, project, canonicalConversation); }
+    try { former = formerSeatHandoff(conversationId, project, registryIdentities); }
     catch { return relayRefused("authority_unreadable", "the relay sender's seat could not be read; retry the same request"); }
   }
   const seat = designated ?? former;
@@ -182,7 +180,7 @@ export function admitOrchestratorRelay(
     try {
       if (caller !== conversationId) return "caller_changed";
       if (hasRequesterRelayCustody(conversationId!)) return "sender_not_authorized";
-      const current = former ? formerSeatHandoff(conversationId, project, canonicalConversation)
+      const current = former ? formerSeatHandoff(conversationId, project, registryIdentities)
         : authorizedManagerSeats(productionManagerAuthoritySources()).find(candidate => candidate.conversationId === conversationId);
       if (!current) return "sender_seat_revoked";
       if (current.project !== seat.project) return "sender_project_changed";

@@ -338,7 +338,9 @@ export function revokedSeatMayCall(tool: McpToolName, args: McpToolArgs): boolea
   if (tool === "relay_clones" && (args.action === "list" || args.action === "status")) return true;
   if (tool === "issue_report" && (args.action === "hints" || args.action === "show")) return true;
   if (tool === "backfill_worktree_projects" && args.dryRun !== false) return true;
-  return SETTINGS_TOOLS.has(tool) && Object.keys(args).every(key => SETTINGS_READ_KEYS.has(key));
+  return SETTINGS_TOOLS.has(tool) && Object.keys(args).every(key => SETTINGS_READ_KEYS.has(key)
+    // Selects the local problem report a wake named; the note is written by other fields.
+    || tool === "seat_tick_settings" && key === "problemId");
 }
 
 /** The operator permits every agent to propose; execution still needs their click. */
