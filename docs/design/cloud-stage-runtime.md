@@ -249,7 +249,11 @@ is recorded on that attempt as `headContinuation` (SHA, the accepted head it was
 built on, time, requester kind and the reason the stage was parked). A second
 request for the same attempt keeps the head the remote already holds under
 `published`: when the remote refuses the new one, resetting the lane worktree to
-the published head and `retry-stage` still continue from it. While the
+the published head and `retry-stage` still continue from it. A push can land and
+still be recorded as failed because its reply was lost, so a request that follows
+an unconfirmed one reads the remote branch first and keeps the head found there.
+When the remote cannot be read, that request answers 409 and changes nothing;
+repeat it when the remote answers. While the
 push runs the lane says so; when it settles, also after a Viewer restart, the
 lane shows its own reason again, and a push that did not land names its cause
 first. Asking again retries it. When another lane takes the branch over before

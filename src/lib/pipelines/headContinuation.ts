@@ -18,10 +18,19 @@ export function headContinuationsOf(attempt: PipelineStageAttempt): PublishedCon
   return latest ? [latest, ...(latest.published ? [latest.published] : [])] : [];
 }
 
-/** The published head a new request for `sha` must keep: the remote can refuse
-    the new one, and then only the published head can start a retry. */
-export function publishedContinuationBefore(pipeline: Pipeline, attempt: PipelineStageAttempt, sha: string): PublishedContinuation | null {
-  const kept = headContinuationsOf(attempt).find((item) => item.sha === pipeline.publishedCommit) ?? attempt.headContinuation?.published;
+/** The head requested last when nothing recorded that it reached the remote.
+    A push can land and still fail here (its reply was lost), so only the remote
+    can tell whether a new request for `sha` has to keep it. */
+export function unconfirmedContinuationBefore(pipeline: Pipeline, attempt: PipelineStageAttempt, sha: string): string | null {
+  const latest = attempt.headContinuation?.sha;
+  return latest && latest !== sha && latest !== pipeline.publishedCommit ? latest : null;
+}
+
+/** The published head a new request for `sha` must keep, given the head the
+    remote holds: the remote can refuse the new one, and then only the
+    published head can start a retry. */
+export function publishedContinuationBefore(attempt: PipelineStageAttempt, sha: string, remoteSha: string | null | undefined): PublishedContinuation | null {
+  const kept = headContinuationsOf(attempt).find((item) => item.sha === remoteSha) ?? attempt.headContinuation?.published;
   if (!kept || kept.sha === sha) return null;
   const published: HeadContinuation = { ...kept };
   delete published.published;

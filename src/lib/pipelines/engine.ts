@@ -25,7 +25,7 @@ import { HostedCloudError, HostedEnvironmentOffline, HostedHeadChanged, HostedSe
 import { prepareCloudPatch, applyCloudPatch, pendingCloudDiff, type PreparedCloudDiff } from "./cloudStagePatch";
 import { FlowRetiredError, STAGE_RETIREMENT, hasRetiredStage } from "@/lib/flows/retirement";
 import { alignPipelineSkipHead, preparePipelineSetup, verifyPipelineSkipHead } from "./git";
-import { continuationPublicationUnsettled, headContinuationsOf, parkedReasonBeforeContinuation, PUBLICATION_PENDING_DETAIL, publishedContinuationBefore, unacceptedPublishedHeads } from "./headContinuation";
+import { continuationPublicationUnsettled, headContinuationsOf, parkedReasonBeforeContinuation, PUBLICATION_PENDING_DETAIL, publishedContinuationBefore, unacceptedPublishedHeads, unconfirmedContinuationBefore } from "./headContinuation";
 import { restoreMissingLaneWorktree } from "./missingWorktree";
 import { projectSetupRecipe } from "@/lib/projects/setupRecipe";
 import { ensureStagePullRequest, stagePullRequestProducer, type StagePullRequestResult } from "./stagePullRequest";
@@ -156,7 +156,7 @@ import { EXACT_SKIP_CAPABILITY, servingControllerSupports } from "./controllerCa
 import { BACKGROUND_TASK_WAIT_DETAIL_PREFIX, describeBackgroundTasks, liveBackgroundTasks, stepBackgroundWait } from "./backgroundTasks";
 import { durableStageTurnEvidence, stageTurnEvidenceCurrent, type StageTurnEvidence } from "./durableEvidence";
 import { defaultStageFailEdge, FAIL_EDGE_BUDGET_SPENT_DETAIL, advanceFailEdgeBudgetSpent, failEdgeBudgetSpent, failEdgeExhaustion, failEdgeMaxRounds, failEdgeRoundsUsed, terminalAdvanceHandoff, terminalReviewBudgetSpent, terminalReviewPark, terminalReviewPendingFromAttempt } from "./failEdgeBudget";
-import { acquirePublicationFileLock, releasePublicationFileLock, commitPipelineStage, currentPipelineBranchHead, currentPipelineRemoteBranchHead, DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, pipelineBaseBranchError, pipelinePublicationFence, pipelinePublicationInFlight, publicationFailureCause, publicationFailurePhase, publicationInterruptionCause, pipelineWorktreeChanges, realProvisionExec, resolveDeliveryRemote, type ProvisionExecPort, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resolvePipelineBase, synchronizePipelineRetryHead, verifyPassedHeadIntegration } from "./git";
+import { acquirePublicationFileLock, releasePublicationFileLock, commitPipelineStage, currentPipelineBranchHead, currentPipelineRemoteBranchHead, DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, pipelineBaseBranchError, pipelinePublicationFence, pipelinePublicationInFlight, publicationFailureCause, publicationFailurePhase, publicationInterruptionCause, pipelineWorktreeChanges, realProvisionExec, resolveDeliveryRemote, type ProvisionExecPort, publishPipelineBranch, readRemotePipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resolvePipelineBase, synchronizePipelineRetryHead, verifyPassedHeadIntegration } from "./git";
 import {
   DEFAULT_FAIL_EDGE_ROUNDS,
   MAX_FAIL_EDGE_ROUNDS,
@@ -18973,6 +18973,7 @@ async function applyPipelinePatch(
     // start of a Cloud retry, never accepted as passed or reviewed.
     const failedContinuation = moved && req.acceptedSha !== undefined && !custodyAcceptance
       ? failedStageContinuationAttempt(pipeline) : null;
+    let continuationRemoteSha = pipeline.publishedCommit;
     if (moved || custodyAcceptance) {
       if (!custodyAcceptance && !failedContinuation && (!awaitingPassedPublication(pipeline) || pipeline.state !== "needs_decision")) {
         return { error: cloudCustodyPublicationRefusal(pipeline) ?? `accepting a moved head requires a parked passed stage in committing. ${
@@ -19002,6 +19003,13 @@ async function applyPipelinePatch(
       if (failedContinuation) {
         const abandoned = await abandonedPublishedHead(pipeline, accepted, ports.exec);
         if (abandoned) return { error: abandonedHeadWay(abandoned), status: 409 };
+        const unconfirmed = unconfirmedContinuationBefore(pipeline, failedContinuation, accepted);
+        if (unconfirmed) {
+          const remote = await readRemotePipelineBranch(pipeline, ports.exec, "reading the remote lane branch");
+          if (!remote.ok) return { error: `cannot confirm whether ${unconfirmed}, requested for this attempt before, reached the remote lane branch, so nothing was published: ${
+            redactBounded(remote.error, 1000)}. Repeat publish when the remote answers`, status: 409 };
+          continuationRemoteSha = remote.sha;
+        }
       }
     }
     if (moved && !custodyAcceptance && !failedContinuation) {
@@ -19034,14 +19042,16 @@ async function applyPipelinePatch(
         if (!mayAnswerPipelineDecision(current, actor, "decision")) return { error: FAILED_HEAD_PUBLISHER_REFUSAL, status: 403 };
         const stageAttempt = failedStageContinuationAttempt(current);
         if (!stageAttempt || stageAttempt.n !== failedContinuation.n || stageAttempt.launchId !== failedContinuation.launchId
-          || current.lastPassedCommit !== pipeline.lastPassedCommit || !current.delivery) {
+          || current.lastPassedCommit !== pipeline.lastPassedCommit || !current.delivery
+          // An earlier push that settled meanwhile can have landed after the remote was read.
+          || current.delivery.operation?.state !== pipeline.delivery?.operation?.state) {
           return { error: "the lane changed during accepted-head verification; read it again", status: 409 };
         }
         if (current.delivery.operation?.state === "pending") return { error: "another publication is already reserved for this lane; wait for it to settle", status: 409 };
         // Custody of the head, not acceptance: the verdict, lastPassedCommit
         // and the parked state stay as they are, and the provenance is recorded.
         const parkedReason = parkedReasonBeforeContinuation(current, stageAttempt);
-        const published = publishedContinuationBefore(current, stageAttempt, accepted);
+        const published = publishedContinuationBefore(stageAttempt, accepted, continuationRemoteSha);
         stageAttempt.headContinuation = { sha: accepted, parentSha: current.lastPassedCommit, at: ports.now(),
           by: actor?.kind === "agent" ? "agent" : "operator", ...(actor?.kind === "agent" && actor.conversationId ? { conversationId: actor.conversationId } : {}),
           ...(parkedReason ? { parkedReason } : {}), ...(published ? { published } : {}) };

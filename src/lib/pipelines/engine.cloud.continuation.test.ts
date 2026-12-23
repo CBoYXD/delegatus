@@ -600,6 +600,161 @@ test.each(["refused", "refused twice", "interrupted", "later attempt"] as const)
   } finally { await f.cleanup(); }
 }, 120_000);
 
+/** The remote accepts the next push, but git reports exit 1 because the reply was lost. */
+function loseNextPushReply(f: Awaited<ReturnType<typeof partialCloudBuilder>>) {
+  const { ports } = f.h, exec = ports.exec;
+  ports.exec = async (command, args, ...rest) => {
+    const result = await exec(command, args, ...rest);
+    if (args[0] !== "push") return result;
+    ports.exec = exec;
+    expect(result.code).toBe(0);
+    return { ...result, code: 1, stdout: "", stderr: "fatal: the remote end hung up unexpectedly" };
+  };
+}
+
+/** What a new process reads from the store for the first attempt. */
+function continuationAfterRestart() {
+  const child = Bun.spawnSync([process.execPath, "-e",
+    'const { loadPipelines } = await import("@/lib/pipelines/store"); console.log(JSON.stringify(loadPipelines()[0].runs[0].attempts[0].headContinuation))'],
+  { cwd: process.cwd(), env: process.env, stdout: "pipe", stderr: "pipe" });
+  expect({ code: child.exitCode, error: child.stderr.toString() }).toMatchObject({ code: 0 });
+  return JSON.parse(child.stdout.toString());
+}
+
+/** Reset to the head the remote holds and retry: one new submission starts from it. */
+async function expectContinuesFrom(f: Awaited<ReturnType<typeof partialCloudBuilder>>, head: string, before: string) {
+  const { h, git, submits } = f, count = submits.length;
+  await git(f.worktree(), "reset", "--hard", head);
+  f.reply(passVerdict); f.diff(diffOf("complete", before));
+  const submit = h.ports.cloudClient!.submit, accepted: string[] = [];
+  h.ports.cloudClient!.submit = async (...args) => { accepted.push(lane().lastPassedCommit); return submit(...args); };
+  expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+  await f.settle(h);
+  expect(attempt().error).toBeNull();
+  expect(attempt().cloud?.continuedFrom).toEqual({ sha: head, parentSha: f.base, attempt: 1 });
+  expect(submits).toHaveLength(count + 1);
+  expect(submits.at(-1)!.headSha).toBe(head);
+  expect(accepted).toEqual([f.base]);
+  expect(lane().state).toBe("completed");
+}
+
+test("recover A after a lost nonzero push reply for A and refused B", async () => {
+  const f = await partialCloudBuilder("continuation-lost-reply");
+  try {
+    const { h } = f, first = await f.head();
+    loseNextPushReply(f);
+    expect((await f.publish(first)).error).toContain("the remote end hung up unexpectedly");
+    await f.settle(h);
+    // The push landed, and the record still says it did not.
+    expect(await f.remoteHead()).toBe(first);
+    expect(lane().delivery?.operation).toMatchObject({ sha: first, state: "settled", result: { ok: false } });
+    expect(lane().publishedCommit).not.toBe(first);
+    refusePushes(f.origin);
+    const second = await seatCommit(f);
+    expect((await f.publish(second)).error).toContain("REFUSED-BY-POLICY");
+    await f.settle(h);
+    expect(await f.remoteHead()).toBe(first);
+    fs.rmSync(path.join(f.origin, "hooks", "pre-receive"));
+    expect(continuationAfterRestart()).toMatchObject({ sha: second, published: { sha: first, parentSha: f.base } });
+    await expectContinuesFrom(f, first, "partial");
+  } finally { await f.cleanup(); }
+}, 120_000);
+
+test("a landed B whose reply was lost replaces the confirmed A before C is refused", async () => {
+  const f = await partialCloudBuilder("continuation-lost-second");
+  try {
+    const { h } = f, first = await f.head();
+    expect((await f.publish(first)).error).toBeUndefined();
+    await f.settle(h);
+    const second = await seatCommit(f);
+    loseNextPushReply(f);
+    expect((await f.publish(second)).error).toContain("the remote end hung up unexpectedly");
+    await f.settle(h);
+    expect(await f.remoteHead()).toBe(second);
+    expect(lane().publishedCommit).toBe(first);
+    const accept = refusePushes(f.origin);
+    fs.writeFileSync(path.join(f.worktree(), "existing.txt"), "more seat work\n");
+    await f.git(f.worktree(), "commit", "-am", "More seat work");
+    expect((await f.publish(await f.head())).error).toContain("REFUSED-BY-POLICY");
+    await f.settle(h);
+    accept();
+    expect(continuationAfterRestart().published.sha).toBe(second);
+    await expectContinuesFrom(f, second, "seat work");
+  } finally { await f.cleanup(); }
+}, 120_000);
+
+test("an unconfirmed earlier head refuses the next one while the remote cannot be read", async () => {
+  const f = await partialCloudBuilder("continuation-unreadable");
+  try {
+    const { h } = f, first = await f.head();
+    loseNextPushReply(f);
+    await f.publish(first);
+    await f.settle(h);
+    const second = await seatCommit(f), exec = h.ports.exec, before = JSON.stringify(lane());
+    h.ports.exec = async (command, args, ...rest) => args[0] === "ls-remote"
+      ? { code: 128, stdout: "", stderr: "fatal: Could not resolve host: example.com" } : exec(command, args, ...rest);
+    const refused = await f.publish(second);
+    h.ports.exec = exec;
+    expect(refused.status).toBe(409);
+    expect(refused.error).toContain(`cannot confirm whether ${first}`);
+    expect(refused.error).toContain("Could not resolve host");
+    expect(JSON.stringify(lane())).toBe(before);
+    expect((await f.publish(second)).error).toBeUndefined();
+    await f.settle(h);
+    expect(await f.remoteHead()).toBe(second);
+    expect(attempt().headContinuation).toMatchObject({ sha: second, published: { sha: first } });
+  } finally { await f.cleanup(); }
+}, 120_000);
+
+test("a head that lands while the next one is verified keeps its provenance", async () => {
+  const f = await partialCloudBuilder("continuation-landing-race");
+  try {
+    const { h, git } = f, first = await f.head(), accept = refusePushes(f.origin);
+    await f.publish(first);
+    await f.settle(h);
+    accept();
+    const second = await seatCommit(f), exec = h.ports.exec;
+    const settled = lane(), inFlight = lane();
+    inFlight.delivery!.operation!.state = "running";
+    savePipelines([inFlight]);
+    let raced = 0;
+    h.ports.exec = async (command, args, ...rest) => {
+      const result = await exec(command, args, ...rest);
+      if (args[0] === "ls-remote" && !raced++) {
+        // The first push lands after this read and settles without its reply.
+        await git(f.worktree(), "push", "origin", `${first}:refs/heads/${lane().branch}`);
+        savePipelines([settled]);
+      }
+      return result;
+    };
+    const refused = await rawPatchPipeline(lane().id, { action: "publish", acceptedSha: second }, h.ports, operator);
+    h.ports.exec = exec;
+    expect(raced).toBeGreaterThan(0);
+    expect(refused).toMatchObject({ status: 409, error: expect.stringContaining("the lane changed during accepted-head verification") });
+    expect(attempt().headContinuation?.sha).toBe(first);
+    expect(await f.remoteHead()).toBe(first);
+    expect((await f.publish(second)).error).toBeUndefined();
+    expect(attempt().headContinuation).toMatchObject({ sha: second, published: { sha: first } });
+  } finally { await f.cleanup(); }
+}, 120_000);
+
+test("a refused first head on a remote without the lane branch does not block the next one", async () => {
+  const f = await partialCloudBuilder("continuation-absent-branch");
+  try {
+    const { h, git } = f, first = await f.head();
+    await git(f.worktree(), "push", "origin", "--delete", lane().branch);
+    const accept = refusePushes(f.origin);
+    expect((await f.publish(first)).error).toContain("REFUSED-BY-POLICY");
+    await f.settle(h);
+    accept();
+    const second = await seatCommit(f);
+    expect((await f.publish(second)).error).toBeUndefined();
+    await f.settle(h);
+    expect(await f.remoteHead()).toBe(second);
+    expect(attempt().headContinuation?.published).toBeUndefined();
+  } finally { await f.cleanup(); }
+}, 120_000);
+
 /** A Claude Cloud builder in a real repository, driven by a fake Claude Cloud. */
 async function claudeCloudBuilder(name: string, first: ReturnType<typeof fakeClaudeCloud>) {
   const native = await realProvisioningRepo(name);
