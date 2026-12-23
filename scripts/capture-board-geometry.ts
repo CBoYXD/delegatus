@@ -163,7 +163,10 @@
  * uk and en. It measures overflow, cut text, chart text, the range control and
  * its fields, the optional extras, the kinds and target sizes, and times the
  * Time tab's read and render over 366 days. With ACTIVITY_RENDER_DIR set, the
- * frames are copied there.
+ * frames are copied there. A fake `codex` answers the usage read for the signed-in
+ * Codex account and a second, signed-out one stands beside it, so the frames
+ * carry the Codex estimate (§4 rule 12) with days shown, days folded, today
+ * not final and an unread account; `codex-outside` frames it with the fold open.
  *
  * With BOARD_CAPTURE_CASE=lightbox it walks the full-screen image viewer
  * through one conversation's 26 invented pictures (#2144): inbox attachments,
@@ -8887,7 +8890,7 @@ const TOKEN_SIZES: ReadonlyArray<{ width: number; height: number; phone: boolean
   { width: 1024, height: 768, phone: false },
   { width: 390, height: 844, phone: true },
 ];
-const TOKEN_STATES = ["7d", "range-open", "range-applied", "project", "by-member", "by-account", "by-kind", "coverage", "drawer", "empty-range", "loading", "error", "time-range", "nothing"] as const;
+const TOKEN_STATES = ["7d", "range-open", "range-applied", "project", "by-member", "by-account", "by-kind", "coverage", "drawer", "codex-outside", "empty-range", "loading", "error", "time-range", "nothing"] as const;
 type TokenState = typeof TOKEN_STATES[number];
 
 function readTokenFrame() {
@@ -8905,7 +8908,8 @@ function readTokenFrame() {
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     const text = (node.textContent ?? "").trim();
     const parent = node.parentElement;
-    if (!text || !parent || parent.closest("svg, [aria-hidden=true], .sr-only, title, script, style") || !visible(parent)) continue;
+    /* A closed fold keeps its boxes for layout and draws none of them. */
+    if (!text || !parent || parent.closest("svg, [aria-hidden=true], .sr-only, title, script, style, details:not([open]) > :not(summary)") || !visible(parent)) continue;
     const range = document.createRange();
     range.selectNodeContents(node);
     const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0);
@@ -9032,6 +9036,9 @@ function readTokenFrame() {
     rowCosts: Array.from(document.querySelectorAll<HTMLElement>("[data-token-row-cost]")).map((el) => el.textContent ?? ""),
     rowCostByKey: Object.fromEntries(Array.from(document.querySelectorAll<HTMLElement>("[data-token-row]")).map((el) => [el.dataset.tokenRow ?? "", el.querySelector("[data-token-row-cost]")?.textContent ?? null])),
     uncounted: document.querySelector("[data-token-uncounted]")?.textContent ?? null,
+    outside: document.querySelector('[data-token-card="outside"]')?.textContent ?? null,
+    outsideDays: Array.from(document.querySelectorAll<HTMLElement>("[data-token-outside-day]")).filter(visible).map((el) => el.dataset.tokenOutsideDay ?? ""),
+    cloudLine: document.querySelector("[data-token-cloud]")?.textContent ?? null,
     cardText: document.querySelector('[data-token-card="main"]')?.textContent ?? "",
     by: document.querySelector("[data-token-by] [aria-selected=true]")?.getAttribute("data-activity-option") ?? null,
     chips: Array.from(document.querySelectorAll("[data-activity-scope-chip]")).map((chip) => chip.textContent ?? ""),
@@ -9074,6 +9081,37 @@ async function activityTokensMain(): Promise<void> {
   const seeded = seedTokenEvidence(store, now);
   const free = evidenceRange(now);
   const uncounted = evidenceUncountedRange(now);
+  /* The Codex account totals a fake `codex` answers: what was counted for the signed-in account per UTC day,
+     raised past the threshold on most days, inside it yesterday, below the count three days ago; one more
+     account is signed out, so it reads as not counted. */
+  process.env.LLV_CODEX_HOME = path.join(HOME, ".codex");
+  const { localCodexDays, utcDate } = await import("../src/lib/activity/codexOutside");
+  const { ActivityStore } = await import("../src/lib/activity/store");
+  const reader = ActivityStore.openReadOnly(store)!;
+  const counted = localCodexDays(reader.db, { from: utcDate(now - 29 * 86_400_000), to: utcDate(now) }).get("codex:default")!;
+  reader.close();
+  const buckets = Array.from({ length: 30 }, (_, back) => {
+    const startDate = utcDate(now - back * 86_400_000);
+    const local = counted.get(startDate) ?? 0;
+    const share = back === 0 ? 1.4 : back === 1 ? 1.05 : back === 3 ? 0.76 : back % 2 === 0 ? 1.7 : 1.6;
+    return { startDate, tokens: Math.round(local * share) };
+  });
+  const fakeCodex = path.join(BASE, "codex-usage");
+  fs.writeFileSync(fakeCodex, `#!${CAPTURE_BUN}
+if (process.argv.includes("--version")) { console.log("codex-cli 0.178.0"); process.exit(0); }
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const message = JSON.parse(line);
+  if (message.id === undefined) return;
+  const answer = message.method === "initialize" ? { result: {} }
+    : message.method === "account/usage/read" ? { result: { summary: {}, dailyUsageBuckets: ${JSON.stringify(buckets)} } }
+    : { error: { code: -32601, message: "not answered by this fixture" } };
+  process.stdout.write(JSON.stringify({ id: message.id, ...answer }) + "\\n");
+}).on("close", () => process.exit(0));
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(HOME, ".codex/auth.json"), "{}", { mode: 0o600 });
+  const { createManagedCodexAccount } = await import("../src/lib/accounts/codex");
+  createManagedCodexAccount("Spare");
+  Object.assign(SERVER_EXTRA_ENV, { LLV_CODEX_BINARY: fakeCodex, LLV_ACCOUNT_QUOTA_DISABLED: "0" });
   /* Your input and agent runs for the Time tab over the free range and the year: a request ledger and one invented
      Claude conversation per workday over the last 200 days, the workstation's export covering all of them. */
   const history = zonedDays(now, 200, EVIDENCE_TZ);
@@ -9135,6 +9173,7 @@ async function activityTokensMain(): Promise<void> {
     "by-kind": "view=tokens&range=7d&stack=kind&list=model",
     coverage: "view=tokens&range=7d&stack=model&list=model",
     drawer: "view=tokens&range=7d&stack=model&list=model",
+    "codex-outside": "view=tokens&range=30d&stack=model&list=model",
     "by-account": "view=tokens&range=30d&stack=account&list=account",
     "empty-range": `view=tokens&from=${uncounted.from}&to=${uncounted.to}&stack=model&list=model`,
     loading: "view=tokens&range=7d&stack=model&list=model",
@@ -9157,10 +9196,15 @@ async function activityTokensMain(): Promise<void> {
     }
     const owner = mintSession(team, TEAM_MEMBERS[0]!.id, "claim", { surface: "desktop", browser: "chrome" }, now).value;
     const headers = { cookie: `llv_member=${owner}` };
-    const tokens = async (query: string) => (await (await fetch(`${baseUrl}/api/activity/tokens?${query}`, { headers })).json()) as { coverage: { countedFrom: number | null; complete: boolean }; member: { canChoose: boolean; members: unknown[] }; totals: Record<string, number> };
+    const tokens = async (query: string) => (await (await fetch(`${baseUrl}/api/activity/tokens?${query}`, { headers })).json()) as { coverage: { countedFrom: number | null; complete: boolean }; member: { canChoose: boolean; members: unknown[] }; totals: Record<string, number>; codexOutside: unknown };
     const first = await tokens("range=7d");
     must(first.coverage.countedFrom !== null && first.member.canChoose && first.member.members.length === 3, `the seeded store reads ${JSON.stringify({ coverage: first.coverage, member: first.member })}`);
     report.api = { totals7d: first.totals };
+    /* The read runs behind the answer and needs the host read once: every frame after this carries the estimate. */
+    let estimate: unknown = null;
+    for (const deadline = Date.now() + 420_000; !estimate && Date.now() < deadline; await Bun.sleep(2_000)) estimate = (await tokens("range=30d")).codexOutside;
+    must(estimate !== null, "the report offers no Codex estimate");
+    report.codexOutside = estimate;
 
     /* The Time tab's read over 366 days, five times, as the page asks it. */
     const { todayIn } = await import("../src/components/activity/pageParams");
@@ -9228,6 +9272,10 @@ async function activityTokensMain(): Promise<void> {
       if (state === "drawer") {
         await page.click("[data-activity-how]");
         await page.waitForSelector("[data-token-drawer-lines]", { timeout: 10_000 });
+      }
+      if (state === "codex-outside") {
+        await page.click('[data-token-card="outside"] summary', { timeout: 60_000 });
+        await page.waitForTimeout(200);
       }
       const firstReading = await page.evaluate(readTokenFrame);
       /* Every frame is full-page: the popovers, the drawer and the tooltips are fixed or anchored, and no text is left under the window's edge. */
@@ -9316,6 +9364,14 @@ async function activityTokensMain(): Promise<void> {
         must(reading.coverage === "lower" && (reading.hero ?? "").startsWith("≥"), `${name}: coverage ${reading.coverage}, figure ${reading.hero}`);
         must(reading.tooltip !== null && reading.tooltip.inside && /2[,.]1/.test(reading.tooltipText ?? ""), `${name}: the coverage popover ${JSON.stringify(reading.tooltip)} reads ${reading.tooltipText}`);
       }
+      if (state === "codex-outside") {
+        const label = lang === "uk" ? "Codex поза цією машиною (оцінка)" : "Codex outside this machine (estimate)";
+        must((reading.outside ?? "").includes(label) && (reading.outside ?? "").includes("Codex · Spare"), `${name}: the estimate reads ${reading.outside}`);
+        must(reading.outsideDays.length > 7 && reading.outsideDays[0] === new Date(now).toISOString().slice(0, 10), `${name}: with the fold open, days ${JSON.stringify(reading.outsideDays)}`);
+        must(!reading.outsideDays.includes(new Date(now - 86_400_000).toISOString().slice(0, 10)) && !reading.outsideDays.includes(new Date(now - 3 * 86_400_000).toISOString().slice(0, 10)), `${name}: a day inside the threshold or below the count is shown`);
+        must(/Codex Cloud/.test(reading.cloudLine ?? "") && !/not counted|не враховано/.test(reading.cloudLine ?? ""), `${name}: the cloud line reads ${reading.cloudLine}`);
+      }
+      if (state === "project") must(reading.outside === null && /not counted|не враховано/.test(reading.cloudLine ?? ""), `${name}: a project view offers ${reading.outside} under ${reading.cloudLine}`);
       if (state === "drawer") must(reading.drawer !== null && reading.drawer.inside && (reading.drawerText ?? "").includes("2026-10-18"), `${name}: the drawer ${JSON.stringify(reading.drawer)}`);
       if (state === "time-range") {
         must(reading.timeChart || size.phone, `${name}: the Time tab draws no chart over the free range`);

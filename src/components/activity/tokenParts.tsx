@@ -236,12 +236,16 @@ export function trustKey(answer: ActivityTokensResponse): MessageKey {
   return answer.coverage.complete ? "activity.tokens.coverage.partial" : "activity.tokens.coverage.lower";
 }
 
-/** The gap the page always names: cloud work leaves no transcript to read. */
+/** The gap the page always names: cloud work leaves no transcript to read.
+    Where an account's total was read, Codex Cloud is estimated beside the
+    totals instead of being left out altogether. */
 export function cloudLine({ answer, locale, t }: TokenCtx): string {
   const from = answer.coverage.claudeCloudFrom;
+  const estimated = Boolean(answer.codexOutside);
   // An open tab can outlive a rollback to a server that does not send the date.
-  return !from ? t("activity.tokens.coverage.cloudCodex")
-    : t("activity.tokens.coverage.cloud", { date: zoned(from, locale, answer.params.tz, { day: "numeric", month: "long" }) });
+  if (!from) return t(estimated ? "activity.tokens.coverage.cloudEstimatedCodex" : "activity.tokens.coverage.cloudCodex");
+  return t(estimated ? "activity.tokens.coverage.cloudEstimated" : "activity.tokens.coverage.cloud",
+    { date: zoned(from, locale, answer.params.tz, { day: "numeric", month: "long" }) });
 }
 
 /** The lines the coverage popover and the drawer both start with. */

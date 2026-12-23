@@ -413,6 +413,26 @@ export class CodexAppServerClient {
     };
   }
 
+  /** The account's own token totals per UTC day (`account/usage/read` without
+      a thread id). It starts no turn. Null when the backend sent no daily
+      figures, which is not the same as no usage. */
+  async readDailyUsage(): Promise<Map<string, number> | null> {
+    const response = await this.request("account/usage/read");
+    if (!isRecord(response) || !isRecord(response.summary)) throw protocolError("account/usage/read response is malformed");
+    const buckets = response.dailyUsageBuckets;
+    if (buckets === null || buckets === undefined) return null;
+    if (!Array.isArray(buckets)) throw protocolError("account/usage/read response has invalid daily buckets");
+    const days = new Map<string, number>();
+    for (const bucket of buckets) {
+      if (!isRecord(bucket) || typeof bucket.startDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(bucket.startDate)
+        || typeof bucket.tokens !== "number" || !Number.isSafeInteger(bucket.tokens) || bucket.tokens < 0) {
+        throw protocolError("account/usage/read response has an invalid daily bucket");
+      }
+      days.set(bucket.startDate, (days.get(bucket.startDate) ?? 0) + bucket.tokens);
+    }
+    return days;
+  }
+
   /** Redeems one usage-limit reset credit (issue #1373) — the spend the Codex
       TUI performs from `/usage`. The app-server carries the account's own
       stored token to the backend; the Viewer never handles it. Same

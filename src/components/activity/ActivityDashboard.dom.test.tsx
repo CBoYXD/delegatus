@@ -10,8 +10,9 @@ import type { AgentSourceRead } from "@/lib/activity/agentSource";
 import type { HostReport, HostSourceRead, HumanInputRead } from "@/lib/activity/hostSources";
 import type { HumanInput } from "@/lib/activity/humanInput";
 import type { AgentConversation, HostCoverage, Interval } from "@/lib/activity/method";
+import type { CodexUsageReading } from "@/lib/activity/codexOutside";
 import { ACTIVITY_MEMBER_FORBIDDEN, ActivityMemberForbidden, activityResponse, type ActivityRequestViewer, type ActivityResponseDependencies } from "@/lib/activity/report";
-import { ActivityStore } from "@/lib/activity/store";
+import { ActivityStore, LOCAL_HOST_KEY } from "@/lib/activity/store";
 import { activityTokensResponse } from "@/lib/activity/tokenReport";
 import { PRICE_TABLE_DATE } from "@/lib/activity/tokenPrices";
 import { commitUsage, maintainUsage } from "@/lib/activity/tokenStore";
@@ -151,6 +152,11 @@ function forgetCloudCounting() {
   const store = ActivityStore.open(tokenFile);
   try { store.db.exec("UPDATE usage_meta SET claude_cloud_from=NULL"); } finally { store.close(); }
 }
+/** Sets how far this host's transcripts were read, which the Codex estimate needs. */
+function readHostTo(until: number | null) {
+  const store = ActivityStore.open(tokenFile);
+  try { store.setHostState(LOCAL_HOST_KEY, { coveredUntil: until }); } finally { store.close(); }
+}
 function markTokensRead() {
   const store = ActivityStore.open(tokenFile);
   try { store.db.exec("UPDATE usage_meta SET complete=1, pending_bytes=0"); } finally { store.close(); }
@@ -176,6 +182,9 @@ const tokenDeps = {
   accounts: () => new Map([["account-a", "Claude · A"]]),
 };
 
+/** What the Codex accounts answer; none unless a case sets them. */
+let codexReadings: CodexUsageReading[] = [];
+
 /** While set, the tokens route answers 500, as a failed read does. */
 let tokensFail = false;
 
@@ -185,7 +194,7 @@ globalThis.fetch = (async (resource: string | URL | Request) => {
     tokenRequests.push(url.searchParams);
     if (tokensFail) return new Response(JSON.stringify({ error: "fixture" }), { status: 500 });
     try {
-      return new Response(JSON.stringify(await activityTokensResponse(url.searchParams, viewer ?? SOLO, tokenDeps)), { status: 200 });
+      return new Response(JSON.stringify(await activityTokensResponse(url.searchParams, viewer ?? SOLO, { ...tokenDeps, codexUsage: () => codexReadings })), { status: 200 });
     } catch (error) {
       if (error instanceof ActivityMemberForbidden) return new Response(JSON.stringify({ error: error.message, code: ACTIVITY_MEMBER_FORBIDDEN }), { status: 403 });
       throw error;
@@ -739,6 +748,53 @@ describe("the Tokens tab", () => {
     } finally {
       setLocale("en");
       forgetCloudCounting();
+    }
+  });
+
+  test("the Codex estimate lists each account's days apart from the totals, in both languages and widths", async () => {
+    /* NOW is 24 September; the counted Codex response of the day before is 23M tokens of no listed account. */
+    const account = (dates: string[], extra: Array<[string, number]> = []) => new Map<string, number>([...dates.map(date => [date, 5e6] as [string, number]), ...extra]);
+    const earlier = ["2026-09-10", "2026-09-11", "2026-09-12", "2026-09-13", "2026-09-14", "2026-09-15", "2026-09-16"];
+    codexReadings = [
+      { key: "codex:default", name: "Codex · Main", days: account(earlier, [["2026-09-23", 30e6], ["2026-09-24", 2e6]]), stamp: 1 },
+      { key: "codex:work", name: "Codex · Work", days: null, stamp: 1 },
+    ];
+    readHostTo(NOW);
+    try {
+      for (const [locale, width] of [["en", true], ["uk", true], ["en", false], ["uk", false]] as const) {
+        setLocale(locale);
+        wide = width;
+        const say = (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) => translate(locale, key, params);
+        await open("/activity?view=tokens&range=30d");
+        expect($("[data-token-tab]")!.getAttribute("data-token-tab")).toBe(width ? "desktop" : "phone");
+        const card = $('[data-token-card="outside"]')!;
+        expect(card.querySelector("h2")!.textContent).toBe(say("activity.tokens.outside.title"));
+        const shown = [...card.querySelectorAll("[data-token-outside-day]")].map(row => row.getAttribute("data-token-outside-day"));
+        expect(shown).toEqual(["2026-09-24", "2026-09-23", ...[...earlier].reverse()]);
+        const today = card.querySelector('[data-token-outside-day="2026-09-24"]')!;
+        expect(today.textContent).toContain(say("activity.tokens.outside.today"));
+        expect(today.textContent).toContain(compact(2e6, locale));
+        /* 30M by the account, less the 23M counted here whose account is not one of these. */
+        expect(card.querySelector('[data-token-outside-day="2026-09-23"]')!.textContent).toContain(compact(7e6, locale));
+        expect(card.querySelector("summary")!.textContent).toBe(locale === "en" ? "2 earlier days" : "Ще 2 давніші дні");
+        expect(card.querySelector('[data-token-outside-account="unread"]')!.textContent).toBe(`Codex · Work${say("activity.tokens.outside.unread")}`);
+        expect(card.querySelector("[data-token-outside-rule]")!.textContent).toContain(percent(0.25, locale));
+        expect($("[data-token-cloud]")!.textContent).toBe(say("activity.tokens.coverage.cloudEstimatedCodex"));
+        /* The counted total is what it was without the estimate («≥»: this range starts before counting did). */
+        expect($("[data-token-hero]")!.textContent).toContain(compact(TOKEN_TOTAL + 10, locale));
+        await unmount();
+      }
+      /* Filtered to one project, the account's figure is not offered and the page says Codex Cloud is not counted. */
+      setLocale("en");
+      wide = true;
+      await open(`/activity?view=tokens&range=30d&project=${HARBOR}`);
+      expect($('[data-token-card="outside"]')).toBeNull();
+      expect($("[data-token-cloud]")!.textContent).toBe(t("activity.tokens.coverage.cloudCodex"));
+    } finally {
+      codexReadings = [];
+      readHostTo(null);
+      setLocale("en");
+      wide = true;
     }
   });
 
