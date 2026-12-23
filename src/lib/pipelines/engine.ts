@@ -11304,6 +11304,8 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         // Persist before submission. A crash after this point is ambiguous and
         // must never silently submit the same paid work a second time.
         cloud.phase = "submitting"; cloud.accountId = account.accountId; cloud.submissionUnresolved = true;
+        // An earlier round's error is not this dispatch's: a submitting record with one has failed.
+        if (!recovering) delete cloud.error;
         if (runtime === "claude-cloud" && !recovering) cloud.claudeSubmission = {
           nonce: crypto.randomBytes(16).toString("hex"), startedAt: unixMs(ports.now()), sent: [],
         };

@@ -3328,7 +3328,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
       {seatSide ? null : seatView}
       <div className="board-frame" id={boardId} tabIndex={-1} aria-label={t(timelineShown ? "timeline.title" : "kanban.columns")} data-walk-anchor={props.overview ? undefined : "board"}>
       {timelineShown && loaded ? (
-        <BoardTimeline project={project} cards={timelineCards} members={timelineMembers}
+        <BoardTimeline project={project} cards={timelineCards} work={model.totals.work} members={timelineMembers}
           pipelines={pipelines} nowMs={props.now * 1000} preference={timeline.preference} onPreference={timeline.update}
           onOpenConversation={target => openRecorded({ path: target.agentPath, conversationId: target.conversationId })} />
       ) : null}
@@ -3557,20 +3557,19 @@ type CardHandlers = Pick<
   | "projectNames" | "onOpenProject" | "onSaveHold" | "onCancelHold"
 > & { holdEditingId?: string | null };
 
-/** The column head's working figures. In a narrow head the words give way to
-    the numbers, and stay for assistive tech; two figures then stand one over
-    the other, so the pair takes the width of one. */
+/** The column head's working figures. A lone local figure shortens to its number
+    in a narrow head, its words left to assistive tech; with cloud work the head
+    takes a second row instead, so both places stay named. */
 function ColumnWork({ work }: { work: WorkSplit }) {
   const { t } = useLocale();
   const figures = workFigures(t, work);
   if (!figures.length) return null;
   return (
-    <span className={`work${figures.length > 1 ? " pair" : ""}`}>
+    <span className="work">
       {figures.map((figure) => (
         <span key={figure.place} className={`${figure.place === "local" ? "live" : "in-cloud"} num`} data-work={figure.place} data-count={figure.count} title={figure.title}>
           {figure.place === "cloud" ? <Cloud aria-hidden="true" /> : null}
           <span className="ct">{figure.label}</span>
-          <span className="sh" aria-hidden="true">{figure.count}</span>
         </span>
       ))}
     </span>
@@ -3679,13 +3678,15 @@ function KanbanColumnView({ status, model, mode, activeTab, filtering, emptyFilt
       aria-labelledby={`kb-h-${status}`}
       role={mode === "tabs" ? "tabpanel" : "region"}
     >
-      <div className="col-head">
+      <div className={`col-head${column.work.cloud ? " split" : ""}`}>
         <h2 id={`kb-h-${status}`} title={label}>{label}</h2>
         <span className="n num">{filtering ? t("kanban.columnCount", { shown: shown.length, total: column.cards.length }) : column.cards.length}</span>
-        <ColumnWork work={column.work} />
-        {column.needsYou ? <span className="needs num" data-count={column.needsYou} title={t("kanban.columnNeeds", { count: column.needsYou })}><span className="ct">{t("kanban.columnNeeds", { count: column.needsYou })}</span></span> : null}
-        {status === "assigned" && column.stopped ? <span className="stopped num" data-count={column.stopped} data-column-stopped={column.stopped} title={t("kanban.columnStopped", { count: column.stopped })}>{t("kanban.columnStopped", { count: column.stopped })}</span> : null}
-        {status === "blocked" && column.noReason ? <span className="no-reason num" data-count={column.noReason} data-column-no-reason={column.noReason} title={t("kanban.columnNoReason", { count: column.noReason })}>{t("kanban.columnNoReason", { count: column.noReason })}</span> : null}
+        <span className="marks">
+          <ColumnWork work={column.work} />
+          {column.needsYou ? <span className="needs num" data-count={column.needsYou} title={t("kanban.columnNeeds", { count: column.needsYou })}><span className="ct">{t("kanban.columnNeeds", { count: column.needsYou })}</span></span> : null}
+          {status === "assigned" && column.stopped ? <span className="stopped num" data-count={column.stopped} data-column-stopped={column.stopped} title={t("kanban.columnStopped", { count: column.stopped })}>{t("kanban.columnStopped", { count: column.stopped })}</span> : null}
+          {status === "blocked" && column.noReason ? <span className="no-reason num" data-count={column.noReason} data-column-no-reason={column.noReason} title={t("kanban.columnNoReason", { count: column.noReason })}>{t("kanban.columnNoReason", { count: column.noReason })}</span> : null}
+        </span>
         <span className="spacer" />
         {widths && widths.wide === status ? (
           <button

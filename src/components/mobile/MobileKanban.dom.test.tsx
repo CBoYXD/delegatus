@@ -245,6 +245,14 @@ test("a phone column says cloud cards apart from local ones, on its tab and on t
   expect(qa(q(host, '[data-phone-kanban-empty="inbox"]')!, "[data-phone-nearest-work]").map((part) => part.textContent)).toEqual(["1 local", "1 cloud"]);
 });
 
+test("timeline and board agree with one working unlinked card", () => {
+  const { host } = mount({ files: [working(1)], tasks: [] });
+  const tab = q(host, '[data-phone-kanban-tab="inbox"]')!;
+  expect(q(tab, "[data-phone-tab-working]")!.textContent).toBe("1");
+  click(q(host, '[data-phone-kanban-tab="timeline"]'));
+  expect(qa(host, "[data-timeline-count] [data-work]").map((figure) => figure.textContent)).toEqual(["1 local"]);
+});
+
 test("column tabs retain their counts and marks beside Timeline, opening on Assigned", () => {
   const { files, tasks } = board();
   const { host } = mount({ files, tasks, attention: [attentionKey.conversation(files[2]!.path)] });

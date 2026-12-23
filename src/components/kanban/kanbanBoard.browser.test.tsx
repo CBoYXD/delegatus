@@ -212,7 +212,7 @@ describe("#4273 seat transcript recovery rendering", () => {
       for (const { phone, width, height } of surfaces) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
         for (const state of ["loading", "opened", "missing"] as const) {
           mode = state;
-          const label = `${phone ? "phone" : "desktop"}-${width}x${height}-${lang}-${theme}-${state}`;
+          const label = `${phone ? "phone" : "desktop"}-${width}x${height}-${lang}-${theme}-${width}`;
           const reads = boardReads;
           const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=seat-head&seat=gone&seat-driver=1#p=atlas`,
             { width, height }, theme, lang, "reduce", phone, 1,
@@ -1134,7 +1134,7 @@ describe("board timeline hybrid", () => {
           const seenRows = new Set<string>();
           let frozenPaint: Buffer[] = [];
           const frame = async (state: string, target = page.locator("[data-board-timeline]")) => {
-            const name = `${width}-${lang}-${theme}-${state}`;
+            const name = `${width}-${lang}-${theme}-${width}`;
             // Row snapping can resize the scroller and schedule another scroll
             // event. Judge the settled geometry; retain every clipping assertion.
             await page.evaluate(async () => {
@@ -24360,7 +24360,7 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
     const failures: string[] = [];
     try {
       for (const [state, forms] of STATES) for (const width of WIDTHS) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
-        const name = `${width}-${lang}-${theme}-${state}-needs`;
+        const name = `${width}-${lang}-${theme}-${width}-needs`;
         if (only.length && !only.some((term) => name.includes(term))) continue;
         const opened = await openFixture(browser, `${server.base}?lang=${lang}&legatus=${state}&scenario=forms&forms=${forms}`, { width, height: 900 }, theme, lang, "reduce");
         try {
@@ -47096,14 +47096,14 @@ describe("role memory curator in the seat tick panel", () => {
               const fits = await panel.evaluate(element => element.scrollWidth <= element.clientWidth);
               expect(fits).toBe(true);
               expect(pageErrors).toEqual([]);
-              await panel.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-${state}-curation.png`) });
+              await panel.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-${width}-curation.png`) });
               if (readFailed) {
                 const status = page.locator("[data-seat-tick-status]:visible").first();
                 await status.scrollIntoViewIfNeeded();
                 expect(await status.innerText()).toContain(lang === "en" ? "scheduled checks keep failing" : "перевірки тікера завершуються помилкою");
                 expect(await status.innerText()).not.toContain(lang === "en" ? "source gap" : "джерело недоступне");
                 expect(await status.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
-                await status.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-${state}-ticker-status.png`) });
+                await status.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-${width}-ticker-status.png`) });
               }
               readings.push({ width, lang, theme, state, reachable: true, intervalHours: 12, fits, pageErrors });
             } finally { await context.close(); }
@@ -57287,73 +57287,106 @@ describe("local and cloud work read apart", () => {
     const failures: string[] = [];
     const readings: Record<string, unknown>[] = [];
     const url = `${server.base}?scenario=work-split`;
-    const readHead = (page: Page) => page.evaluate(() => {
-      const column = document.querySelector<HTMLElement>(".column[data-status='assigned']")!;
+    /* The fixture's own numbers. «In progress»: five cards with an agent here (one of them on the lane
+       the cloud refused) and eleven in the cloud, the lane still waiting to be sent in neither. Inbox
+       holds one cloud card and no local one; the board adds a local card in Done. */
+    const COLUMN = { local: 5, cloud: 11 }, BOARD = { local: 6, cloud: 12 };
+    const words = (lang: "en" | "uk", counts: { local: number; cloud: number }) =>
+      [translate(lang, "kanban.work.local", { count: counts.local }), translate(lang, "kanban.work.cloud", { count: counts.cloud })];
+    const same = (where: string, read: unknown, wanted: unknown) => {
+      if (JSON.stringify(read) !== JSON.stringify(wanted)) failures.push(`${where}: ${JSON.stringify(read)}, wanted ${JSON.stringify(wanted)}`);
+    };
+    /* Text is measured by its own ranges: an element box stays inside the head while its words are cut. */
+    const readHead = (page: Page, status = "assigned") => page.evaluate((status) => {
+      const column = document.querySelector<HTMLElement>(`.column[data-status='${status}']`)!;
       const head = column.querySelector<HTMLElement>(":scope > .col-head")!;
       const bounds = head.getBoundingClientRect();
-      const children = [...head.children].filter((node): node is HTMLElement => !node.classList.contains("spacer") && node.getBoundingClientRect().width > 0);
-      const boxes = children.map((node) => ({ name: node.getAttribute("data-work") ?? node.className ?? node.tagName, box: node.getBoundingClientRect() }));
+      const marks = [...head.querySelectorAll<HTMLElement>("h2, .n, [data-work], .needs, [data-column-stopped], button")].filter((node) => node.getBoundingClientRect().width > 0);
+      const boxes = marks.map((node) => ({ name: node.getAttribute("data-work") ?? (node.className || node.tagName), box: node.getBoundingClientRect() }));
       const overlaps: string[] = [];
       boxes.forEach((a, i) => boxes.slice(i + 1).forEach((b) => {
-        if (a.box.right > b.box.left + 0.5 && b.box.right > a.box.left + 0.5) overlaps.push(`${a.name}/${b.name}`);
+        if (a.box.right > b.box.left + 0.5 && b.box.right > a.box.left + 0.5 && a.box.bottom > b.box.top + 0.5 && b.box.bottom > a.box.top + 0.5) overlaps.push(`${a.name}/${b.name}`);
       }));
+      const cut = (node: HTMLElement) => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const text = range.getBoundingClientRect(), own = node.getBoundingClientRect();
+        return text.width < 2 || own.width < 2 || text.left < own.left - 0.5 || text.right > own.right + 0.5 || text.left < bounds.left - 0.5 || text.right > bounds.right + 0.5;
+      };
+      const figures = [...head.querySelectorAll<HTMLElement>("[data-work]")];
       return {
         column: column.getBoundingClientRect().width,
         headHeight: bounds.height,
         outside: boxes.filter((entry) => entry.box.right > bounds.right + 0.5 || entry.box.left < bounds.left - 0.5).map((entry) => entry.name),
         overlaps,
-        title: head.querySelector("h2")!.clientWidth,
-        titleWhole: head.querySelector("h2")!.scrollWidth <= head.querySelector("h2")!.clientWidth,
+        cut: [head.querySelector<HTMLElement>("h2")!, head.querySelector<HTMLElement>(".n")!, ...figures.map((figure) => figure.querySelector<HTMLElement>(".ct")!)].filter(cut).map((node) => node.textContent),
         cards: head.querySelector(".n")!.textContent,
-        figures: [...head.querySelectorAll<HTMLElement>("[data-work]")].map((figure) => {
-          const words = figure.querySelector<HTMLElement>(".ct")!;
-          const number = figure.querySelector<HTMLElement>(".sh")!;
-          const numbered = getComputedStyle(number).display !== "none";
-          const shown = numbered ? number : words;
-          return { place: figure.getAttribute("data-work"), count: figure.getAttribute("data-count"), words: words.textContent, shown: shown.textContent,
-            whole: shown.scrollWidth <= shown.clientWidth || numbered, hover: figure.getAttribute("title") };
-        }),
-        bar: [...document.querySelectorAll<HTMLElement>(".bar [data-bar-work]")].map((figure) => `${figure.textContent} «${figure.getAttribute("aria-label")}»`),
+        others: [...head.querySelectorAll<HTMLElement>(".needs, [data-column-stopped]")].map((node) => node.getAttribute("data-count")),
+        figures: figures.map((figure) => ({ place: figure.getAttribute("data-work"), count: Number(figure.getAttribute("data-count")),
+          text: figure.textContent, hover: figure.getAttribute("title") })),
+        bar: [...document.querySelectorAll<HTMLElement>(".bar [data-bar-work]")].map((figure) => ({ count: figure.textContent, name: figure.getAttribute("aria-label") })),
       };
-    });
-    const expectFigures = (where: string, lang: "en" | "uk", read: Awaited<ReturnType<typeof readHead>>) => {
-      const words = read.figures.map((figure) => figure.words);
-      const cloud = read.figures.find((figure) => figure.place === "cloud");
-      const local = read.figures.find((figure) => figure.place === "local");
-      /* 11 cloud cards: the moved one is local work, the queued one waits.
-         One card works in both places, and the hover text says so. */
-      if (read.figures.some((figure) => !figure.hover?.endsWith(translate(lang, "kanban.work.both", { count: 1 })))) failures.push(`${where}: hover ${JSON.stringify(read.figures.map((figure) => figure.hover))}`);
-      if (cloud?.count !== "11") failures.push(`${where}: cloud ${JSON.stringify(cloud)}`);
-      if (!local || words[0] !== translate(lang, "kanban.work.local", { count: Number(local.count) })) failures.push(`${where}: local ${JSON.stringify(local)}`);
-      if (words[1] !== translate(lang, "kanban.work.cloud", { count: 11 })) failures.push(`${where}: cloud words ${words[1]}`);
-      if (read.figures.some((figure) => !figure.whole)) failures.push(`${where}: a figure is cut ${JSON.stringify(read.figures)}`);
-      if (read.outside.length || read.overlaps.length || read.headHeight > 52) failures.push(`${where}: head ${JSON.stringify({ outside: read.outside, overlaps: read.overlaps, height: read.headHeight })}`);
+    }, status);
+    const expectHead = (where: string, lang: "en" | "uk", read: Awaited<ReturnType<typeof readHead>>) => {
+      same(`${where}: figures`, read.figures.map((figure) => [figure.place, figure.count, figure.text]),
+        [["local", COLUMN.local, words(lang, COLUMN)[0]], ["cloud", COLUMN.cloud, words(lang, COLUMN)[1]]]);
+      /* One card works in both places, and the hover text says so. */
+      if (read.figures.some((figure) => !figure.hover?.endsWith(translate(lang, "kanban.work.both", { count: 1 })))) failures.push(`${where}: hover ${JSON.stringify(read.figures)}`);
+      same(`${where}: top summary`, read.bar, words(lang, BOARD).map((name, index) => ({ count: String([BOARD.local, BOARD.cloud][index]), name })));
+      if (read.others.length < 2) failures.push(`${where}: the neighbouring counters are missing ${JSON.stringify(read.others)}`);
+      if (read.cut.length || read.outside.length || read.overlaps.length || read.headHeight > 90) failures.push(`${where}: head ${JSON.stringify({ cut: read.cut, outside: read.outside, overlaps: read.overlaps, height: read.headHeight })}`);
+    };
+    const expectTimeline = async (page: Page, where: string, lang: "en" | "uk", frame: string) => {
+      const counts = page.locator("[data-timeline-count]");
+      await counts.waitFor();
+      const read = await counts.evaluate((node) => ({
+        figures: [...node.querySelectorAll<HTMLElement>("[data-work]")].map((figure) => {
+          const range = document.createRange();
+          range.selectNodeContents(figure);
+          const text = range.getBoundingClientRect();
+          return { text: figure.textContent, visible: text.width > 1 && text.left >= 0 && text.right <= window.innerWidth };
+        }),
+      }));
+      same(`${where} timeline`, read.figures, words(lang, BOARD).map((text) => ({ text, visible: true })));
+      readings.push({ where: `${where} timeline`, ...read });
+      await page.screenshot({ path: path.join(out, frame) });
     };
     try {
       for (const lang of ["en", "uk"] as const) {
         for (const theme of ["light", "dark"] as const) {
-          /* 1440 as it opens; with Inbox widened, «In progress» is a shelf: 280 px at 1280 and 220 px,
-             the narrowest the board draws, at 1500 (the grid beside the project rail). */
-          for (const [width, narrow] of [[1440, false], [1280, true], [1500, true]] as const) {
+          /* 1440 as it opens. With Inbox widened «In progress» is a shelf: 280 px at 1280, about 356 at
+             1920 and 431 at 2560, and 220 px, the narrowest the board draws, at 1500 (the grid beside
+             the project rail). */
+          for (const [width, column] of [[1440, 480], [1280, 280], [1500, 220], [1920, 356], [2560, 431]] as const) {
             const desk = await openFixture(browser, url, { width, height: 900 }, theme, lang, "reduce");
             try {
               await desk.page.waitForSelector(".column[data-status='assigned'] [data-work='cloud']", { timeout: 20_000 });
-              if (narrow) await desk.page.locator("[data-col-width='inbox']").click();
+              if (column !== 480) await desk.page.locator("[data-col-width='inbox']").click();
               await desk.page.waitForTimeout(500);
+              const where = `${lang} ${theme} ${width}`;
               const read = await readHead(desk.page);
-              const where = `${lang} ${theme} ${width}${narrow ? " narrowest" : ""}`;
-              if (narrow && Math.round(read.column) > (width === 1500 ? 222 : 282)) failures.push(`${where}: the column is ${read.column}px`);
-              if (width !== 1500 && !read.titleWhole) failures.push(`${where}: the title is cut to ${read.title}px`);
-              expectFigures(where, lang, read);
+              if (Math.abs(read.column - column) > 4) failures.push(`${where}: the column is ${read.column}px, wanted ${column}px`);
+              expectHead(where, lang, read);
               readings.push({ where, ...read });
+              /* Inbox has no local card, so it says one figure; widened it also carries Keep wide. */
+              const inbox = await readHead(desk.page, "inbox");
+              same(`${where}: Inbox figures`, inbox.figures.map((figure) => [figure.place, figure.text]), [["cloud", words(lang, { local: 0, cloud: 1 })[1]]]);
+              if (inbox.cut.length || inbox.outside.length || inbox.overlaps.length || inbox.headHeight > 90) failures.push(`${where}: Inbox head ${JSON.stringify(inbox)}`);
+              readings.push({ where: `${where} inbox`, ...inbox });
+              await desk.page.locator(".column[data-status='inbox'] > .col-head").screenshot({ path: path.join(out, `${lang}-${theme}-${width}-inbox-head.png`) });
               await desk.page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}.png`) });
               await desk.page.locator(".column[data-status='assigned'] > .col-head").screenshot({ path: path.join(out, `${lang}-${theme}-${width}-head.png`) });
-              if (width === 1440 && theme === "light") {
+              /* A search narrows the rows and the column's card total; the two figures stay. */
+              await desk.page.locator("[data-kanban-search]").fill("cloud-1");
+              await desk.page.waitForTimeout(400);
+              const filtered = await readHead(desk.page);
+              same(`${where} filtered: total`, filtered.cards, translate(lang, "kanban.columnCount", { shown: 3, total: Number(read.cards) }));
+              expectHead(`${where} filtered`, lang, filtered);
+              readings.push({ where: `${where} filtered`, ...filtered });
+              await desk.page.locator(".column[data-status='assigned'] > .col-head").screenshot({ path: path.join(out, `${lang}-${theme}-${width}-filtered-head.png`) });
+              if (width === 1440) {
                 await desk.page.locator("[data-board-timeline-toggle]").click();
-                const counts = desk.page.locator("[data-timeline-count]");
-                await counts.waitFor();
-                readings.push({ where: `${where} timeline`, text: await counts.innerText() });
-                await counts.screenshot({ path: path.join(out, `${lang}-timeline.png`) });
+                await expectTimeline(desk.page, `${where} filtered`, lang, `${lang}-${theme}-${width}-timeline.png`);
               }
               expect(desk.pageErrors).toEqual([]);
             } finally { await desk.context.close(); }
@@ -57373,8 +57406,9 @@ describe("local and cloud work read apart", () => {
               }));
               const where = `${lang} ${theme} phone ${width}`;
               if (read.some((entry) => entry.outside || entry.overlaps)) failures.push(`${where}: a tab's marks do not fit ${JSON.stringify(read)}`);
+              same(`${where}: tab marks`, [await tab.locator("[data-phone-tab-working]").innerText(), await tab.locator("[data-phone-tab-cloud]").innerText()], [String(COLUMN.local), String(COLUMN.cloud)]);
               const name = await tab.getAttribute("aria-label");
-              if (!name?.includes(translate(lang, "kanban.work.cloud", { count: 11 }))) failures.push(`${where}: the tab is named «${name}»`);
+              if (words(lang, COLUMN).some((word) => !name?.includes(word))) failures.push(`${where}: the tab is named «${name}»`);
               readings.push({ where, tabs: read });
               await phone.page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}.png`) });
               /* The empty «Waiting» column points to «In progress» with the same two figures. */
@@ -57384,12 +57418,15 @@ describe("local and cloud work read apart", () => {
               await chip.scrollIntoViewIfNeeded();
               const nearest = await chip.evaluate((node) => {
                 const box = node.getBoundingClientRect();
-                return { text: (node as HTMLElement).innerText.replace(/\s+/g, " "), height: box.height, inside: box.left >= 0 && box.right <= window.innerWidth,
+                return { figures: [...node.querySelectorAll<HTMLElement>("[data-phone-nearest-work]")].map((part) => part.textContent), height: box.height, inside: box.left >= 0 && box.right <= window.innerWidth,
                   cut: [...node.querySelectorAll<HTMLElement>(":scope > span")].some((span) => { const part = span.getBoundingClientRect(); return part.left < box.left - 0.5 || part.right > box.right + 0.5; }) };
               });
-              if (!nearest.inside || nearest.cut || !nearest.text.includes(translate(lang, "kanban.work.cloud", { count: 11 }))) failures.push(`${where}: the nearest chip ${JSON.stringify(nearest)}`);
+              same(`${where}: nearest chip`, nearest.figures, words(lang, COLUMN));
+              if (!nearest.inside || nearest.cut) failures.push(`${where}: the nearest chip ${JSON.stringify(nearest)}`);
               readings.push({ where: `${where} nearest`, ...nearest });
               await phone.page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}-empty.png`) });
+              await phone.page.locator("[data-phone-kanban-tab='timeline']").click();
+              await expectTimeline(phone.page, where, lang, `${lang}-${theme}-${width}-timeline.png`);
               expect(phone.pageErrors).toEqual([]);
             } finally { await phone.context.close(); }
           }

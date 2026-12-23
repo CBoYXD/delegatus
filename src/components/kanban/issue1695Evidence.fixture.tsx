@@ -2005,16 +2005,19 @@ const stagePlacePipelines: Pipeline[] = STAGE_PLACE ? [pipeline("lane-stage-plac
   ],
   { stageId: "review", state: "running", input: null, activatedBy: null })] : [];
 /* `?scenario=work-split`: cards of «In progress» whose stage a cloud session runs, one that moved to this
-   machine and one still waiting to be sent, beside the board's own working agents. */
+   machine and one still waiting to be sent, beside the board's own working agents, and one such card
+   in Inbox. */
 const WORK_SPLIT = SCENARIO === "work-split";
-const workSplitIds = WORK_SPLIT ? [...Array.from({ length: 11 }, (_, index) => `cloud-${index + 1}`), "moved", "queued"] : [];
+const workSplitIds = WORK_SPLIT ? [...Array.from({ length: 11 }, (_, index) => `cloud-${index + 1}`), "moved", "queued", "inbox"] : [];
+/* The agent working here after the cloud refused the moved stage. */
+const workSplitFallback = WORK_SPLIT ? add(conversation("work-split-moved", L("Build after the cloud refused", "Будує після відмови хмари"), working())) : null;
 const workSplitPipelines: Pipeline[] = workSplitIds.map((id, index) => {
   const runtime = index % 2 ? "codex-cloud" : "claude-cloud";
   const cloud = id === "moved" ? { phase: "failed", fallback: { at: iso(5 * MIN), reason: "no environment" } }
     : id === "queued" ? { phase: "reserved", taskId: null, taskUrl: null }
     : { phase: "polling", taskId: `task_${id}`, taskUrl: `https://example.com/cloud/tasks/task_${id}` };
   return pipeline(`lane-${id}`, `Cloud lane ${id}`, `t-${id}`, "running", [stage("implement", "builder", null, { runtime })],
-    [{ stageId: "implement", attempts: [attempt(1, "running", null, { definition: { runtime }, cloud, ...(id === "moved" ? { executionRuntime: "cloud-then-local" } : {}) })] }],
+    [{ stageId: "implement", attempts: [attempt(1, "running", id === "moved" ? workSplitFallback : null, { definition: { runtime }, cloud, ...(id === "moved" ? { executionRuntime: "cloud-then-local" } : {}) })] }],
     { stageId: "implement", state: "running", input: null, activatedBy: null });
 });
 /* `?scenario=codex-refusal-move`: Codex refused the review stage twice as a cybersecurity risk, so the
@@ -2471,8 +2474,9 @@ const tasks: BoardTask[] = [
   ...(CODEX_REFUSAL_MOVE ? [task("t-codex-refusal", "assigned", L("Harden the upload token check", "Посилити перевірку токена завантаження"), "", 5 * MIN)] : []),
   ...(STAGE_PLACE ? [task("t-stage-place", "assigned", L("Run a stage in Claude Code cloud", "Запустити етап у хмарі Claude Code"), "", 5 * MIN)] : []),
   /* One of them also has an agent working here, so it counts in both figures. */
-  ...workSplitIds.map((id) => task(`t-${id}`, "assigned", L(`Cloud stage ${id}`, `Етап у хмарі ${id}`), "", 5 * MIN,
-    id === "cloud-1" ? [add(conversation("work-split-both", L("Read the cloud stage's notes", "Читає нотатки хмарного етапу"), working()))] : [])),
+  ...workSplitIds.map((id) => task(`t-${id}`, id === "inbox" ? "inbox" : "assigned", L(`Cloud stage ${id}`, `Етап у хмарі ${id}`), "", 5 * MIN,
+    id === "cloud-1" ? [add(conversation("work-split-both", L("Read the cloud stage's notes", "Читає нотатки хмарного етапу"), working()))]
+      : id === "moved" ? [workSplitFallback!] : [])),
   ...(CLOUD_CHECKS ? [task("t-cloud-checks", "assigned", L("Run heavy checks in Codex Cloud", "Важкі перевірки в Codex Cloud"), "", 5 * MIN)] : []),
   ...(ARCS ? [task("t-arcs", "assigned", "Draw a fail edge as a return arc under the row", "An edge at rest, one fired once, a spent budget in flight, a lane parked on a spent budget, and two edges into one stage.", 3 * MIN)] : []),
 ];

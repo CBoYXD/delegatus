@@ -467,7 +467,7 @@ export type TimelineGroup = "working" | "needs-you" | "still" | "still-long";
 /**
  * The chart's one grouping (docs/design/board-timeline-manager-view.md §4), first
  * match wins. «Working» is what the header's figures count (`workSplit`): work
- * on this machine or in the cloud, so the chart's top and the headers agree. A task that
+ * on this machine or in the cloud. A task that
  * needs the operator stays in his own group however long it is quiet. The rest
  * stand; those quiet for longer than the board's «recent» span (the one that
  * keeps a card above the Without-motion divider) are the tail of «Stopped».

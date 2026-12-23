@@ -9,7 +9,7 @@ import { attemptWork, attemptWorkWindows, mergeWorkWindows } from "@/lib/board/a
 import { HOUR, anchorShift, attemptSegment, clipSpan, compareTimelineRows, dueMark, pageTo, startWords, timelineDuration, timelineWindow, type DueMark } from "@/lib/board/taskTimelineView";
 import { formatDue } from "@/lib/tasks/helpers";
 import { timelineGroup, type KanbanCard, type TimelineGroup } from "./kanbanModel";
-import { workFigures, workSplit } from "./workSplit";
+import { workFigures, type WorkSplit } from "./workSplit";
 import { DONE_TASK_BOARD_RETENTION_MS } from "@/lib/tasks/boardVisibility";
 import { roleNameById } from "@/components/builderCopy";
 import type { Pipeline, PipelineRoleId } from "@/lib/pipelines/types";
@@ -58,8 +58,10 @@ export function BoardTimelineToggle({ active, onToggle }: { active: boolean; onT
 /** What a stage row records of the conversation it ran in; the board's own open-conversation action takes it. */
 export interface AttemptConversation { conversationId: string | null; agentPath: string | null }
 
-export function BoardTimeline({ project, cards, pipelines, members, nowMs, preference, onPreference, phone = false, onOpenConversation, loadWork = loadAttemptWork }: {
+export function BoardTimeline({ project, cards, work, pipelines, members, nowMs, preference, onPreference, phone = false, onOpenConversation, loadWork = loadAttemptWork }: {
   project: string; cards: readonly KanbanCard[]; pipelines: readonly Pipeline[]; nowMs: number;
+  /** The board's own local and cloud figures. The chart's rows are what search and hiding leave and hold tasks only, so they are not counted from. */
+  work: WorkSplit;
   members?: readonly TimelineMember[];
   preference: TimelinePreference; onPreference: (patch: Partial<TimelinePreference>) => void; phone?: boolean;
   /** Opens the conversation of a stage row, the way a stage chip on a card does. A row without one is not a control. */
@@ -508,7 +510,6 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
   );
   const overdueNote = ({ count, lateMs }: { count: number; lateMs: number }, attribute: "data-timeline-group-overdue" | "data-timeline-head-overdue" = "data-timeline-group-overdue") => count > 0
     ? <span className="bt-overdue-note" {...{ [attribute]: "" }}>{t("timeline.group.overdue", { count, duration: timelineDuration(lateMs, locale, t) })}</span> : null;
-  const work = workSplit(working.map(row => row.card));
 
   return <section ref={root} className="board-timeline" data-board-timeline="" data-phone={phone ? "1" : "0"} aria-label={t("timeline.title")}>
     <header className="bt-head">

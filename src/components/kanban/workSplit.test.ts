@@ -134,6 +134,27 @@ test.each(WAITING)("a waiting card is not cloud work: %s", (_name, lane) => {
   expect(assigned(board([task("wait", "assigned")], [], [lane])).work).toEqual({ local: 0, cloud: 0, both: 0 });
 });
 
+test("polling Codex with a saved patch and terminal observation contributes no cloud card", () => {
+  const patch = { digest: "a".repeat(64), tree: "b".repeat(40) };
+  const counted = (["completed", "failed", "pending"] as const).map((state) => {
+    const lane = cloudLane("observed", { patch, observed: { state, at: iso(NOW - 10) } }, {}, {}, "codex-cloud");
+    return assigned(board([task("observed", "assigned")], [], [lane])).work.cloud;
+  });
+  expect(counted).toEqual([0, 0, 1]);
+});
+
+test("Claude submission counts during dispatch, drops before recovery admission and returns on receipt", () => {
+  /* The three records the engine writes: before it sends, after a send that
+     failed without a receipt, and once the receipt is held. */
+  const sending = { phase: "submitting", taskId: null, taskUrl: null, submissionUnresolved: true };
+  const counted = [
+    cloudLane("sent", sending),
+    cloudLane("sent", { ...sending, failures: 1, error: "Claude Cloud run outcome is unknown" }),
+    cloudLane("sent", { submissionUnresolved: false }),
+  ].map((lane) => assigned(board([task("sent", "assigned")], [], [lane])).work.cloud);
+  expect(counted).toEqual([1, 0, 1]);
+});
+
 test("the phone's columns and an incremental rebuild read the same figures", () => {
   const busy = working(1), loose = working(2);
   const tasks = [task("local", "assigned", [busy]), task("cloud", "assigned")];

@@ -12,6 +12,8 @@ import { settlePipelineControllerJobs } from "./controllerJobs";
 import { createClaudeCloudTaskProvider, createClaudeCloudStageClient } from "./cloudClaudeClient";
 import { fakeClaudeCloud } from "./claudeCloud.fixture";
 import { resetProjectSettingsForTests, setClaudeCloudTaskFor, setClaudeCloudTasks } from "@/lib/projects/settings";
+import { cloudStageRunning } from "@/components/kanban/stageIdentity";
+import { HostedCloudError } from "./cloudHostedErrors";
 import type { PipelineStageInput } from "./types";
 
 const reviewer: PipelineStageInput = { id: "review", kind: "run", runtime: "claude-cloud", role: { roleId: "reviewer" },
@@ -195,6 +197,43 @@ test("an unknown run outcome keeps custody: no second run, no local start", asyn
     expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toContain("Claude Cloud submission outcome unknown");
     expect(fake.runCalls()).toBe(1);
   } finally { fake.stop(); }
+});
+
+test("a failed submission stops reading as cloud work before recovery, on the record the engine writes", async () => {
+  const { h, fake } = await fixture({ runAnswer: () => new Response("{}", { status: 503 }) });
+  try {
+    for (let i = 0; i < 6 && !attempt()?.cloud?.error; i++) await step(h);
+    expect(attempt().cloud).toMatchObject({ phase: "submitting", taskId: null, submissionUnresolved: true });
+    expect(attempt().cloud?.submissionRecovery).toBeUndefined();
+    expect(cloudStageRunning(lane())).toBe(false);
+  } finally { fake.stop(); }
+});
+
+test("a dispatch that follows a retried outage reads as cloud work while it is being sent", async () => {
+  let entered!: () => void, release!: () => void;
+  const submitted = new Promise<void>(resolve => { entered = resolve; });
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const { h, fake } = await fixture({ beforeRun: async () => { entered(); await blocked; } });
+  const resolve = h.ports.resolveProjectSpawn!;
+  let outages = 0;
+  /* The first round fails before anything is sent, so the engine keeps the attempt reserved and records why. */
+  h.ports.resolveProjectSpawn = (engine, request) => {
+    if (attempt()?.cloud?.phase === "reserved" && !outages++) throw new HostedCloudError("account service is away", "unavailable");
+    return resolve(engine, request);
+  };
+  let recorded: string | undefined;
+  const progress = (async () => {
+    for (let i = 0; i < 10 && advancing(); i++) { h.advanceWallClock(30_000); await step(h); recorded ??= attempt()?.cloud?.error; }
+  })();
+  try {
+    await Promise.race([submitted, progress.then(() => { throw new Error("submission never started"); })]);
+    expect(recorded).toContain("account service is away");
+    expect(attempt().cloud?.phase).toBe("submitting");
+    expect(attempt().cloud?.error).toBeUndefined();
+    expect(cloudStageRunning(lane())).toBe(true);
+    release(); await progress;
+    expect(fake.runCalls()).toBe(1);
+  } finally { release(); await progress; fake.stop(); }
 });
 
 test("a read that cannot bind the model confirms nothing and retains the receipt", async () => {
