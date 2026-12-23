@@ -2484,6 +2484,19 @@ const tasks: BoardTask[] = [
 /* The work-split board waits on nothing: the phone's empty column points to «In progress». */
 if (WORK_SPLIT) tasks.splice(0, tasks.length, ...tasks.filter((entry) => entry.status !== "blocked"));
 
+/* `?scenario=work-local`: «In progress» with one card working here, one asking and none in the cloud. */
+if (SCENARIO === "work-local") {
+  tasks.splice(0, tasks.length,
+    task("t-local", "assigned", L("Build on this machine", "Збирає на цій машині"), "", 5 * MIN,
+      [add(conversation("work-local", L("Build on this machine", "Збирає на цій машині"), working()))]),
+    task("t-local-asks", "assigned", L("Which copy ships?", "Який текст іде в реліз?"), "", 9 * MIN,
+      [add(conversation("work-local-asks", L("Which copy ships?", "Який текст іде в реліз?"), { mtime: now - 9 * MIN,
+        lastTurn: { startedAt: (now - 14 * MIN) * 1_000, endedAt: (now - 10 * MIN) * 1_000 },
+        pendingQuestion: { kind: "question", toolUseId: "tool-work-local", transcriptPath: "/repo/work-local-asks.jsonl", pid: 1, askedAt: iso(9 * MIN),
+          questions: [{ question: L("Which copy ships?", "Який текст іде в реліз?"), header: L("Copy", "Текст"), multiSelect: false, options: [] }] } }))]));
+  pipelines.splice(0, pipelines.length);
+}
+
 /* `?scenario=stages&progress=1`: the agents' estimates on the stages board's cards. Two tasks have running
    work (a glowing track), one is a done task, one carries an estimate two days old, and the rest report none. */
 if (SCENARIO === "stages" && new URLSearchParams(location.search).has("progress")) {

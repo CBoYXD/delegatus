@@ -342,10 +342,11 @@
   to { transform: scaleX(1); opacity: 1; }
 }
 
-/* The head is one line from a 220 px shelf up: the title, its count and the
-   buttons keep their size, and the «working» and «waiting on you» counters
-   end in an ellipsis before anything wraps; under 300 px they shorten to a
-   sign and their number, the stopped and no-reason counters included. Each carries its full text as a title. */
+/* A head with no work is one line from a 220 px shelf up: the title, its count
+   and the buttons keep their size, and under 300 px the other counters shorten
+   to a sign and their number. A head with work names each place in words and
+   takes a second row where they cannot share the line. Each counter carries its
+   full text as a title. */
 .kb .col-head { display: flex; align-items: center; gap: 8px; padding: 12px 12px 8px; position: sticky; top: 0; z-index: 2; white-space: nowrap; container: col-head / inline-size; }
 /* While the layout helper scales the head surface and counter-scales its text
    layer, the end-aligned buttons sit at their final wide position. The head
@@ -372,15 +373,15 @@
 .kb .col-head .marks { display: contents; }
 .kb .col-head :is(.work, .needs), .kb .col-head .work > :is(.live, .in-cloud) { flex-shrink: 1; min-width: 0; }
 .kb .col-head :is(.live, .in-cloud, .needs) > .ct { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-/* A head with work in the cloud names both places at every width. Where one line cannot hold the
-   words beside the title and the buttons, the counters take a line of their own under them. The
-   widened column also carries Keep wide, so it needs the second line 80 px sooner. */
-.kb .col-head.split { flex-wrap: wrap; row-gap: 2px; }
+/* A head with work names the place at every width, here or in the cloud. Where one line cannot
+   hold the words beside the title and the buttons, the counters take a line of their own under them.
+   The widened column also carries Keep wide, so it needs the second line 80 px sooner. */
+.kb .col-head.has-work { flex-wrap: wrap; row-gap: 2px; }
 @container col-head (max-width: 439.98px) {
-  .kb .col-head.split > .marks { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; order: 1; flex-basis: 100%; }
+  .kb .col-head.has-work > .marks { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; order: 1; flex-basis: 100%; }
 }
 @container col-head (min-width: 440px) and (max-width: 519.98px) {
-  .kb .col-head.split:has(> .col-pin) > .marks { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; order: 1; flex-basis: 100%; }
+  .kb .col-head.has-work:has(> .col-pin) > .marks { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; order: 1; flex-basis: 100%; }
 }
 @container col-head (max-width: 299.98px) {
   /* Shortened, the counters keep their number, and the title is what gives way last. */
@@ -389,10 +390,8 @@
   .kb .col-head > .spacer { margin-left: -8px; }
   .kb .col-head :is(.work, .needs, [data-column-stopped], [data-column-no-reason]) { flex-shrink: 0; margin-left: -3px; }
   .kb .col-head > h2 { flex-shrink: 1; }
-  .kb .col-head:not(.split) .live > .ct { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
-  .kb .col-head:not(.split) .live::after { content: attr(data-count); }
   /* The second line starts at the head's own edge. */
-  .kb .col-head.split :is(.work, .needs, [data-column-stopped], [data-column-no-reason]) { margin-left: 0; }
+  .kb .col-head.has-work :is(.work, .needs, [data-column-stopped], [data-column-no-reason]) { margin-left: 0; }
   .kb .col-head :is([data-column-stopped], [data-column-no-reason]) { font-size: 0; }
   .kb .col-head [data-column-stopped]::before { content: "■"; }
   .kb .col-head [data-column-no-reason]::before { content: "⏸"; }

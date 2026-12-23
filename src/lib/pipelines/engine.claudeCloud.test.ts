@@ -236,6 +236,27 @@ test("a dispatch that follows a retried outage reads as cloud work while it is b
   } finally { release(); await progress; fake.stop(); }
 });
 
+test("completed Claude turn is not cloud work while final-message retrieval retries", async () => {
+  const { h, fake } = await fixture();
+  try {
+    for (let i = 0; i < 6 && !attempt()?.cloud?.taskId; i++) await step(h);
+    expect(attempt().cloud?.phase).toBe("polling");
+    const client = h.ports.claudeCloudClient!;
+    let reads = 0;
+    client.poll = async () => ({ state: "completed", model: null });
+    client.readFinalMessage = async () => { reads++; throw new HostedCloudError("Claude Cloud read answered 503", "unavailable"); };
+    h.advanceWallClock(30_000); await step(h);
+    expect(reads).toBe(1);
+    expect(attempt().cloud).toMatchObject({ phase: "polling", failures: 1 });
+    expect(cloudStageRunning(lane())).toBe(false);
+    /* A later answer that the session is at work again counts it again. */
+    client.poll = async () => ({ state: "pending", model: null });
+    h.advanceWallClock(30_000); await step(h);
+    expect(attempt().cloud?.phase).toBe("polling");
+    expect(cloudStageRunning(lane())).toBe(true);
+  } finally { fake.stop(); }
+});
+
 test("a read that cannot bind the model confirms nothing and retains the receipt", async () => {
   const { h, fake } = await fixture({ stages: [{ ...reviewer, model: "sonnet" }], task: { enabled: true, job_config: { ccr: { session_context: { sources: [{ git_repository: { url: "https://github.com/sample/project" } }] } } } } });
   try {

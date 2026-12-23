@@ -3557,9 +3557,8 @@ type CardHandlers = Pick<
   | "projectNames" | "onOpenProject" | "onSaveHold" | "onCancelHold"
 > & { holdEditingId?: string | null };
 
-/** The column head's working figures. A lone local figure shortens to its number
-    in a narrow head, its words left to assistive tech; with cloud work the head
-    takes a second row instead, so both places stay named. */
+/** The column head's working figures. Each keeps its words at every width: a
+    narrow head takes a second row for them. */
 function ColumnWork({ work }: { work: WorkSplit }) {
   const { t } = useLocale();
   const figures = workFigures(t, work);
@@ -3678,7 +3677,7 @@ function KanbanColumnView({ status, model, mode, activeTab, filtering, emptyFilt
       aria-labelledby={`kb-h-${status}`}
       role={mode === "tabs" ? "tabpanel" : "region"}
     >
-      <div className={`col-head${column.work.cloud ? " split" : ""}`}>
+      <div className={`col-head${column.work.local || column.work.cloud ? " has-work" : ""}`}>
         <h2 id={`kb-h-${status}`} title={label}>{label}</h2>
         <span className="n num">{filtering ? t("kanban.columnCount", { shown: shown.length, total: column.cards.length }) : column.cards.length}</span>
         <span className="marks">

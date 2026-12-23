@@ -212,7 +212,7 @@ describe("#4273 seat transcript recovery rendering", () => {
       for (const { phone, width, height } of surfaces) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
         for (const state of ["loading", "opened", "missing"] as const) {
           mode = state;
-          const label = `${phone ? "phone" : "desktop"}-${width}x${height}-${lang}-${theme}-${width}`;
+          const label = `${phone ? "phone" : "desktop"}-${width}x${height}-${lang}-${theme}-${state}`;
           const reads = boardReads;
           const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=seat-head&seat=gone&seat-driver=1#p=atlas`,
             { width, height }, theme, lang, "reduce", phone, 1,
@@ -1134,7 +1134,7 @@ describe("board timeline hybrid", () => {
           const seenRows = new Set<string>();
           let frozenPaint: Buffer[] = [];
           const frame = async (state: string, target = page.locator("[data-board-timeline]")) => {
-            const name = `${width}-${lang}-${theme}-${width}`;
+            const name = `${width}-${lang}-${theme}-${state}`;
             // Row snapping can resize the scroller and schedule another scroll
             // event. Judge the settled geometry; retain every clipping assertion.
             await page.evaluate(async () => {
@@ -15897,14 +15897,16 @@ describe("columns balanced on large screens, stage pills and heads on one line",
       const cards = [...column.querySelectorAll(".card")].filter(card => card.getBoundingClientRect().width > 0);
       const counters = [...head.querySelectorAll(".live, .needs")].map(counter => ({
         text: counter.textContent, title: counter.getAttribute("title"), lines: lines(counter),
-        /* What the counter shows: its text, or under 300 px its number alone. */
+        work: counter.dataset.work ? { place: counter.dataset.work, count: Number(counter.dataset.count) } : null,
+        /* What the counter shows: its text, or for a shortened one its number alone. */
         shown: counter.querySelector(".ct") && getComputedStyle(counter.querySelector(".ct")).display === "none" ? getComputedStyle(counter, "::after").content.replace(/"/g, "") : counter.textContent,
         width: Math.round(counter.getBoundingClientRect().width),
         truncated: counter.querySelector(".ct") ? counter.querySelector(".ct").scrollWidth > counter.querySelector(".ct").clientWidth + 1 : false,
       }));
       return {
         status: column.dataset.status, width: Math.round(column.getBoundingClientRect().width * 10) / 10,
-        head: { lines: [...head.children].filter(child => (child.textContent || "").trim()).map(child => lines(child)), escapes: escapes(head, 1), counters, height: Math.round(head.getBoundingClientRect().height) },
+        /* The counters' wrapper is layout only: each counter in it is its own line box. */
+        head: { lines: [...head.children].flatMap(child => child.classList.contains("marks") ? [...child.children] : [child]).filter(child => (child.textContent || "").trim()).map(child => lines(child)), escapes: escapes(head, 1), counters, height: Math.round(head.getBoundingClientRect().height) },
         narrowCards: cards.filter(card => card.getBoundingClientRect().width < inner - 1).map(card => ({ id: card.dataset.id, width: Math.round(card.getBoundingClientRect().width), inner: Math.round(inner) })),
       };
     });
@@ -15960,7 +15962,7 @@ describe("columns balanced on large screens, stage pills and heads on one line",
             await page.waitForTimeout(600);
             const frame = await page.evaluate(measure) as {
               boardWidth: number; content: number; mode: string; overflow: number; pageOverflow: number;
-              columns: Array<{ status: string; width: number; head: { lines: number[]; escapes: string[]; counters: Array<{ text: string; title: string | null; lines: number; truncated: boolean; shown: string; width: number }>; height: number }; narrowCards: unknown[] }>;
+              columns: Array<{ status: string; width: number; head: { lines: number[]; escapes: string[]; counters: Array<{ text: string; title: string | null; lines: number; truncated: boolean; shown: string; width: number; work: { place: "local" | "cloud"; count: number } | null }>; height: number }; narrowCards: unknown[] }>;
               pills: Array<{ column: string; stage: string; name: string | null; nameLines: number; nameClipped: boolean; ellipsis: string | null; titleHasName: boolean; escapes: string[]; partsInside: boolean; partWidths: number[]; model: { text: string; clipped: boolean } | null; height: number }>;
               heads: Array<{ column: string; ellipsis: string; clipped: boolean; escapes: string[] }>;
             };
@@ -15990,7 +15992,10 @@ describe("columns balanced on large screens, stage pills and heads on one line",
                 if (column.width < 1) continue;
                 if (column.head.lines.some((n) => n > 1)) failures.push(`${tag} ${column.status}: the head wraps (${column.head.lines.join(",")})`);
                 if (column.head.escapes.length) failures.push(`${tag} ${column.status}: head text outside the head: ${column.head.escapes.join(" | ")}`);
-                if (column.head.counters.some((counter) => counter.title !== counter.text)) failures.push(`${tag} ${column.status}: a counter without its full text as title`);
+                /* A working figure's title says its count in a full sentence; the other counters repeat their text. */
+                if (column.head.counters.some((counter) => counter.work
+                  ? !counter.title?.startsWith(translate(lang, `kanban.work.${counter.work.place}Title`, { count: counter.work.count }))
+                  : counter.title !== counter.text)) failures.push(`${tag} ${column.status}: a counter without its full text as title`);
                 /* A counter never loses its number, whatever it gives up. */
                 if (column.head.counters.some((counter) => !/\d/.test(counter.shown) || counter.width < 8)) failures.push(`${tag} ${column.status}: a counter shows «${column.head.counters.map((counter) => counter.shown).join(" | ")}»`);
                 if (column.narrowCards.length) failures.push(`${tag} ${column.status}: cards narrower than the column: ${JSON.stringify(column.narrowCards)}`);
@@ -24360,7 +24365,7 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
     const failures: string[] = [];
     try {
       for (const [state, forms] of STATES) for (const width of WIDTHS) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
-        const name = `${width}-${lang}-${theme}-${width}-needs`;
+        const name = `${width}-${lang}-${theme}-${state}-needs`;
         if (only.length && !only.some((term) => name.includes(term))) continue;
         const opened = await openFixture(browser, `${server.base}?lang=${lang}&legatus=${state}&scenario=forms&forms=${forms}`, { width, height: 900 }, theme, lang, "reduce");
         try {
@@ -47096,14 +47101,14 @@ describe("role memory curator in the seat tick panel", () => {
               const fits = await panel.evaluate(element => element.scrollWidth <= element.clientWidth);
               expect(fits).toBe(true);
               expect(pageErrors).toEqual([]);
-              await panel.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-${width}-curation.png`) });
+              await panel.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-${state}-curation.png`) });
               if (readFailed) {
                 const status = page.locator("[data-seat-tick-status]:visible").first();
                 await status.scrollIntoViewIfNeeded();
                 expect(await status.innerText()).toContain(lang === "en" ? "scheduled checks keep failing" : "перевірки тікера завершуються помилкою");
                 expect(await status.innerText()).not.toContain(lang === "en" ? "source gap" : "джерело недоступне");
                 expect(await status.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
-                await status.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-${width}-ticker-status.png`) });
+                await status.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-${state}-ticker-status.png`) });
               }
               readings.push({ width, lang, theme, state, reachable: true, intervalHours: 12, fits, pageErrors });
             } finally { await context.close(); }
@@ -57268,6 +57273,38 @@ describe("Year in Delegatus", () => {
 });
 
 describe("local and cloud work read apart", () => {
+  /* Text is measured by its own ranges: an element box stays inside the head while its words are cut. */
+  const readHead = (page: Page, status = "assigned") => page.evaluate((status) => {
+    const column = document.querySelector<HTMLElement>(`.column[data-status='${status}']`)!;
+    const head = column.querySelector<HTMLElement>(":scope > .col-head")!;
+    const bounds = head.getBoundingClientRect();
+    const marks = [...head.querySelectorAll<HTMLElement>("h2, .n, [data-work], .needs, [data-column-stopped], button")].filter((node) => node.getBoundingClientRect().width > 0);
+    const boxes = marks.map((node) => ({ name: node.getAttribute("data-work") ?? (node.className || node.tagName), box: node.getBoundingClientRect() }));
+    const overlaps: string[] = [];
+    boxes.forEach((a, i) => boxes.slice(i + 1).forEach((b) => {
+      if (a.box.right > b.box.left + 0.5 && b.box.right > a.box.left + 0.5 && a.box.bottom > b.box.top + 0.5 && b.box.bottom > a.box.top + 0.5) overlaps.push(`${a.name}/${b.name}`);
+    }));
+    const cut = (node: HTMLElement) => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const text = range.getBoundingClientRect(), own = node.getBoundingClientRect();
+      return text.width < 2 || own.width < 2 || text.left < own.left - 0.5 || text.right > own.right + 0.5 || text.left < bounds.left - 0.5 || text.right > bounds.right + 0.5;
+    };
+    const figures = [...head.querySelectorAll<HTMLElement>("[data-work]")];
+    return {
+      column: column.getBoundingClientRect().width,
+      headHeight: bounds.height,
+      outside: boxes.filter((entry) => entry.box.right > bounds.right + 0.5 || entry.box.left < bounds.left - 0.5).map((entry) => entry.name),
+      overlaps,
+      cut: [head.querySelector<HTMLElement>("h2")!, head.querySelector<HTMLElement>(".n")!, ...figures.map((figure) => figure.querySelector<HTMLElement>(".ct")!)].filter(cut).map((node) => node.textContent),
+      cards: head.querySelector(".n")!.textContent,
+      others: [...head.querySelectorAll<HTMLElement>(".needs, [data-column-stopped]")].map((node) => node.getAttribute("data-count")),
+      figures: figures.map((figure) => ({ place: figure.getAttribute("data-work"), count: Number(figure.getAttribute("data-count")),
+        text: figure.textContent, hover: figure.getAttribute("title") })),
+      bar: [...document.querySelectorAll<HTMLElement>(".bar [data-bar-work]")].map((figure) => ({ count: figure.textContent, name: figure.getAttribute("aria-label") })),
+    };
+  }, status);
+
   /*
    * The working figures, on the board whose «In progress» column holds cards
    * working here, cards a cloud session runs, one that moved back here and one
@@ -57296,37 +57333,6 @@ describe("local and cloud work read apart", () => {
     const same = (where: string, read: unknown, wanted: unknown) => {
       if (JSON.stringify(read) !== JSON.stringify(wanted)) failures.push(`${where}: ${JSON.stringify(read)}, wanted ${JSON.stringify(wanted)}`);
     };
-    /* Text is measured by its own ranges: an element box stays inside the head while its words are cut. */
-    const readHead = (page: Page, status = "assigned") => page.evaluate((status) => {
-      const column = document.querySelector<HTMLElement>(`.column[data-status='${status}']`)!;
-      const head = column.querySelector<HTMLElement>(":scope > .col-head")!;
-      const bounds = head.getBoundingClientRect();
-      const marks = [...head.querySelectorAll<HTMLElement>("h2, .n, [data-work], .needs, [data-column-stopped], button")].filter((node) => node.getBoundingClientRect().width > 0);
-      const boxes = marks.map((node) => ({ name: node.getAttribute("data-work") ?? (node.className || node.tagName), box: node.getBoundingClientRect() }));
-      const overlaps: string[] = [];
-      boxes.forEach((a, i) => boxes.slice(i + 1).forEach((b) => {
-        if (a.box.right > b.box.left + 0.5 && b.box.right > a.box.left + 0.5 && a.box.bottom > b.box.top + 0.5 && b.box.bottom > a.box.top + 0.5) overlaps.push(`${a.name}/${b.name}`);
-      }));
-      const cut = (node: HTMLElement) => {
-        const range = document.createRange();
-        range.selectNodeContents(node);
-        const text = range.getBoundingClientRect(), own = node.getBoundingClientRect();
-        return text.width < 2 || own.width < 2 || text.left < own.left - 0.5 || text.right > own.right + 0.5 || text.left < bounds.left - 0.5 || text.right > bounds.right + 0.5;
-      };
-      const figures = [...head.querySelectorAll<HTMLElement>("[data-work]")];
-      return {
-        column: column.getBoundingClientRect().width,
-        headHeight: bounds.height,
-        outside: boxes.filter((entry) => entry.box.right > bounds.right + 0.5 || entry.box.left < bounds.left - 0.5).map((entry) => entry.name),
-        overlaps,
-        cut: [head.querySelector<HTMLElement>("h2")!, head.querySelector<HTMLElement>(".n")!, ...figures.map((figure) => figure.querySelector<HTMLElement>(".ct")!)].filter(cut).map((node) => node.textContent),
-        cards: head.querySelector(".n")!.textContent,
-        others: [...head.querySelectorAll<HTMLElement>(".needs, [data-column-stopped]")].map((node) => node.getAttribute("data-count")),
-        figures: figures.map((figure) => ({ place: figure.getAttribute("data-work"), count: Number(figure.getAttribute("data-count")),
-          text: figure.textContent, hover: figure.getAttribute("title") })),
-        bar: [...document.querySelectorAll<HTMLElement>(".bar [data-bar-work]")].map((figure) => ({ count: figure.textContent, name: figure.getAttribute("aria-label") })),
-      };
-    }, status);
     const expectHead = (where: string, lang: "en" | "uk", read: Awaited<ReturnType<typeof readHead>>) => {
       same(`${where}: figures`, read.figures.map((figure) => [figure.place, figure.count, figure.text]),
         [["local", COLUMN.local, words(lang, COLUMN)[0]], ["cloud", COLUMN.cloud, words(lang, COLUMN)[1]]]);
@@ -57436,4 +57442,47 @@ describe("local and cloud work read apart", () => {
       expect(failures).toEqual([]);
     } finally { await browser.close(); server.stop(); }
   }, 600_000);
+
+  /*
+   * A column whose only work is here still names the place where the head is
+   * narrowest: the mark and a bare number would say nothing once the last cloud
+   * card finishes.
+   *
+   *   LLV_KANBAN_BROWSER_TEST=1 bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "keeps its visible place label"
+   */
+  browserTest("local-only In progress keeps its visible place label at 220 and 280 px", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts/work-split");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    const readings: Record<string, unknown>[] = [];
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        for (const [width, column] of [[1280, 280], [1500, 220]] as const) {
+          const desk = await openFixture(browser, `${server.base}?scenario=work-local`, { width, height: 900 }, theme, lang, "reduce");
+          try {
+            await desk.page.waitForSelector(".column[data-status='assigned'] [data-work='local']", { timeout: 20_000 });
+            await desk.page.locator("[data-col-width='inbox']").click();
+            await desk.page.waitForTimeout(500);
+            const where = `${lang} ${theme} ${width}`;
+            const read = await readHead(desk.page);
+            const label = translate(lang, "kanban.work.local", { count: 1 });
+            if (Math.abs(read.column - column) > 4) failures.push(`${where}: the column is ${read.column}px, wanted ${column}px`);
+            const figures = read.figures.map((figure) => [figure.place, figure.count, figure.text]);
+            if (JSON.stringify(figures) !== JSON.stringify([["local", 1, label]])) failures.push(`${where}: figures ${JSON.stringify(figures)}`);
+            if (read.cut.length || read.outside.length || read.overlaps.length || read.headHeight > 90) failures.push(`${where}: head ${JSON.stringify({ cut: read.cut, outside: read.outside, overlaps: read.overlaps, height: read.headHeight })}`);
+            const head = desk.page.locator(".column[data-status='assigned'] > .col-head");
+            const tree = await head.ariaSnapshot();
+            if (tree.split(label).length !== 2) failures.push(`${where}: assistive tech reads ${JSON.stringify(tree)}`);
+            readings.push({ where, ...read, tree });
+            await head.screenshot({ path: path.join(out, `${lang}-${theme}-${width}-local-head.png`) });
+            expect(desk.pageErrors).toEqual([]);
+          } finally { await desk.context.close(); }
+        }
+      }
+      fs.writeFileSync(path.join(out, "work-local.json"), `${JSON.stringify(readings, null, 2)}\n`);
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 300_000);
 });
