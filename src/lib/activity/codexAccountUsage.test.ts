@@ -36,7 +36,7 @@ function world(accounts: ReturnType<typeof account>[] = [account("alpha"), accou
       };
     },
   });
-  const read = () => usage.readings().map(reading => [reading.key, reading.days && [...reading.days.values()]]);
+  const read = () => usage.readings().filter(reading => !reading.removed).map(reading => [reading.key, reading.days && [...reading.days.values()]]);
   return { state, usage, read };
 }
 
@@ -164,6 +164,13 @@ test("same home re-login drops cached and in-flight totals before TTL", async ()
     const restarted = make();
     expect(restarted.readings()[0]!.since).toBe(changed);
     const saved = fs.readFileSync(path.join(home, "state", "activity", "codex-logins.json"), "utf8");
+    // Each login it had stays the owner of what it spent, also when the account is gone.
+    const [one, two, three] = ["first", "second", "third"].map(user => { signIn(home, user); return codexLogin(home).login; });
+    const past = [{ login: one, until: changed - 1_000 }, { login: two, until: changed }];
+    expect(restarted.readings()[0]).toMatchObject({ login: three, past });
+    const gone = createCodexAccountUsage({ accounts: () => [account("other", { authPresent: false })], now: () => now }).readings();
+    expect(gone.map(({ key, login, removed }) => [key, login, removed])).toEqual([["codex:other", null, undefined], ["codex:alpha", three, true]]);
+    expect(gone[1]!.past).toEqual(past);
     for (const secret of ["first", "second", "third", "workspace"]) expect(saved).not.toContain(secret);
   } finally {
     if (before === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = before;
@@ -183,6 +190,19 @@ test("a login that changes between a read's start and the next request gives its
   // Back on the first login, the discarded answer is not served either.
   login = "one";
   expect(usage.readings()[0]!.days).toBeNull();
+});
+
+test("renewed tokens of a login that cannot be named stay one earlier span, and old spans are dropped", () => {
+  let generation = "g0", login: string | null = null, now = Date.parse("2026-12-01T00:00:00Z");
+  const usage = createCodexAccountUsage({ accounts: () => [account("alpha")], now: () => now, login: () => ({ login, generation }), history: memory(),
+    start: async () => ({ readDailyUsage: async () => null, close: () => {} }) });
+  usage.readings();
+  for (let turn = 1; turn <= 5; turn++) { now += 1_000; generation = `g${turn}`; usage.readings(); }
+  expect(usage.readings()[0]!.past).toEqual([{ login: null, until: now }]);
+  now += 100 * 86_400_000; login = generation = "named";
+  expect(usage.readings()[0]!.past).toEqual([{ login: null, until: now }]);
+  now += 100 * 86_400_000; login = generation = "next";
+  expect(usage.readings()[0]!.past).toEqual([{ login: "named", until: now }]);
 });
 
 test("a home is named by its user and account together, and by nothing it cannot prove", () => {

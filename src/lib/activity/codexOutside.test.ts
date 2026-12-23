@@ -3,9 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { codexOutsideAccounts, codexOutsideWindow, outsideTokens, type CodexAccountDays, type CodexUsageReading, type LocalCodexDays } from "./codexOutside";
+import { createCodexAccountUsage } from "./codexAccountUsage";
+import { codexOutsideAccounts, codexOutsideWindow, localCodexDays, outsideTokens, type CodexAccountDays, type CodexUsageReading, type LocalCodexDays } from "./codexOutside";
 import { ActivityStore, LOCAL_HOST_KEY } from "./store";
 import { activityTokensResponse } from "./tokenReport";
+import { evidenceCodexTotals, evidenceUncertainReadings, seedTokenEvidence } from "./tokenEvidence.fixture";
 import { commitUsage } from "./tokenStore";
 
 /* The calculation behind the Codex figure on Activity: an account's daily total
@@ -68,8 +70,8 @@ test("an unreadable account beside a readable one hides nothing and takes nothin
   const got = codexOutsideAccounts([reading("codex:a", null, "Codex · A"), reading("codex:b", { "2026-12-20": 3_000_000 }, "Codex · B")],
     local({ "codex:a": { "2026-12-20": 8_000_000 } }), WINDOW);
   expect(got).toEqual([
-    { keys: ["codex:a"], names: ["Codex · A"], days: null, missing: 7, ambiguous: false },
-    { keys: ["codex:b"], names: ["Codex · B"], days: [{ date: "2026-12-20", tokens: 3_000_000, final: true }], missing: 6, ambiguous: false },
+    { keys: ["codex:a"], names: ["Codex · A"], days: null, missing: 7, provisional: [], ambiguous: false },
+    { keys: ["codex:b"], names: ["Codex · B"], days: [{ date: "2026-12-20", tokens: 3_000_000, final: true }], missing: 6, provisional: [], ambiguous: false },
   ]);
 });
 
@@ -79,10 +81,100 @@ test("each account is compared with its own local tokens", () => {
   expect(got.map(figures)).toEqual([[], [["2026-12-20", 5_000_000]]]);
 });
 
-test("local tokens no listed account can be named for may belong to any, so they come off each difference", () => {
+test("local tokens no login is known for are charged to nobody, and each figure they may lower says so", () => {
   const got = codexOutsideAccounts([reading("codex:a", { "2026-12-20": 5_000_000 }), reading("codex:b", { "2026-12-20": 9_000_000 })],
     local({ unknown: { "2026-12-20": 3_000_000 }, "codex:removed": { "2026-12-20": 2_000_000 } }), WINDOW);
-  expect(got.map(figures)).toEqual([[], [["2026-12-20", 4_000_000]]]);
+  expect(got.map(figures)).toEqual([[["2026-12-20", 5_000_000]], [["2026-12-20", 9_000_000]]]);
+  expect(got.map(account => account.ambiguous)).toEqual([true, true]);
+  // On a day nothing is compared they put nothing in doubt.
+  expect(codexOutsideAccounts([reading("codex:a", { "2026-12-20": 5_000_000 })], local({ unknown: { "2026-12-19": 3_000_000 } }), WINDOW)[0]!.ambiguous).toBe(false);
+});
+
+/* A signed in as "one" and B as "two"; on the 20th A spent 500k here and B spent 1M here against 1.61M reported. */
+const SPENT = local({ "codex:a": { "2026-12-20": 500_000 }, "codex:b": { "2026-12-20": 1_000_000 } });
+const B = reading("codex:b", { "2026-12-20": 1_610_000 }, "B", { login: "two" });
+const B_ROW = { keys: ["codex:b"], names: ["B"], days: [{ date: "2026-12-20", tokens: 610_000, final: true }], missing: 6, provisional: [], ambiguous: false };
+const CHANGED = Date.parse("2026-12-22T10:00:00Z");
+
+test("a login a home had before keeps what it spent, also after the home is removed", () => {
+  const rows = (a: CodexAccountDays) => codexOutsideAccounts([a, B], SPENT, WINDOW);
+  expect(rows(reading("codex:a", {}, "A", { login: "one" }))[1]).toEqual(B_ROW);
+  expect(rows(reading("codex:a", {}, "A", { login: "three", since: CHANGED, past: [{ login: "one", until: CHANGED }] }))[1]).toEqual(B_ROW);
+  expect(rows(reading("codex:a", null, "", { login: "one", removed: true }))).toEqual([B_ROW]);
+  // An earlier login that could not be named may have been B's: nothing is taken off, and B says so.
+  expect(rows(reading("codex:a", {}, "A", { login: "three", since: CHANGED, past: [{ login: null, until: CHANGED }] }))[1]).toEqual({ ...B_ROW, ambiguous: true });
+});
+
+test("what a login spent in a home it has left still comes off that login's own total", () => {
+  const moved = (over: Partial<CodexAccountDays>) => codexOutsideAccounts([reading("codex:a", {}, "A", over), B], SPENT, WINDOW).at(-1)!;
+  // B's login was the one signed in to A then: 1.61M less 1.5M is inside the noise.
+  expect(moved({ login: "three", since: CHANGED, past: [{ login: "two", until: CHANGED }] })).toMatchObject({ days: [], ambiguous: false });
+  // On the day of the change itself the split between the two logins is not known.
+  const midday = Date.parse("2026-12-20T10:00:00Z");
+  expect(moved({ login: "three", since: midday, past: [{ login: "two", until: midday }] })).toEqual({ ...B_ROW, ambiguous: true });
+  expect(moved({ login: "three", since: midday, past: [{ login: "one", until: midday }] })).toEqual(B_ROW);
+});
+
+test("replacing a distinct login and restarting preserves B's 610k difference", async () => {
+  const seen = { a: "one", b: "two" } as Record<string, string>;
+  let saved = {}, now = Date.parse("2026-12-21T10:00:00Z"), homes = ["a", "b"];
+  const process = () => createCodexAccountUsage({
+    accounts: () => homes.map(id => ({ id, label: id.toUpperCase(), home: id, createdAt: 1, authPresent: true })), now: () => now,
+    login: home => ({ login: seen[home]!, generation: seen[home]! }), history: { read: () => structuredClone(saved), write: next => { saved = structuredClone(next); } },
+    start: async home => ({ readDailyUsage: async () => days(home === "b" ? { "2026-12-20": 1_610_000 } : {}), close: () => {} }),
+  });
+  const rowOfB = async (usage: ReturnType<typeof process>) => {
+    usage.readings(); await usage.settled();
+    return codexOutsideAccounts(usage.readings(), SPENT, WINDOW).find(account => account.keys.includes("codex:b"));
+  };
+  const row = { ...B_ROW, names: ["Codex · B"] };
+  const first = process();
+  expect(await rowOfB(first)).toEqual(row);
+  now = CHANGED; seen.a = "three";
+  expect(await rowOfB(first)).toEqual(row);
+  expect(await rowOfB(process())).toEqual(row);
+  homes = ["b"];
+  expect(await rowOfB(process())).toEqual(row);
+});
+
+test("shared login's later final correction supersedes a larger provisional bucket in both orders", () => {
+  const early = reading("codex:a", { "2026-12-22": 1_600_000 }, "A", { login: "one", readAt: Date.parse("2026-12-22T23:50:00Z") });
+  const late = reading("codex:b", { "2026-12-22": 1_050_000 }, "B", { login: "one", readAt: Date.parse("2026-12-23T00:05:00Z") });
+  const spent = local({ "codex:a": { "2026-12-22": 1_000_000 } });
+  for (const pair of [[early, late], [late, early]]) {
+    expect(codexOutsideAccounts(pair, spent, WINDOW)[0]).toMatchObject({ days: [], provisional: [] });
+  }
+  // A later reading without that day corrects nothing, and the day stays provisional.
+  expect(codexOutsideAccounts([early, { ...late, days: days({}) }], spent, WINDOW)[0]).toMatchObject({ days: [{ date: "2026-12-22", tokens: 600_000, final: false }], provisional: ["2026-12-22"] });
+});
+
+test("a day that is not final is named also when its total shows no difference", () => {
+  const [account] = codexOutsideAccounts([reading("codex:a", { "2026-12-22": 1_000_000, [TODAY]: 400_000 })],
+    local({ "codex:a": { "2026-12-22": 1_000_000, [TODAY]: 900_000 } }), WINDOW);
+  expect(account).toMatchObject({ days: [], provisional: [TODAY] });
+});
+
+test("activity-tokens / codex-outside before the first Kyiv turn and after it", async () => {
+  for (const [at, turns] of [["2026-12-23T01:00:00Z", false], ["2026-12-23T12:00:00Z", true]] as const) {
+    const now = Date.parse(at), store = path.join(root, `${turns}.sqlite`);
+    seedTokenEvidence(store, now);
+    const opened = ActivityStore.open(store);
+    let counted: ReadonlyMap<string, number>;
+    try {
+      opened.setHostState(LOCAL_HOST_KEY, { coveredUntil: now });
+      counted = localCodexDays(opened.db, { from: "2026-11-24", to: TODAY }).get("codex:default")!;
+    } finally { opened.close(); }
+    expect((counted.get(TODAY) ?? 0) > 0).toBe(turns);
+    const ask = async (codexUsage: CodexUsageReading[]) => (await activityTokensResponse(new URLSearchParams("range=30d"), { mode: "solo", memberId: null, canChoose: true },
+      { now: () => now, file: () => store, tz: () => "Europe/Kyiv", aliases: () => ({}), canonical: project => project, projectNames: async () => new Map(), roster: () => [],
+        accounts: () => new Map(), codexUsage: () => codexUsage })).codexOutside!.accounts;
+    const totals = new Map(evidenceCodexTotals(now, counted).map(day => [day.startDate, day.tokens]));
+    const [main] = await ask([{ key: "codex:default", name: "Main", days: totals, login: null, since: null, readAt: now, stamp: 1 }]);
+    expect(main!.days!.at(-1)).toMatchObject({ date: TODAY, final: false });
+    const uncertain = await ask(evidenceUncertainReadings(now, counted));
+    expect(uncertain[0]).toMatchObject({ days: [], provisional: [TODAY] });
+    expect(uncertain[1]).toMatchObject({ days: [{ date: "2026-12-22", tokens: 3_000_000, final: false }], ambiguous: true });
+  }
 });
 
 test("two homes signed in to one account are one account, counted against the tokens of both", () => {
@@ -107,7 +199,7 @@ test("two accounts that merely have no usage are not taken for one", () => {
 test("shared login with only current usage subtracts both homes once", () => {
   const got = codexOutsideAccounts([reading("codex:a", { [TODAY]: 1_000_000 }, "A", { login: "one" }), reading("codex:b", { [TODAY]: 1_000_000 }, "B", { login: "one" })],
     local({ "codex:a": { [TODAY]: 500_000 }, "codex:b": { [TODAY]: 500_000 } }), WINDOW);
-  expect(got).toEqual([{ keys: ["codex:a", "codex:b"], names: ["A", "B"], days: [], missing: 6, ambiguous: false }]);
+  expect(got).toEqual([{ keys: ["codex:a", "codex:b"], names: ["A", "B"], days: [], missing: 6, provisional: [TODAY], ambiguous: false }]);
 });
 
 test("a home whose read failed still brings its local tokens to the login it shares", () => {
@@ -137,8 +229,9 @@ test("tokens an earlier login of the home spent are not compared with the new lo
   const totals = { "2026-12-20": 9_000_000, "2026-12-21": 9_000_000, "2026-12-22": 9_000_000 };
   const got = codexOutsideAccounts([reading("codex:a", totals, "A", { since: Date.parse("2026-12-21T10:00:00Z") }), reading("codex:b", totals, "B")],
     local({ "codex:a": { "2026-12-20": 2_000_000, "2026-12-21": 3_000_000, "2026-12-22": 4_000_000 } }), WINDOW);
-  // Only the days after the change are the new login's; before it, those tokens may be any other login's.
-  expect(got.map(figures)).toEqual([[["2026-12-22", 5_000_000]], [["2026-12-20", 7_000_000], ["2026-12-21", 6_000_000], ["2026-12-22", 9_000_000]]]);
+  // Only the days after the change are the new login's; before it, those tokens may be any other login's, which B says.
+  expect(got.map(figures)).toEqual([[["2026-12-22", 5_000_000]], [["2026-12-20", 9_000_000], ["2026-12-21", 9_000_000], ["2026-12-22", 9_000_000]]]);
+  expect(got.map(account => account.ambiguous)).toEqual([false, true]);
   expect(got[0]!.missing).toBe(6);
 });
 
@@ -222,8 +315,8 @@ test("the report offers the figure per account and UTC day, apart from the count
   seedHost();
   const got = await report();
   expect(got.codexOutside).toEqual({ from: "2026-12-17", to: "2026-12-23", minShare: 0.25, minTokens: 100_000, accounts: [
-    { keys: ["codex:default"], names: ["Codex · Main"], days: [{ date: "2026-12-20", tokens: 6_100_000, final: true }, { date: "2026-12-22", tokens: 2_000_000, final: true }], missing: 5, ambiguous: false },
-    { keys: ["codex:work"], names: ["Codex · Work"], days: null, missing: 7, ambiguous: false },
+    { keys: ["codex:default"], names: ["Codex · Main"], days: [{ date: "2026-12-20", tokens: 6_100_000, final: true }, { date: "2026-12-22", tokens: 2_000_000, final: true }], missing: 5, provisional: [], ambiguous: false },
+    { keys: ["codex:work"], names: ["Codex · Work"], days: null, missing: 7, provisional: [], ambiguous: false },
   ] });
   // Nothing of the estimate is in the totals, the list or the chart.
   expect(got.totals.input + got.totals.cacheRead + got.totals.cacheWrite + got.totals.output).toBe(60_000_000);

@@ -20,6 +20,8 @@ export const OUTSIDE_MIN_SHARE = 0.25;
 /** A smaller difference is not reported whatever the local count: one turn of an agent already reads tens of thousands of tokens. */
 export const OUTSIDE_MIN_TOKENS = 100_000;
 
+/** A login a home had before its present one, up to `until`; `login` is null when it could not be named. */
+export interface PastCodexLogin { login: string | null; until: number }
 /** `days` is the account's total per UTC date; null when it was not read. */
 export interface CodexAccountDays {
   key: string; name: string; days: ReadonlyMap<string, number> | null;
@@ -27,6 +29,10 @@ export interface CodexAccountDays {
   login: string | null;
   /** When this login replaced another one in the home; null when none was seen before it. */
   since: number | null;
+  /** The home's earlier logins, oldest first. */
+  past?: readonly PastCodexLogin[];
+  /** Set for a home that is no longer an account here: it gets no row and only says whose its local tokens were. */
+  removed?: true;
   /** When the read of `days` began. */
   readAt: number;
 }
@@ -42,7 +48,9 @@ export interface CodexOutsideAccount {
   days: CodexOutsideDay[] | null;
   /** Days of the window without such a total. A day the provider reports as zero is not one of them. */
   missing: number;
-  /** Tokens counted here for another account may belong to this login, so the figures may be too high. */
+  /** Compared days whose total was read before the day ended, shown in `days` or not. */
+  provisional: string[];
+  /** Tokens counted here on a compared day may belong to this login and are not taken off, so the figures may be too high. */
   ambiguous: boolean;
 }
 
@@ -72,48 +80,61 @@ export function codexOutsideWindow({ from, to, now, countedFrom, readUntil }: {
   return window.from <= window.to ? window : null;
 }
 
-const add = (into: Map<string, number>, date: string, tokens: number) => into.set(date, (into.get(date) ?? 0) + tokens);
+/** Every login that may have spent a home's tokens on a UTC date: two on the
+    day one replaced another. */
+function loginsOn(home: CodexAccountDays, date: string): Array<string | null> {
+  const past = home.past?.length || home.since === null ? home.past ?? [] : [{ login: null, until: home.since }];
+  return [...past, { login: home.login, until: Infinity }].filter(({ until }, index) =>
+    (index === 0 || date >= utcDate(past[index - 1]!.until)) && (until === Infinity || date <= utcDate(until))).map(({ login }) => login);
+}
 
 export function codexOutsideAccounts(readings: readonly CodexAccountDays[], local: LocalCodexDays,
   window: { from: string; to: string }): CodexOutsideAccount[] {
   const inWindow = (date: string) => date >= window.from && date <= window.to;
   /* A home's tokens up to the day its login changed were spent on an earlier one. */
   const current = (reading: CodexAccountDays, date: string) => reading.since === null || date > utcDate(reading.since);
-  const listed = new Map(readings.map(reading => [reading.key, reading]));
-  /* Tokens of an account that is no longer listed, was never named, or had
-     another login then may have been spent on any listed one, so they come off
-     each difference. */
-  const unnamed = new Map<string, number>();
-  for (const [key, days] of local) {
-    const reading = listed.get(key);
-    for (const [date, tokens] of days) if (!reading || !current(reading, date)) add(unnamed, date, tokens);
-  }
+  const homes = new Map(readings.map(reading => [reading.key, reading]));
   /* Only a named login joins two homes. Equal totals prove nothing: two
      accounts can share them, and one login used today has no older ones. */
   const groups = new Map<string, CodexAccountDays[]>();
   for (const reading of readings) {
+    if (reading.removed) continue;
     const id = reading.login === null ? `key:${reading.key}` : `login:${reading.login}`;
     groups.set(id, [...groups.get(id) ?? [], reading]);
   }
-  const spentHere = (reading: CodexAccountDays) => [...local.get(reading.key) ?? []].some(([date, tokens]) => tokens > 0 && inWindow(date) && current(reading, date));
   const dates = Math.round((dayStart(window.to) - dayStart(window.from)) / DAY) + 1;
   return [...groups.values()].map(members => {
-    const totals = new Map<string, { tokens: number; final: boolean }>();
+    const login = members[0]!.login;
+    /* Homes of one login are read at different times. The latest reading of a
+       day corrects the earlier ones, in its figure and in whether it is final. */
+    const totals = new Map<string, { tokens: number; readAt: number }>();
     for (const reading of members) for (const [date, tokens] of reading.days ?? []) {
       if (!inWindow(date) || !current(reading, date)) continue;
       const held = totals.get(date);
-      // A day read before it ended stays provisional until it is read again.
-      totals.set(date, { tokens: Math.max(held?.tokens ?? 0, tokens), final: held?.final === true || date < utcDate(reading.readAt) });
+      if (!held || reading.readAt > held.readAt || (reading.readAt === held.readAt && tokens > held.tokens)) totals.set(date, { tokens, readAt: reading.readAt });
     }
-    const days = [...totals].sort(([a], [b]) => a.localeCompare(b)).flatMap(([date, { tokens: total, final }]) => {
-      const counted = members.reduce((sum, reading) => sum + (current(reading, date) ? local.get(reading.key)?.get(date) ?? 0 : 0), unnamed.get(date) ?? 0);
-      const tokens = outsideTokens(total, counted);
-      return tokens === null ? [] : [{ date, tokens, final }];
-    });
+    /* A home's tokens are charged to the login known to have spent them, and
+       to no other. Where that login is not known they are charged to nobody,
+       and every login that may be theirs says so. */
+    const counted = new Map<string, number>();
+    let ambiguous = false;
+    for (const [key, days] of local) {
+      const home = homes.get(key);
+      for (const [date, tokens] of days) {
+        if (!tokens || !totals.has(date)) continue;
+        const spenders = home ? loginsOn(home, date) : [null];
+        if ((home && members.includes(home) && current(home, date)) || (login !== null && spenders.every(spender => spender === login))) {
+          counted.set(date, (counted.get(date) ?? 0) + tokens);
+        } else if (login === null || spenders.some(spender => spender === null || spender === login)) ambiguous = true;
+      }
+    }
+    const compared = [...totals].sort(([a], [b]) => a.localeCompare(b))
+      .map(([date, { tokens, readAt }]) => ({ date, tokens: outsideTokens(tokens, counted.get(date) ?? 0), final: date < utcDate(readAt) }));
     return {
       keys: members.map(reading => reading.key), names: members.map(reading => reading.name),
-      days: totals.size ? days : null, missing: dates - totals.size,
-      ambiguous: totals.size > 0 && readings.some(other => !members.includes(other) && (other.login === null || members[0]!.login === null) && spentHere(other)),
+      // A day read before it ended stays provisional until it is read again.
+      days: totals.size ? compared.flatMap(({ date, tokens, final }) => tokens === null ? [] : [{ date, tokens, final }]) : null,
+      missing: dates - totals.size, provisional: compared.filter(day => !day.final).map(day => day.date), ambiguous,
     };
   });
 }

@@ -237,8 +237,8 @@ export function trustKey(answer: ActivityTokensResponse): MessageKey {
 }
 
 /** The gap the page always names: cloud work leaves no transcript to read.
-    Where an account's total was read, Codex Cloud is estimated beside the
-    totals instead of being left out altogether. */
+    Where an account's total was read, Codex use outside this machine is
+    estimated beside the totals; Codex Cloud is only one possible source of it. */
 export function cloudLine({ answer, locale, t }: TokenCtx): string {
   const from = answer.coverage.claudeCloudFrom;
   const estimated = Boolean(answer.codexOutside);

@@ -167,6 +167,9 @@
  * Codex account and a second, signed-out one stands beside it, so the frames
  * carry the Codex estimate (§4 rule 12) with days shown, days folded, today
  * not final and an unread account; `codex-outside` frames it with the fold open.
+ * `codex-outside-uncertain` answers the page with the same report over readings
+ * no fresh server can hold: yesterday read before it ended, a login that cannot
+ * be named, and a Today that is below the threshold and not final.
  *
  * With BOARD_CAPTURE_CASE=lightbox it walks the full-screen image viewer
  * through one conversation's 26 invented pictures (#2144): inbox attachments,
@@ -8890,7 +8893,7 @@ const TOKEN_SIZES: ReadonlyArray<{ width: number; height: number; phone: boolean
   { width: 1024, height: 768, phone: false },
   { width: 390, height: 844, phone: true },
 ];
-const TOKEN_STATES = ["7d", "range-open", "range-applied", "project", "by-member", "by-account", "by-kind", "coverage", "drawer", "codex-outside", "empty-range", "loading", "error", "time-range", "nothing"] as const;
+const TOKEN_STATES = ["7d", "range-open", "range-applied", "project", "by-member", "by-account", "by-kind", "coverage", "drawer", "codex-outside", "codex-outside-uncertain", "empty-range", "loading", "error", "time-range", "nothing"] as const;
 type TokenState = typeof TOKEN_STATES[number];
 
 function readTokenFrame() {
@@ -9070,7 +9073,7 @@ async function activityTokensMain(): Promise<void> {
   /* The Viewer control URL on a closed port: nothing this run starts can reach a live Viewer. */
   SERVER_EXTRA_ENV.LLV_VIEWER_CONTROL_URL = "http://127.0.0.1:9";
   process.env.LLV_STATE_DIR = STATE_DIR;
-  const { seedTokenEvidence, markTokenBackfill, evidenceRange, evidenceUncountedRange, EVIDENCE_TZ } = await import("../src/lib/activity/tokenEvidence.fixture");
+  const { seedTokenEvidence, markTokenBackfill, evidenceCodexTotals, evidenceRange, evidenceUncertainReadings, evidenceUncountedRange, EVIDENCE_TZ } = await import("../src/lib/activity/tokenEvidence.fixture");
   const { zonedDays } = await import("../src/lib/activity/method");
   const { exportLines, ledgerRowKey } = await import("../src/lib/activity/humanInput");
   const { PRICE_TABLE_DATE } = await import("../src/lib/activity/tokenPrices");
@@ -9082,8 +9085,7 @@ async function activityTokensMain(): Promise<void> {
   const seeded = seedTokenEvidence(store, now);
   const free = evidenceRange(now);
   const uncounted = evidenceUncountedRange(now);
-  /* The Codex account totals a fake `codex` answers: what was counted for the signed-in account per UTC day,
-     raised past the threshold on most days, inside it yesterday, below the count three days ago, not sent at all for one day; one more
+  /* A fake `codex` answers the signed-in account's totals (evidenceCodexTotals); one more
      account is signed out, so it reads as not counted. */
   process.env.LLV_CODEX_HOME = path.join(HOME, ".codex");
   const { localCodexDays, utcDate } = await import("../src/lib/activity/codexOutside");
@@ -9091,12 +9093,7 @@ async function activityTokensMain(): Promise<void> {
   const reader = ActivityStore.openReadOnly(store)!;
   const counted = localCodexDays(reader.db, { from: utcDate(now - 29 * 86_400_000), to: utcDate(now) }).get("codex:default")!;
   reader.close();
-  const buckets = Array.from({ length: 30 }, (_, back) => {
-    const startDate = utcDate(now - back * 86_400_000);
-    const local = counted.get(startDate) ?? 0;
-    const share = back === 0 ? 1.4 : back === 1 ? 1.05 : back === 3 ? 0.76 : back % 2 === 0 ? 1.7 : 1.6;
-    return { startDate, tokens: Math.round(local * share) };
-  }).filter((_, back) => back !== 20);
+  const buckets = evidenceCodexTotals(now, counted);
   const fakeCodex = path.join(BASE, "codex-usage");
   fs.writeFileSync(fakeCodex, `#!${CAPTURE_BUN}
 if (process.argv.includes("--version")) { console.log("codex-cli 0.178.0"); process.exit(0); }
@@ -9175,6 +9172,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     coverage: "view=tokens&range=7d&stack=model&list=model",
     drawer: "view=tokens&range=7d&stack=model&list=model",
     "codex-outside": "view=tokens&range=30d&stack=model&list=model",
+    "codex-outside-uncertain": "view=tokens&range=7d&stack=model&list=model",
     "by-account": "view=tokens&range=30d&stack=account&list=account",
     "empty-range": `view=tokens&from=${uncounted.from}&to=${uncounted.to}&stack=model&list=model`,
     loading: "view=tokens&range=7d&stack=model&list=model",
@@ -9254,6 +9252,15 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
       /* Loading holds the tokens request open; the error answers it with a 500. */
       if (state === "loading") await page.route("**/api/activity/tokens**", () => new Promise(() => undefined));
       if (state === "error") await page.route("**/api/activity/tokens**", (route) => route.fulfill({ status: 500, contentType: "application/json", body: "{\"error\":\"fixture\"}" }));
+      if (state === "codex-outside-uncertain") {
+        const { activityTokensResponse } = await import("../src/lib/activity/tokenReport");
+        await page.route("**/api/activity/tokens**", async (route) => {
+          const query = new URL(route.request().url()).searchParams;
+          const body = await activityTokensResponse(query, { mode: "team", memberId: TEAM_MEMBERS[0]!.id, canChoose: true },
+            { now: () => now, file: () => store, projectNames: async () => new Map(), codexUsage: () => evidenceUncertainReadings(now, counted) });
+          await route.fulfill({ contentType: "application/json", body: JSON.stringify(body) });
+        });
+      }
       await page.goto(`${baseUrl}/activity?${queries[state]}`, { waitUntil: "domcontentloaded", timeout: 120_000 });
       await page.waitForSelector(state === "time-range" ? "[data-activity-layout], [data-activity-days]" : state === "nothing" ? "[data-token-none]" : state === "empty-range" ? "[data-token-uncounted]" : state === "loading" ? "[data-activity-skeleton]" : state === "error" ? "[role=alert]" : "[data-token-hero]", { timeout: 120_000 });
       if (state === "time-range") await page.waitForSelector("[data-activity-loaded]", { timeout: 120_000 });
@@ -9373,6 +9380,13 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         must(/Codex Cloud/.test(reading.cloudLine ?? "") && !/not counted|не враховано/.test(reading.cloudLine ?? ""), `${name}: the cloud line reads ${reading.cloudLine}`);
       }
       if (state === "codex-outside") must((reading.outside ?? "").includes(lang === "uk" ? "1 день без підсумку акаунта" : "1 day has no account total"), `${name}: the day the provider did not send is not named: ${reading.outside}`);
+      if (state === "codex-outside-uncertain") {
+        const said = reading.outside ?? "";
+        const yesterday = new Date(now - 86_400_000).toISOString().slice(0, 10);
+        must(JSON.stringify(reading.outsideDays) === JSON.stringify([yesterday]), `${name}: days ${JSON.stringify(reading.outsideDays)}`);
+        for (const text of lang === "uk" ? ["· ще не остаточно", "Жодного дня понад поріг", "Ще не остаточно (сьогодні)", "вхід не визначено"]
+          : ["· not final yet", "No day above the threshold", "Not final yet (today)", "could not be matched to a login"]) must(said.includes(text), `${name}: «${text}» is not in ${said}`);
+      }
       if (state === "project") must(reading.outside === null && /not counted|не враховано/.test(reading.cloudLine ?? ""), `${name}: a project view offers ${reading.outside} under ${reading.cloudLine}`);
       if (state === "drawer") must(reading.drawer !== null && reading.drawer.inside && (reading.drawerText ?? "").includes(PRICE_TABLE_DATE), `${name}: the drawer ${JSON.stringify(reading.drawer)}`);
       if (state === "time-range") {

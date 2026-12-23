@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { findAgentBinary } from "../../../bin/agent-binaries.mjs";
-import { CodexPinnedProtocol, installedCodexVersion, resolveCodexProtocol, type CodexSchemaGenerator } from "./codexPinnedProtocol";
+import { CodexPinnedProtocol, probeCodexVersion, resolveCodexProtocol, type CodexSchemaGenerator } from "./codexPinnedProtocol";
 import { paidCredits } from "./creditGuard";
 
 import {
@@ -48,7 +48,7 @@ export interface CodexAppServerOptions {
   shutdownGraceMs?: number;
   maxStdoutBufferBytes?: number;
   signalProcess?: ProcessSignal;
-  readProtocolVersion?: typeof installedCodexVersion;
+  readProtocolVersion?: (binary: string, env: NodeJS.ProcessEnv) => string | Promise<string>;
   /** Schema generation for an unpinned executable's additive admission. */
   generateProtocolSchemas?: CodexSchemaGenerator;
   /** Thread migration and voice declare the methods and fields they need.
@@ -315,7 +315,7 @@ export class CodexAppServerClient {
 
   private static async startWithCliGuard(options: CodexAppServerOptions): Promise<CodexAppServerClient> {
     const binary = options.launchBinary ?? codexAccountBinary();
-    const protocol = await resolveCodexProtocol((options.readProtocolVersion ?? installedCodexVersion)(binary, process.env), binary, process.env, options.generateProtocolSchemas);
+    const protocol = await resolveCodexProtocol(await (options.readProtocolVersion ?? probeCodexVersion)(binary, process.env), binary, process.env, options.generateProtocolSchemas);
     const capabilities = options.protocolProfile === "thread-control"
       ? protocol.initializeCapabilities(["thread/fork", "thread/resume", "thread/read", "thread/name/set", "thread/goal/set"], [{ method: "thread/resume", field: "path" }])
       : options.protocolProfile === "voice"

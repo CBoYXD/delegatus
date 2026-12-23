@@ -284,6 +284,7 @@ function CodexOutsideCard({ ctx }: { ctx: TokenCtx }) {
   const { answer, locale, t } = ctx;
   const outside = answer.codexOutside;
   if (!outside) return null;
+  const today = new Date(answer.generatedAt).toISOString().slice(0, 10);
   const partial = !answer.coverage.complete && answer.coverage.pendingBytes > 0;
   return (
     <section className="min-w-0 rounded-[12px] border border-border bg-card px-[22px] py-4 shadow-1 max-sm:px-4" data-token-card="outside">
@@ -293,6 +294,9 @@ function CodexOutsideCard({ ctx }: { ctx: TokenCtx }) {
       <div className="mt-3 grid gap-3 text-[12.5px] sm:max-w-[440px]">
         {outside.accounts.map((account) => {
           const days = account.days ? [...account.days].reverse() : null;
+          /* A listed day carries its own label; one below the threshold is named here. */
+          const pending = account.provisional.filter((date) => !days?.some((day) => day.date === date))
+            .map((date) => (date === today ? t("activity.tokens.outside.pendingToday") : datesLabel(date, date, locale)));
           return (
             <div key={account.keys.join(" ")} className="min-w-0" data-token-outside-account={days ? "read" : "unread"}>
               <div className="break-words font-semibold text-primary">{account.names.join(", ")}</div>
@@ -311,6 +315,7 @@ function CodexOutsideCard({ ctx }: { ctx: TokenCtx }) {
                     ) : null}
                   </>
                 )}
+              {pending.length ? <p className="text-muted" data-token-outside-pending="">{t("activity.tokens.outside.pending", { dates: pending.join(", ") })}</p> : null}
               {days && account.missing > 0 ? <p className="text-muted" data-token-outside-missing="">{t("activity.tokens.outside.missing", { count: account.missing })}</p> : null}
               {days?.length && account.ambiguous ? <p className="text-secondary" data-token-outside-ambiguous="">{t("activity.tokens.outside.ambiguous")}</p> : null}
             </div>

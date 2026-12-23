@@ -5,6 +5,8 @@ import path from "node:path";
 import { atomicWriteText } from "@/lib/agent/artifacts";
 import { statePath } from "@/lib/configDir";
 
+import type { PastCodexLogin } from "./codexOutside";
+
 /*
  * Which login a Codex home is signed in with, for the daily estimate
  * (docs/design/activity-token-usage.md §4 rule 12). Only digests leave this
@@ -44,8 +46,10 @@ export function codexLogin(home: string): CodexLogin {
   return { login, generation: login ?? digest(content) };
 }
 
-/** Per account key: the login last seen, and when it replaced another one (null when none was seen before it). */
-export type CodexLoginHistory = Record<string, { generation: string; since: number | null }>;
+/** One home's login last seen, when it replaced another one (null when none was seen before it), and the ones it replaced. */
+export interface SeenCodexLogin extends CodexLogin { since: number | null; past: PastCodexLogin[] }
+/** Per account key. An entry outlives its account, so a removed home's tokens keep their owner. */
+export type CodexLoginHistory = Record<string, SeenCodexLogin>;
 
 const historyFile = () => statePath("activity", "codex-logins.json");
 
@@ -53,8 +57,10 @@ export function readCodexLoginHistory(): CodexLoginHistory {
   const history: CodexLoginHistory = {};
   try {
     for (const [key, value] of Object.entries(row(JSON.parse(fs.readFileSync(historyFile(), "utf8"))))) {
-      const { generation, since } = row(value);
-      if (typeof generation === "string" && (since === null || Number.isFinite(since))) history[key] = { generation, since: since as number | null };
+      const { generation, login, since, past } = row(value);
+      if (typeof generation !== "string" || !(since === null || Number.isFinite(since))) continue;
+      history[key] = { generation, login: text(login), since: since as number | null,
+        past: (Array.isArray(past) ? past : []).map(row).filter(({ until }) => Number.isFinite(until)).map(entry => ({ login: text(entry.login), until: entry.until as number })) };
     }
   } catch { /* Missing or broken: the logins seen now are the first ones. */ }
   return history;

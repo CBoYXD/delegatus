@@ -125,7 +125,7 @@ test("the route reads a signed-in account's daily total for the owner alone, wit
   expect(first.status).toBe(200);
   expect((await first.json()).codexOutside).toBeNull();
   const body = await refreshed(owner);
-  expect(body.codexOutside.accounts).toEqual([{ keys: ["codex:default"], names: ["Codex · Main"], days: [{ date: day, tokens: 6_000_000, final: true }], missing: 6, ambiguous: false }]);
+  expect(body.codexOutside.accounts).toEqual([{ keys: ["codex:default"], names: ["Codex · Main"], days: [{ date: day, tokens: 6_000_000, final: true }], missing: 6, provisional: [], ambiguous: false }]);
   expect(fs.readFileSync(log, "utf8").trim().split("\n")).toEqual(["initialize", "initialized", "account/usage/read"]);
 }), 60_000);
 test("invalid date in one home preserves the other estimate", () => isolated(async ({ dir, home, now, owner }) => {
@@ -144,8 +144,39 @@ test("invalid date in one home preserves the other estimate", () => isolated(asy
     expect(reads()).toBe(2);
     body = await (await get("", owner)).json();
     expect(body.codexOutside.accounts).toEqual([
-      { keys: ["codex:default"], names: ["Codex · Main"], days: [{ date: day, tokens: 6_000_000, final: true }], missing: 6, ambiguous: false },
-      { keys: [`codex:${broken.id}`], names: ["Codex · Broken"], days: null, missing: 7, ambiguous: false },
+      { keys: ["codex:default"], names: ["Codex · Main"], days: [{ date: day, tokens: 6_000_000, final: true }], missing: 6, provisional: [], ambiguous: false },
+      { keys: [`codex:${broken.id}`], names: ["Codex · Broken"], days: null, missing: 7, provisional: [], ambiguous: false },
     ]);
   } finally { logged.mockRestore(); }
+}), 60_000);
+/* The route is served by a process of its own (route.child.ts), so this one can hold the version probe and watch it. */
+test("a held version probe leaves the Viewer responsive", () => isolated(async ({ dir, home, now, owner }) => {
+  const day = new Date(now - 2 * DAY).toISOString().slice(0, 10), log = path.join(dir, "codex-methods.log");
+  const held = path.join(dir, "probe.pid"), release = path.join(dir, "release");
+  fs.writeFileSync(path.join(home, "auth.json"), "{}", { mode: 0o600 });
+  const codex = fakeCodex(dir, day, log);
+  // The probe names its process, then stays until it is released, whatever signal a caller's own timeout sends.
+  fs.writeFileSync(codex, fs.readFileSync(codex, "utf8").replace('if (process.argv.includes("--version")) {', `if (process.argv.includes("--version")) {
+  fs.writeFileSync(${JSON.stringify(`${held}.new`)}, String(process.pid)); fs.renameSync(${JSON.stringify(`${held}.new`)}, ${JSON.stringify(held)});
+  while (!fs.existsSync(${JSON.stringify(release)})) Bun.sleepSync(10);`));
+  seedCounted(day, now);
+  resetTeamStoreForTests();
+  const server = Bun.spawn([process.execPath, path.join(import.meta.dir, "route.child.ts")], { env: { ...process.env, LLV_CODEX_BINARY: codex }, stdout: "pipe", stderr: "inherit" });
+  try {
+    const lines = server.stdout.getReader();
+    const origin = `http://127.0.0.1:${Number(new TextDecoder().decode((await lines.read()).value))}`;
+    const estimate = async () => (await (await fetch(`${origin}/api/activity/tokens?range=7d`, { headers: owner })).json()).codexOutside;
+    const first = estimate();
+    while (!fs.existsSync(held)) await Bun.sleep(10);
+    const probe = Number(fs.readFileSync(held, "utf8"));
+    // Another reader is answered while the probe runs: a loop that waited for it would answer only after its end.
+    expect(await (await fetch(`${origin}/ping`, { signal: AbortSignal.timeout(20_000) })).text()).toBe("pong");
+    expect(() => process.kill(probe, 0)).not.toThrow();
+    expect(fs.existsSync(release)).toBe(false);
+    expect(await first).toBeNull();
+    fs.writeFileSync(release, "");
+    let body = null;
+    for (let tries = 0; tries < 200 && !body; tries++) { await Bun.sleep(50); body = await estimate(); }
+    expect(body.accounts[0].days).toEqual([{ date: day, tokens: 6_000_000, final: true }]);
+  } finally { fs.writeFileSync(release, ""); server.kill(); await server.exited; }
 }), 60_000);

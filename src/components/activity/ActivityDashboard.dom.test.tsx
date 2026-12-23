@@ -777,8 +777,11 @@ describe("the Tokens tab", () => {
         /* Read before the 23rd ended, so it is no more final than today. */
         expect(card.querySelector('[data-token-outside-day="2026-09-23"]')!.textContent).toContain(say("activity.tokens.outside.provisional"));
         expect(card.querySelector("[data-token-outside-missing]")!.textContent).toMatch(locale === "en" ? /^\d+ days have no account total/ : /^\d+ (?:дні|днів) без підсумку/);
-        /* 30M by the account, less the 23M counted here whose account is not one of these. */
-        expect(card.querySelector('[data-token-outside-day="2026-09-23"]')!.textContent).toContain(compact(7e6, locale));
+        /* The 23M counted here belong to an account nobody can name: they come off no figure, and the card says so. */
+        expect(card.querySelector('[data-token-outside-day="2026-09-23"]')!.textContent).toContain(compact(30e6, locale));
+        expect(card.querySelector("[data-token-outside-ambiguous]")!.textContent).toBe(say("activity.tokens.outside.ambiguous"));
+        /* Both days that are not final are listed with their own label. */
+        expect(card.querySelector("[data-token-outside-pending]")).toBeNull();
         expect(card.querySelector("summary")!.textContent).toBe(locale === "en" ? "2 earlier days" : "Ще 2 давніші дні");
         expect(card.querySelector('[data-token-outside-account="unread"]')!.textContent).toBe(`Codex · Work${say("activity.tokens.outside.unread")}`);
         expect(card.querySelector("[data-token-outside-rule]")!.textContent).toContain(percent(0.25, locale));
@@ -798,6 +801,43 @@ describe("the Tokens tab", () => {
       readHostTo(null);
       setLocale("en");
       wide = true;
+    }
+  });
+
+  test("Today below threshold remains provisional and outside usage is not attributed to Cloud in en and uk", async () => {
+    const main = (entries: Array<[string, number]>, readAt: number, stamp: number): CodexUsageReading[] =>
+      [{ key: "codex:default", name: "Codex · Main", days: new Map(entries), login: "main", since: null, readAt, stamp }];
+    readHostTo(NOW);
+    try {
+      let stamp = 100;
+      for (const [locale, todayLine, yesterdayLine, cloud] of [
+        ["en", "Not final yet (today): a difference may still appear.", "Not final yet (23 Sept): a difference may still appear.",
+          "Codex use outside this machine, which may include Codex Cloud, is not in these totals: it is estimated separately."],
+        ["uk", "Ще не остаточно (сьогодні): різниця може зʼявитися.", "Ще не остаточно (23 вер.): різниця може зʼявитися.",
+          "Використання Codex поза цією машиною, можливо й у Codex Cloud, не входить у ці підсумки: його оцінено окремо."],
+      ] as const) {
+        setLocale(locale);
+        codexReadings = main([["2026-09-24", 50_000]], NOW, ++stamp);
+        await open("/activity?view=tokens&range=today");
+        const card = () => $('[data-token-card="outside"]')!;
+        expect(card().querySelectorAll("[data-token-outside-day]")).toHaveLength(0);
+        expect(card().textContent).toContain(translate(locale, "activity.tokens.outside.none"));
+        expect(card().querySelector("[data-token-outside-pending]")!.textContent).toBe(todayLine);
+        expect($("[data-token-cloud]")!.textContent).toBe(cloud);
+        await unmount();
+        /* Yesterday as it was read before midnight, below the threshold too, until it is read again. */
+        const before = Date.parse("2026-09-23T23:50:00Z");
+        for (const [readAt, line] of [[before, yesterdayLine], [NOW, undefined]] as const) {
+          codexReadings = main([["2026-09-23", 50_000]], readAt, ++stamp);
+          await open("/activity?view=tokens&range=7d");
+          expect(card().querySelector("[data-token-outside-pending]")?.textContent).toBe(line as string);
+          await unmount();
+        }
+      }
+    } finally {
+      codexReadings = [];
+      readHostTo(null);
+      setLocale("en");
     }
   });
 

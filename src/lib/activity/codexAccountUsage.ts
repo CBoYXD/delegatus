@@ -2,7 +2,8 @@ import { listCodexAccounts, type CodexAccount } from "@/lib/accounts/codex";
 import { CodexAppServerClient } from "@/lib/accounts/codexAppServer";
 
 import type { CodexUsageReading } from "./codexOutside";
-import { codexLogin, readCodexLoginHistory, writeCodexLoginHistory, type CodexLogin, type CodexLoginHistory } from "./codexLogin";
+import { codexLogin, readCodexLoginHistory, writeCodexLoginHistory, type CodexLogin, type CodexLoginHistory, type SeenCodexLogin } from "./codexLogin";
+import { DAY, USAGE_RETENTION_DAYS } from "./tokenStore";
 import { accountKey } from "./tokenUsage";
 
 /*
@@ -49,22 +50,29 @@ interface Entry {
   inflight: Promise<void> | null;
 }
 
+const owner = (seen: SeenCodexLogin | undefined) => ({ login: seen?.login ?? null, since: seen?.since ?? null, past: seen?.past ?? [] });
+
 export function createCodexAccountUsage(overrides: Partial<CodexUsageDependencies> = {}) {
   const deps = { ...production, ...overrides };
   const entries = new Map<string, Entry>();
   let stamps = 0;
   let history: CodexLoginHistory | null = null;
 
-  /** When the home's present login replaced another one. A change is written once, so a restart keeps it. */
-  function loginSince(key: string, generation: string): number | null {
-    history ??= deps.history.read();
-    const held = history[key];
-    if (held?.generation === generation) return held.since;
-    const since = held ? deps.now() : null;
-    history[key] = { generation, since };
+  const seenLogins = (): CodexLoginHistory => history ??= deps.history.read();
+
+  /** The home's present login beside the ones it replaced. A change is written once, so a restart keeps it. */
+  function seenLogin(key: string, { login, generation }: CodexLogin): SeenCodexLogin {
+    const history = seenLogins(), held = history[key];
+    if (held?.generation === generation) return held;
+    const now = deps.now(), since = held ? now : null;
+    // Past the hourly rows no local token is left to give an owner.
+    // Logins without a name in a row are one span: a renewed token already looks like a change there.
+    const earlier = held && held.login === null && held.past.at(-1)?.login === null ? held.past.slice(0, -1) : held?.past ?? [];
+    const past = held ? [...earlier, { login: held.login, until: now }].filter(({ until }) => until >= now - (USAGE_RETENTION_DAYS + 1) * DAY) : [];
+    const seen = history[key] = { login, generation, since, past };
     try { deps.history.write(history); }
     catch { console.warn("[activity] the Codex logins seen could not be saved"); }
-    return since;
+    return seen;
   }
 
   /** One account's days, or null when they could not be had before the deadline. */
@@ -102,26 +110,32 @@ export function createCodexAccountUsage(overrides: Partial<CodexUsageDependencie
   }
 
   return {
-    /** What is held for every listed account now; stale ones are read again behind the answer. */
+    /** What is held for every listed account now; stale ones are read again behind the answer.
+        A removed account whose login was seen follows them, to name the owner of its local tokens. */
     readings(): CodexUsageReading[] {
       let accounts: ReturnType<CodexUsageDependencies["accounts"]>;
       try { accounts = deps.accounts(); }
       catch { return []; }
       const listed = new Set<string>();
-      const readings = accounts.map(account => {
+      if (!accounts.length) { entries.clear(); return []; }
+      const readings = accounts.map((account): CodexUsageReading => {
         const key = accountKey("codex", account.id), name = `Codex · ${account.label}`;
-        if (!account.authPresent) return { key, name, days: null, login: null, since: null, readAt: 0, stamp: 0 };
+        // A home that was signed out keeps the owner of what it spent before.
+        if (!account.authPresent) return { key, name, days: null, ...owner(seenLogins()[key]), readAt: 0, stamp: 0 };
         listed.add(key);
-        const { login, generation } = deps.login(account.home), since = loginSince(key, generation);
+        const present = deps.login(account.home), { generation } = present, seen = seenLogin(key, present);
         const identity = JSON.stringify([account.home, account.createdAt, generation]);
         let entry = entries.get(key);
         if (entry?.identity !== identity) entries.set(key, entry = { identity, days: null, at: null, readAt: 0, stamp: ++stamps, inflight: null });
         const age = entry.at === null ? Infinity : deps.now() - entry.at;
         if (!entry.inflight && age >= (entry.days ? CODEX_USAGE_TTL_MS : CODEX_USAGE_RETRY_MS)) refresh(entry, account.home, generation);
-        return { key, name, days: entry.days, login, since, readAt: entry.readAt, stamp: entry.stamp };
+        return { key, name, days: entry.days, ...owner(seen), readAt: entry.readAt, stamp: entry.stamp };
       });
       for (const key of entries.keys()) if (!listed.has(key)) entries.delete(key);
-      return readings;
+      const named = new Set(readings.map(reading => reading.key));
+      const removed = Object.entries(seenLogins()).filter(([key]) => !named.has(key))
+        .map(([key, seen]): CodexUsageReading => ({ key, name: "", days: null, ...owner(seen), removed: true, readAt: 0, stamp: 0 }));
+      return [...readings, ...removed];
     },
     /** Resolves once every read under way has settled. */
     async settled(): Promise<void> {
