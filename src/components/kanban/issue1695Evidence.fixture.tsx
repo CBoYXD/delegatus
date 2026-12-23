@@ -2004,6 +2004,19 @@ const stagePlacePipelines: Pipeline[] = STAGE_PLACE ? [pipeline("lane-stage-plac
     { stageId: "review", attempts: [attempt(1, "running", null, { definition: { runtime: "claude-cloud" }, cloud: { phase: "failed", fallback: { at: iso(5 * MIN), reason: "Claude Cloud session can write to GitHub; read-only access was not proven, so no assignment was sent. Connect GitHub read-only for this account (docs/design/claude-code-cloud.md, setup step 2)" } } })] },
   ],
   { stageId: "review", state: "running", input: null, activatedBy: null })] : [];
+/* `?scenario=work-split`: cards of «In progress» whose stage a cloud session runs, one that moved to this
+   machine and one still waiting to be sent, beside the board's own working agents. */
+const WORK_SPLIT = SCENARIO === "work-split";
+const workSplitIds = WORK_SPLIT ? [...Array.from({ length: 11 }, (_, index) => `cloud-${index + 1}`), "moved", "queued"] : [];
+const workSplitPipelines: Pipeline[] = workSplitIds.map((id, index) => {
+  const runtime = index % 2 ? "codex-cloud" : "claude-cloud";
+  const cloud = id === "moved" ? { phase: "failed", fallback: { at: iso(5 * MIN), reason: "no environment" } }
+    : id === "queued" ? { phase: "reserved", taskId: null, taskUrl: null }
+    : { phase: "polling", taskId: `task_${id}`, taskUrl: `https://example.com/cloud/tasks/task_${id}` };
+  return pipeline(`lane-${id}`, `Cloud lane ${id}`, `t-${id}`, "running", [stage("implement", "builder", null, { runtime })],
+    [{ stageId: "implement", attempts: [attempt(1, "running", null, { definition: { runtime }, cloud, ...(id === "moved" ? { executionRuntime: "cloud-then-local" } : {}) })] }],
+    { stageId: "implement", state: "running", input: null, activatedBy: null });
+});
 /* `?scenario=codex-refusal-move`: Codex refused the review stage twice as a cybersecurity risk, so the
    controller moved the stage to Claude Opus; its third attempt runs there and the card says why. */
 const CODEX_REFUSAL_MOVE = SCENARIO === "codex-refusal-move";
@@ -2058,6 +2071,7 @@ const shapeTasks = (): BoardTask[] => stageShapeLanes.map((entry, index) => task
 const pipelines: Pipeline[] = [
   ...shapePipelines,
   ...stagePlacePipelines,
+  ...workSplitPipelines,
   ...codexRefusalPipelines,
   ...laneQuestionPipelines,
   ...cloudChecksPipelines,
@@ -2456,9 +2470,15 @@ const tasks: BoardTask[] = [
   ...(LANE_QUESTION ? [task("t-lane-question", "assigned", L("Build the macOS installer", "Зібрати інсталятор для macOS"), "", 12 * MIN)] : []),
   ...(CODEX_REFUSAL_MOVE ? [task("t-codex-refusal", "assigned", L("Harden the upload token check", "Посилити перевірку токена завантаження"), "", 5 * MIN)] : []),
   ...(STAGE_PLACE ? [task("t-stage-place", "assigned", L("Run a stage in Claude Code cloud", "Запустити етап у хмарі Claude Code"), "", 5 * MIN)] : []),
+  /* One of them also has an agent working here, so it counts in both figures. */
+  ...workSplitIds.map((id) => task(`t-${id}`, "assigned", L(`Cloud stage ${id}`, `Етап у хмарі ${id}`), "", 5 * MIN,
+    id === "cloud-1" ? [add(conversation("work-split-both", L("Read the cloud stage's notes", "Читає нотатки хмарного етапу"), working()))] : [])),
   ...(CLOUD_CHECKS ? [task("t-cloud-checks", "assigned", L("Run heavy checks in Codex Cloud", "Важкі перевірки в Codex Cloud"), "", 5 * MIN)] : []),
   ...(ARCS ? [task("t-arcs", "assigned", "Draw a fail edge as a return arc under the row", "An edge at rest, one fired once, a spent budget in flight, a lane parked on a spent budget, and two edges into one stage.", 3 * MIN)] : []),
 ];
+
+/* The work-split board waits on nothing: the phone's empty column points to «In progress». */
+if (WORK_SPLIT) tasks.splice(0, tasks.length, ...tasks.filter((entry) => entry.status !== "blocked"));
 
 /* `?scenario=stages&progress=1`: the agents' estimates on the stages board's cards. Two tasks have running
    work (a glowing track), one is a done task, one carries an estimate two days old, and the rest report none. */

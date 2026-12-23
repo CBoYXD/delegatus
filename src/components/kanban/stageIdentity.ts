@@ -1,5 +1,6 @@
 import { ENGINE_MODELS, defaultModelFor, modelDisplayName } from "@/lib/agent/models";
 import { edgeRoundsUsed } from "@/lib/pipelines/failEdgeBudget";
+import { latestAttempt } from "@/lib/pipelines/stageChip";
 import type { Pipeline, PipelineEdgeKind, PipelineStage, PipelineStageAttempt } from "@/lib/pipelines/types";
 
 import { operationalAttempts } from "./pipelineGraph";
@@ -82,6 +83,22 @@ export function attemptPlace(attempt: PipelineStageAttempt): StagePlaceView | nu
   const movedLocal = attempt.executionRuntime === "cloud-then-local" || !!attempt.cloud.fallback;
   return { provider: providerOf(attempt.definition?.runtime) ?? "codex", movedLocal,
     reason: movedLocal ? attempt.cloud.fallback?.reason ?? attempt.cloud.error ?? attempt.error ?? null : null };
+}
+
+/**
+ * Whether the lane's current stage is running in a provider's cloud right now.
+ * The lane must be running and the task must be with the provider (being sent,
+ * or polled). A reserved task still waits to be sent, a finished one is only
+ * being collected here, an interrupted submission has an unknown outcome, and a
+ * stage that moved to this machine is local work. None of those is cloud work.
+ */
+export function cloudStageRunning(pipeline: Pipeline): boolean {
+  if (pipeline.state !== "running" || !pipeline.cursor) return false;
+  const attempt = latestAttempt(pipeline, pipeline.cursor.stageId);
+  if (!attempt?.cloud || attempt.state !== "running" || attemptPlace(attempt)!.movedLocal) return false;
+  const cloud = attempt.cloud;
+  if (cloud.phase === "submitting") return !cloud.submissionRecovery;
+  return cloud.phase === "polling" && !cloud.save?.completed && !cloud.save?.ended;
 }
 
 /**

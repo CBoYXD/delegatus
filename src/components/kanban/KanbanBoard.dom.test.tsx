@@ -138,6 +138,41 @@ async function resumedLane(state: "completed" | "needs_decision") {
 }
 const noWrites: TaskMutationPorts = { patch: async () => { throw new Error("unexpected write"); }, read: async () => null, changed: () => {} };
 
+test("the column header, the top summary and the timeline say local and cloud cards as two figures", async () => {
+  dom.localStorage.removeItem(timelineStorageKey("fixture"));
+  try {
+    const { owner, file, lane: cloud } = await resumedLane("needs_decision");
+    /* The same lane shape, still running, its stage sent to Claude Code cloud. */
+    const sent = task("sent", "assigned", "Build in the cloud");
+    cloud.id = "cloud-lane";
+    cloud.taskIds = [sent.id];
+    cloud.state = "running";
+    cloud.stages[0]!.runtime = "claude-cloud";
+    cloud.runs[0]!.attempts = [{ ...cloud.runs[0]!.attempts[0]!, state: "running", conversationId: null, agentPath: null, completedAt: null,
+      executionRuntime: "cloud", definition: { runtime: "claude-cloud" } as never,
+      cloud: { phase: "polling", taskId: "task_fixture", taskUrl: "https://example.com/task_fixture" } as never }];
+    const waiting = task("quiet", "assigned", "Nothing runs here");
+    const { host } = mount([owner, sent, waiting], noWrites, { files: [file], manual: [file], pipelines: [cloud], barTrail: undefined });
+
+    const head = host.querySelector('.column[data-status="assigned"] > .col-head')!;
+    expect(head.querySelector(".n")!.textContent).toBe("3");
+    expect([...head.querySelectorAll("[data-work]")].map((figure) => [figure.getAttribute("data-work"), figure.querySelector(".ct")!.textContent]))
+      .toEqual([["local", "1 local"], ["cloud", "1 cloud"]]);
+
+    const summary = host.querySelector('[data-bar-group="status"]')!;
+    expect([...summary.querySelectorAll("[data-bar-work]")].map((figure) => [figure.getAttribute("aria-label"), figure.textContent]))
+      .toEqual([["1 local", "1"], ["1 cloud", "1"]]);
+    expect(summary.getAttribute("title")).toBe("1 card works on this machine · 1 card works in the cloud");
+
+    click(host.querySelector("[data-board-timeline-toggle]"));
+    const counts = host.querySelector("[data-timeline-count]")!;
+    expect([counts.getAttribute("data-working"), counts.getAttribute("data-cloud")]).toEqual(["1", "1"]);
+    expect([...counts.querySelectorAll("[data-work]")].map((figure) => figure.textContent)).toEqual(["1 local", "1 cloud"]);
+    /* The chart keeps the cloud task among the working rows, above the stopped ones. */
+    expect(host.querySelector('[data-timeline-task="sent"]')!.getAttribute("data-timeline-group")).toBe("working");
+  } finally { dom.localStorage.removeItem(timelineStorageKey("fixture")); }
+});
+
 test.each(["completed", "needs_decision"] as const)("Timeline expands resumed work from a %s stage and keeps its completed bar", async state => {
   dom.localStorage.removeItem(timelineStorageKey("fixture"));
   try {
