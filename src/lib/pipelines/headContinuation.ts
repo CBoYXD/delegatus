@@ -8,11 +8,31 @@ import type { Pipeline, PipelinePublicationResult, PipelineStageAttempt } from "
 export const PUBLICATION_PENDING_DETAIL = "publication accepted; remote verification pending";
 const REFUSED_PREFIX = "publishing the failed stage's head: ";
 
+type HeadContinuation = NonNullable<PipelineStageAttempt["headContinuation"]>;
+type PublishedContinuation = NonNullable<HeadContinuation["published"]>;
+
+/** The heads an attempt vouches for: the one requested last, then the one the
+    remote already held when that request was made. */
+export function headContinuationsOf(attempt: PipelineStageAttempt): PublishedContinuation[] {
+  const latest = attempt.headContinuation;
+  return latest ? [latest, ...(latest.published ? [latest.published] : [])] : [];
+}
+
+/** The published head a new request for `sha` must keep: the remote can refuse
+    the new one, and then only the published head can start a retry. */
+export function publishedContinuationBefore(pipeline: Pipeline, attempt: PipelineStageAttempt, sha: string): PublishedContinuation | null {
+  const kept = headContinuationsOf(attempt).find((item) => item.sha === pipeline.publishedCommit) ?? attempt.headContinuation?.published;
+  if (!kept || kept.sha === sha) return null;
+  const published: HeadContinuation = { ...kept };
+  delete published.published;
+  return published;
+}
+
 /** Heads published, or requested for publication, after an attempt that did
     not pass, while the lane still holds the accepted head they were built on. */
 export function unacceptedPublishedHeads(pipeline: Pipeline): string[] {
-  return pipeline.runs.flatMap((run) => run.attempts.flatMap((attempt) =>
-    attempt.headContinuation?.parentSha === pipeline.lastPassedCommit ? [attempt.headContinuation.sha] : []));
+  return pipeline.runs.flatMap((run) => run.attempts.flatMap(headContinuationsOf))
+    .flatMap((item) => item.parentSha === pipeline.lastPassedCommit ? [item.sha] : []);
 }
 
 /** The attempt the lane is parked on, when `sha` is the head published for it. */

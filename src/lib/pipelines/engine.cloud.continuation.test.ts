@@ -150,6 +150,34 @@ test("publishing a failed stage's head refuses every unsafe request and changes 
   } finally { await f.cleanup(); }
 }, 60_000);
 
+test("a creator replaced while the head is verified no longer publishes it", async () => {
+  const f = await partialCloudBuilder("continuation-creator-race");
+  try {
+    const { h } = f, exec = h.ports.exec, head = await f.head();
+    const creator = { kind: "agent" as const, role: "orchestrator", conversationId: "conversation_creator" };
+    expect(lane().srcConversationId).toBe(creator.conversationId);
+    let raced = 0;
+    h.ports.exec = async (command, args, ...rest) => {
+      const result = await exec(command, args, ...rest);
+      // What set-src with overwrite stores for the lane's new creator.
+      if (args[0] === "merge-base" && !raced++) savePipelines([{ ...lane(), srcConversationId: "conversation_successor" }]);
+      return result;
+    };
+    const refused = await patchPipeline(lane().id, { action: "publish", acceptedSha: head }, h.ports, creator);
+    h.ports.exec = exec;
+    expect(raced).toBeGreaterThan(0);
+    expect(refused).toMatchObject({ status: 403, error: expect.stringContaining("only the pipeline creator conversation") });
+    await f.settle(h);
+    expect(attempt().headContinuation).toBeUndefined();
+    expect(lane()).toMatchObject({ stateDetail: failReason, lastPassedCommit: f.base });
+    expect(await f.remoteHead()).toBe(f.base);
+    // The lane's new creator may ask for the same head.
+    expect((await patchPipeline(lane().id, { action: "publish", acceptedSha: head }, h.ports, { ...creator, conversationId: "conversation_successor" })).error).toBeUndefined();
+    await f.settle(h);
+    expect(await f.remoteHead()).toBe(head);
+  } finally { await f.cleanup(); }
+}, 90_000);
+
 test("a head that does not descend from the accepted head is not published", async () => {
   const f = await partialCloudBuilder("continuation-unrelated");
   try {
@@ -506,6 +534,72 @@ test("a builder that fails again after a continuation publishes its next head an
   } finally { await f.cleanup(); }
 }, 120_000);
 
+/** The remote refuses every push to the lane until the returned call. */
+function refusePushes(origin: string) {
+  const hook = path.join(origin, "hooks", "pre-receive");
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  fs.writeFileSync(hook, "#!/bin/sh\necho REFUSED-BY-POLICY >&2\nexit 1\n", { mode: 0o755 });
+  return () => fs.rmSync(hook);
+}
+
+test.each(["refused", "refused twice", "interrupted", "later attempt"] as const)("the lane recovers its published head after a second one did not land (%s)", async route => {
+  const f = await partialCloudBuilder(`continuation-recover-${route.replace(" ", "-")}`);
+  try {
+    const { h, git, submits } = f, first = await f.head();
+    expect((await f.publish(first)).error).toBeUndefined();
+    await f.settle(h);
+    expect(await f.remoteHead()).toBe(first);
+    if (route === "later attempt") {
+      f.diff(diffOf("two", "partial"));
+      expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+      await f.settle(h);
+      expect(attempt()).toMatchObject({ n: 2, state: "failed" });
+      await git(f.worktree(), "commit", "-m", "Land the second partial diff");
+    }
+    const holder = attempt().n;
+    const accept = refusePushes(f.origin);
+    for (let round = 0; round < (route === "refused twice" ? 2 : 1); round++) {
+      fs.writeFileSync(path.join(f.worktree(), "existing.txt"), `seat work ${round}\n`);
+      await git(f.worktree(), "commit", "-am", "Seat work");
+      const next = await f.head();
+      if (route === "interrupted") {
+        expect((await rawPatchPipeline(lane().id, { action: "publish", acceptedSha: next }, h.ports, operator)).error).toBeUndefined();
+        const { publishPipelineBranch } = await import("./git");
+        await publishPipelineBranch(lane(), async (command, args, cwd, env, options) => {
+          if (args[0] === "push") throw new Error("publisher interrupted");
+          return h.ports.exec(command, args, cwd, env, options);
+        }, { acceptedSha: next });
+        // The stopped Viewer recorded neither the outcome nor its own end.
+        const record = lane(), executor = record.delivery!.operation!.executor!;
+        delete executor.finished; delete executor.result; executor.pid = 999_999;
+        savePipelines([record]);
+      } else expect((await f.publish(next)).error).toContain("REFUSED-BY-POLICY");
+      await f.settle(h);
+      expect(lane().delivery?.operation).toMatchObject({ sha: next, state: "settled", result: { ok: false } });
+      expect(attempt().headContinuation?.sha).toBe(next);
+      expect(await f.remoteHead()).toBe(first);
+    }
+    accept();
+    // Dropping every seat commit leaves the way back to the head the remote holds.
+    await git(f.worktree(), "reset", "--hard", f.base);
+    fs.writeFileSync(path.join(f.worktree(), "existing.txt"), "other\n");
+    await git(f.worktree(), "commit", "-am", "Diverge");
+    const diverged = await f.publish(await f.head());
+    expect(diverged).toMatchObject({ status: 409, error: expect.stringContaining(`Reset the lane worktree to ${first}`) });
+    await git(f.worktree(), "reset", "--hard", first);
+    f.reply(passVerdict); f.diff(diffOf("complete", "partial"));
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+    await f.settle(h);
+    expect(attempt().error).toBeNull();
+    expect(attempt().cloud?.continuedFrom).toEqual({ sha: first, parentSha: f.base, attempt: 1 });
+    expect(attempt().n).toBe(holder + 1);
+    expect(submits.at(-1)!.headSha).toBe(first);
+    expect(lane().state).toBe("completed");
+    expect(await git(f.worktree(), "rev-parse", "HEAD~1")).toBe(first);
+    expect(await f.remoteHead()).toBe(lane().lastPassedCommit);
+  } finally { await f.cleanup(); }
+}, 120_000);
+
 /** A Claude Cloud builder in a real repository, driven by a fake Claude Cloud. */
 async function claudeCloudBuilder(name: string, first: ReturnType<typeof fakeClaudeCloud>) {
   const native = await realProvisioningRepo(name);
@@ -622,6 +716,51 @@ test.each(["pass", "fail"] as const)("an attempt parked on the time limit keeps 
   } finally { await f.cleanup(); }
 }, 90_000);
 
+test.each(["restored", "kept"] as const)("after an override to local the refusal separates collecting the task from abandoning it (runtime %s)", async choice => {
+  const f = await cloudBuilder(`continuation-moved-${choice}`, [builder]);
+  try {
+    const { h, git, submits } = f, poll = h.ports.cloudClient!.poll;
+    h.ports.cloudClient!.poll = async () => ({ state: "pending", model: "gpt-6.1-sol" });
+    await submitted(h);
+    h.advanceWallClock(Date.parse(attempt().cloud!.deadlineAt) - Date.parse(h.ports.now()));
+    await f.park();
+    const base = lane().lastPassedCommit, head = await seatCommit(f);
+    const moveTo = async (runtime: "local" | "codex-cloud") =>
+      expect((await patchPipeline(lane().id, { action: "override-stage", stageId: "build", runtime }, h.ports)).error).toBeUndefined();
+    await moveTo("local");
+    const refused = await f.publish(head);
+    expect(refused.status).toBe(409);
+    expect(refused.error).toContain("still holds its Codex Cloud task");
+    expect(refused.error).not.toContain("Run retry-stage first");
+    expect(refused.error).toContain("retry-stage would now give the task up, ignore its result and start a new attempt on the local runtime");
+    expect(refused.error).toContain("To collect it, first return the stage to Codex Cloud with override-stage, then run retry-stage");
+    expect(refused.error).toContain(`must sit on ${base}`);
+    expect(attempt().cloud?.submissionAbandoned).toBeUndefined();
+    h.ports.cloudClient!.poll = poll;
+    f.reply(passVerdict); f.diff(diffOf("collected"));
+    if (choice === "restored") {
+      await moveTo("codex-cloud");
+      expect((await f.publish(head)).error).toContain("Run retry-stage first, so the original task is collected");
+      await git(f.worktree(), "reset", "--hard", base);
+    }
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+    await f.settle(h);
+    expect(submits).toHaveLength(1);
+    const [original] = lane().runs[0]!.attempts;
+    if (choice === "restored") {
+      expect(lane().runs[0]!.attempts).toHaveLength(1);
+      expect(original!.cloud?.submissionAbandoned).toBeUndefined();
+      expect(lane().state).toBe("completed");
+      expect(await git(f.worktree(), "show", "HEAD:existing.txt")).toBe("collected");
+    } else {
+      expect(lane().runs[0]!.attempts).toHaveLength(2);
+      expect(original!.cloud?.submissionAbandoned?.reason).toContain(`${taskId} is abandoned`);
+      expect(original!.verdict).toBeNull();
+      expect(h.spawnInputs).toHaveLength(1);
+    }
+  } finally { await f.cleanup(); }
+}, 90_000);
+
 test("a held task that retry-stage cannot collect names the way to give it up", async () => {
   const f = await cloudBuilder("continuation-uncollectable", [builder]);
   try {
@@ -644,6 +783,11 @@ test("a held task that retry-stage cannot collect names the way to give it up", 
     expect(await f.remoteHead()).toBe(base);
     // Following it gives the task up and starts another attempt.
     expect((await patchPipeline(lane().id, { action: "override-stage", stageId: "build", runtime: "local" }, h.ports)).error).toBeUndefined();
+    const moved = await f.publish(head);
+    expect(moved.status).toBe(409);
+    expect(moved.error).toContain(`retry-stage cannot collect it: ${ended}`);
+    expect(moved.error).toContain("To give the task up, run retry-stage: it starts a new attempt on the local runtime");
+    expect(moved.error).not.toContain("return the stage to");
     expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
     await f.settle(h);
     expect(lane().runs[0]!.attempts).toHaveLength(2);
@@ -674,12 +818,24 @@ test.each(["recorded", "legacy"] as const)("a submission whose outcome is unknow
     const refused = await f.publish(head);
     expect(refused.status).toBe(409);
     expect(refused.error).toContain("a Codex Cloud submission whose outcome is unknown");
-    expect(refused.error).toContain("Run retry-stage first, so the original task is collected");
+    expect(refused.error).not.toContain("Run retry-stage first");
+    expect(refused.error).toContain("retry-stage refuses it on every runtime");
     await f.settle(h);
     expect(await f.remoteHead()).toBe(base);
     expect(attempt().headContinuation).toBeUndefined();
-    // Both actions read the same custody.
-    expect(await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).toMatchObject({ status: 409, error: expect.stringContaining("submission outcome unknown") });
+    // Both actions read the same custody, also after the stage moved to another runtime.
+    const retry = () => patchPipeline(lane().id, { action: "retry-stage" }, h.ports);
+    expect(await retry()).toMatchObject({ status: 409, error: expect.stringContaining("submission outcome unknown") });
+    expect((await patchPipeline(lane().id, { action: "override-stage", stageId: "build", runtime: "local" }, h.ports)).error).toBeUndefined();
+    expect(await retry()).toMatchObject({ status: 409, error: expect.stringContaining("submission outcome unknown") });
+    expect((await f.publish(head)).error).toBe(refused.error);
+    expect(submits).toHaveLength(1);
+    // The way out it names: the seat accepts the committed head and leaves the stage.
+    expect(refused.error).toContain("skip-stage");
+    expect((await patchPipeline(lane().id, { action: "skip-stage" }, h.ports)).error).toBeUndefined();
+    await f.settle(h);
+    expect(lane()).toMatchObject({ state: "completed", lastPassedCommit: head });
+    expect(await f.remoteHead()).toBe(head);
     expect(submits).toHaveLength(1);
   } finally { await f.cleanup(); }
 }, 90_000);
@@ -742,7 +898,11 @@ test("a Claude Cloud submission with an unknown outcome is refused until a decis
     const refused = await rawPatchPipeline(lane().id, { action: "publish", acceptedSha: head }, h.ports, operator);
     expect(refused.status).toBe(409);
     expect(refused.error).toContain("a Claude Cloud submission whose outcome is unknown");
+    // The controller already spent the one lookup of this submission, so a retry is refused.
+    expect(attempt().cloud?.submissionRecovery?.state).toBe("unknown");
+    expect(refused.error).toContain("retry-stage cannot collect it: its one lookup is already spent");
     expect(refused.error).toContain("resolve-decision gives the submission up");
+    expect(await rawPatchPipeline(lane().id, { action: "retry-stage" }, h.ports, operator)).toMatchObject({ status: 409, error: expect.stringContaining("submission outcome unknown") });
     await f.settle();
     expect(await f.remoteHead()).toBe(base);
     expect((await rawPatchPipeline(lane().id, { action: "resolve-decision", clientRequestId: "give-up", answer: "The remote session was checked.",
@@ -751,6 +911,33 @@ test("a Claude Cloud submission with an unknown outcome is refused until a decis
     await f.settle();
     expect(await f.remoteHead()).toBe(head);
     expect(lane().lastPassedCommit).toBe(base);
+    expect(cloud.runCalls()).toBe(1);
+  } finally { cloud.stop(); await f.cleanup(); }
+}, 90_000);
+
+test("an unknown Claude Cloud submission is looked up on its own runtime and given up by a retry on local", async () => {
+  const cloud = fakeClaudeCloud({ runAnswer: () => new Response("{}", { status: 503 }) });
+  const f = await claudeCloudBuilder("continuation-claude-moved", cloud);
+  try {
+    const { h, git } = f;
+    await f.run();
+    // A submission parked before the controller could look it up, as an interrupted Viewer leaves it.
+    const record = lane();
+    delete record.runs[0]!.attempts.at(-1)!.cloud!.submissionRecovery;
+    savePipelines([record]);
+    fs.writeFileSync(path.join(lane().worktreeDir, "existing.txt"), "seat work\n");
+    await git(lane().worktreeDir, "commit", "-am", "Seat work");
+    const head = await git(lane().worktreeDir, "rev-parse", "HEAD");
+    const publish = () => rawPatchPipeline(lane().id, { action: "publish", acceptedSha: head }, h.ports, operator);
+    expect(await publish()).toMatchObject({ status: 409, error: expect.stringContaining("Run retry-stage first, so the original task is collected") });
+    expect((await rawPatchPipeline(lane().id, { action: "override-stage", stageId: "build", runtime: "local" }, h.ports, operator)).error).toBeUndefined();
+    const moved = await publish();
+    expect(moved.status).toBe(409);
+    expect(moved.error).not.toContain("Run retry-stage first");
+    expect(moved.error).toContain("retry-stage would now give the submission up, ignore its result and start a new attempt on the local runtime");
+    expect(moved.error).toContain("To collect it, first return the stage to Claude Cloud with override-stage");
+    expect((await rawPatchPipeline(lane().id, { action: "retry-stage" }, h.ports, operator)).error).toBeUndefined();
+    expect(lane().runs[0]!.attempts[0]!.cloud?.submissionAbandoned?.reason).toContain("local runtime");
     expect(cloud.runCalls()).toBe(1);
   } finally { cloud.stop(); await f.cleanup(); }
 }, 90_000);
