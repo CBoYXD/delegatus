@@ -116,6 +116,7 @@ describe("a cloud stage's conversation", () => {
     finished: { runtime: "claude-cloud", attempt: "passed", rows: claudeRows(true), live: false, shows: "ended" },
     failed: { runtime: "codex-cloud", attempt: "failed", rows: codexRows(true), live: false, shows: "ended" },
     lagging: { runtime: "claude-cloud", attempt: "running", rows: claudeRows(false), live: true, shows: "rate_limited" },
+    late: { runtime: "claude-cloud", attempt: "running", rows: claudeRows(false), live: true, shows: "late" },
     history: { runtime: "claude-cloud", attempt: "passed", rows: claudeRows(true), live: false, shows: "older-rate_limited" },
     silent: { runtime: "codex-cloud", attempt: "running", rows: codexRows(false).slice(0, 1), live: true, shows: "codex-silent" },
     refused: { runtime: "claude-cloud", attempt: "running", rows: [], live: true, shows: "login_changed" },
@@ -138,6 +139,7 @@ describe("a cloud stage's conversation", () => {
       reads.set(name, read);
       if (state === "refused") return Response.json({ code: "login_changed" }, { status: 409 });
       if (state === "lagging" && read > 1) return Response.json({ code: "rate_limited", retryAfterMs: 60_000 }, { status: 429 });
+      if (state === "late" && read > 1) return Response.json({ code: "unavailable" }, { status: 503 });
       return Response.json({ steps: read > 1 ? later : steps, before: state === "history" ? "older" : null, live });
     }])));
     const browser = await chromium.launch(LAUNCH);
@@ -164,6 +166,12 @@ describe("a cloud stage's conversation", () => {
         if (await open.innerText() !== translate(lang, "kanban.past.open")) fail("the control is not named");
         await page.clock.runFor(500);
         if (reads.get(name)) fail("a provider read was made with no window open");
+        /* The card as it stands before the window opens: what it says of the conversation its control opens. */
+        const card = await open.evaluate((node) => (node.closest(".pane") as HTMLElement).innerText);
+        const place = translate(lang, runtime === "claude-cloud" ? "kanban.identity.claudeCloud" : "kanban.identity.codexCloud");
+        if (card.includes(translate(lang, "kanban.graph.noConversationTitle")) || !card.includes(translate(lang, "kanban.stages.inCloud"))) fail(`the card denies its conversation: ${card}`);
+        if (!card.includes(place)) fail(`the card does not name ${place}: ${card}`);
+        await page.screenshot({ path: path.join(out, `${name}-card.png`) });
         await open.click();
         await page.locator("[data-cloud-conversation]").waitFor();
         await page.clock.runFor(500);
@@ -231,7 +239,7 @@ describe("a cloud stage's conversation", () => {
           if (JSON.stringify(after) !== JSON.stringify([...before, "prose"]) || before.at(-1) !== "tool") fail(`the rows moved: ${JSON.stringify([before, after])}`);
           if (reads.get(name) !== 2) fail(`the end took ${reads.get(name)} reads`);
         }
-        if (state === "lagging") await page.clock.runFor(5_000);
+        if (state === "lagging" || state === "late") await page.clock.runFor(5_000);
         if (state === "history" && !await page.locator("[data-cloud-conversation-notice]").count()) await page.locator("[data-cloud-conversation] [data-log-feed-scroller] button").first().click();
         await page.locator(`[data-cloud-conversation-state="${shows}"]`).waitFor();
         await page.clock.runFor(500);
@@ -278,7 +286,17 @@ describe("a cloud stage's conversation", () => {
           }
           const opener = document.querySelector<HTMLElement>("#root [data-open-cloud-conversation]")!.getBoundingClientRect();
           const above = document.elementFromPoint(opener.left + opener.width / 2, opener.top + opener.height / 2);
+          /* The header's second line as it is drawn, line by line. */
+          const lines = new Map<string, string>(), status = document.createTreeWalker(dialog.querySelector("[data-cloud-conversation-status]")!, NodeFilter.SHOW_TEXT);
+          for (let node = status.nextNode(); node; node = status.nextNode()) for (let at = 0; at < node.textContent!.length; at += 1) {
+            const range = document.createRange();
+            range.setStart(node, at); range.setEnd(node, at + 1);
+            const top = Math.round(range.getBoundingClientRect().top / 4).toString();
+            lines.set(top, (lines.get(top) ?? "") + node.textContent![at]);
+          }
           return {
+            statusLines: [...lines.values()], body: feed.innerText.trim(),
+            now: dialog.querySelectorAll("[data-live-tail-pill], [data-turn-status], .animate-spin, .animate-bounce").length,
             status: text("[data-cloud-conversation-status]"), notice: text("[data-cloud-conversation-notice]"), foot: dialog.lastElementChild!.textContent,
             rows: [...dialog.querySelectorAll("[data-feed-key]")].map((row) => row.getAttribute("data-feed-kind")),
             controls: [...dialog.querySelectorAll<HTMLElement>("header a, header button, [data-log-feed-scroller] button[class*='border-dashed']")].map((control) => { const own = control.getBoundingClientRect(); return { name: control.getAttribute("aria-label") ?? control.textContent, width: Math.round(own.width), height: Math.round(own.height) }; }),
@@ -298,6 +316,13 @@ describe("a cloud stage's conversation", () => {
         const least = phone ? 44 : 24;
         for (const control of reading.controls) if (control.width < least || control.height < least) fail(`${control.name} is ${control.width}x${control.height}`);
         if (reading.controls.length < 2) fail(`the window holds ${reading.controls.length} controls`);
+        if (reading.statusLines.some((line) => /[·,;|]\s*$/.test(line)) || reading.status?.includes("·")) fail(`the header's line is cut by a mark: ${JSON.stringify(reading.statusLines)}`);
+        if (!reading.status?.includes(place)) fail(`the window does not name ${place}: ${reading.status}`);
+        if (state === "lagging" || state === "late") {
+          if (reading.now) fail("late steps are shown as happening now");
+          if ((reading.notice?.match(/\d\d:\d\d:\d\d/g) ?? []).length !== 2) fail(`the last read is not dated: ${reading.notice}`);
+        } else if (live && state !== "refused" && !phone && !reading.now) fail("a running stage shows no sign of it");
+        if (state === "refused" && reading.body) fail(`the reason is given twice: ${reading.body}`);
         if (reading.fileLinks || reading.composers) fail("a cloud path opens here, or there is something to write in");
         if (reading.rows.includes("user")) fail("the stage's input is drawn as the operator's message");
         if (state !== "refused" && reading.rows[0] !== "sysmsg") fail(`the conversation starts with ${reading.rows[0]}`);

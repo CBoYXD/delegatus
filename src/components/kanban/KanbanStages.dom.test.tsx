@@ -9,7 +9,7 @@ import type { FileEntry } from "@/lib/types";
 
 import { laneRouteKey } from "@/lib/attention/routeTypes";
 import { stageDigest, stageDigests } from "@/lib/pipelines/stageDigest";
-import { translate } from "@/lib/i18n";
+import { setLocale, translate } from "@/lib/i18n";
 
 import type { PipelinePorts, PipelineWriteResult } from "./pipelinePorts";
 import type { TaskMutationPorts } from "./useTaskMutations";
@@ -1339,6 +1339,31 @@ test("the conversation of the cloud attempt the pane shows opens over the sheet,
   await tick();
   expect(document.querySelector("[data-cloud-conversation]")).toBeNull();
   expect(sheet(host)).not.toBeNull();
+});
+
+const held = { phase: "polling", taskId: "cse_1", taskUrl: "https://claude.ai/code/session_1", thread: { threadId: "cse_1", turnId: "t" } };
+for (const lang of ["en", "uk"] as const) test.each([
+  ["a running Claude stage", "claude-cloud", "running", held, true],
+  ["a finished Codex stage", "codex-cloud", "passed", { ...held, taskUrl: null }, true],
+  ["a failed Claude stage", "claude-cloud", "failed", held, true],
+  // Nothing of these can be read: no session was bound, or nothing ran in the cloud.
+  ["a Codex stage with no session", "codex-cloud", "failed", { ...held, thread: undefined }, false],
+  ["a stage of this machine", "local", "failed", undefined, false],
+] as const)(`a pane says that no conversation was recorded only where none can be opened: %s (${lang})`, async (_name, runtime, state, cloud, opens) => {
+  setLocale(lang);
+  try {
+    const p = searchPipeline();
+    const run = p.runs.find((entry) => entry.stageId === "verify")!;
+    run.attempts = [{ ...run.attempts.at(-1)!, n: 1, state, conversationId: null, agentPath: null, definition: { runtime }, cloud }] as unknown as typeof run.attempts;
+    const { host } = mount(p);
+    await tick();
+    click(card(host).querySelector("[data-open-stages]"));
+    await tick();
+    const verify = pane(host, "verify")!;
+    expect(verify.querySelector("[data-open-cloud-conversation]") !== null).toBe(opens);
+    expect(verify.textContent!.includes(translate(lang, "kanban.graph.noConversationTitle"))).toBe(!opens);
+    expect(verify.textContent!.includes(translate(lang, "kanban.stages.inCloud"))).toBe(opens);
+  } finally { setLocale("en"); }
 });
 
 test("selected cloud attempt owns both links", async () => {

@@ -431,7 +431,8 @@ export function useCloudTail(source: CloudTailSource, following = true): CloudTa
     linesStart: view.start,
     size: lines.length,
     loading: view.loading,
-    error: view.refused || view.late && !view.steps.length ? translate(locale, view.refused ? "cloudConversation.unreadable" : "cloudConversation.lateShort") : null,
+    // A code, never drawn: the window's notice gives the reason in words.
+    error: view.refused ?? (view.late && !view.steps.length ? view.late.reason : null),
     tickTime,
     paused,
     setPaused,

@@ -24,6 +24,13 @@ export function useFileGrant(): FileGrant | null {
  */
 export const LocalFilesContext = createContext(true);
 
+/**
+ * Whether the feed's steps are only as of an earlier read, with nothing newer
+ * known. A step that had not ended then is drawn still and in the past tense:
+ * nobody can say that it runs now.
+ */
+export const StaleStepsContext = createContext(false);
+
 type AssignmentLike = { path?: string | null; conversationId?: string | null };
 type TaskLike = { id: string; assignments?: readonly AssignmentLike[] };
 type PipelineLike = {

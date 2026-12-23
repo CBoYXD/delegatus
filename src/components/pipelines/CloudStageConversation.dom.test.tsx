@@ -71,6 +71,8 @@ async function mount(node: React.ReactNode) {
 const q = (selector: string) => dom.document.querySelector(selector) as unknown as HTMLElement | null;
 const all = (selector: string) => [...dom.document.querySelectorAll(selector)] as unknown as HTMLElement[];
 const press = (target: HTMLElement, key: string) => act(() => { target.dispatchEvent(new dom.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }) as unknown as Event); });
+/** What the stage's card calls the place it runs in. */
+const cloudName = (lang: Locale, runtime: "claude-cloud" | "codex-cloud") => translate(lang, runtime === "claude-cloud" ? "kanban.identity.claudeCloud" : "kanban.identity.codexCloud");
 const click = (target: HTMLElement | null) => act(() => { target!.dispatchEvent(new dom.MouseEvent("click", { bubbles: true, cancelable: true }) as unknown as Event); });
 
 function lane(runtime: "claude-cloud" | "codex-cloud" = "claude-cloud", state = "running", attempts: Record<string, unknown>[] = [{}]): Pipeline {
@@ -97,7 +99,7 @@ test("a running stage opens as a named read-only window that draws the provider'
   const dialog = q("[data-cloud-conversation]")!;
   expect(dialog.getAttribute("aria-label")).toBe("Cloud conversation of stage Build");
   expect(dialog.getAttribute("data-cloud-conversation-state")).toBe("live");
-  expect(q("[data-cloud-conversation-status]")!.textContent).toMatch(/^running ·updated \d\d:\d\d:\d\d ·Claude Cloud, read-only$/);
+  expect(q("[data-cloud-conversation-status]")!.textContent).toMatch(/^running, updated \d\d:\d\d:\d\dClaude Code cloud, read-only$/);
   // The stage's input is a system row; nobody's own message is on screen.
   expect(all("[data-feed-key]").map(row => row.getAttribute("data-feed-kind"))).toEqual(["sysmsg", "prose", "tool"]);
   expect(all("[data-own-message]")).toHaveLength(0);
@@ -124,7 +126,7 @@ const states: [string, "claude-cloud" | "codex-cloud", string, () => Response, s
   ["a changed login", "claude-cloud", "running", () => Response.json({ code: "login_changed" }, { status: 409 }), "login_changed", "cloudConversation.loginChanged"],
   ["a task with no record of its sign-in", "claude-cloud", "passed", () => Response.json({ code: "submitter_unknown" }, { status: 409 }), "submitter_unknown", "cloudConversation.submitterUnknown"],
   ["a session that is gone", "claude-cloud", "passed", () => Response.json({ code: "not_found" }, { status: 404 }), "not_found", "cloudConversation.unreadableHere"],
-  ["a slow-down", "codex-cloud", "running", () => Response.json({ code: "rate_limited", retryAfterMs: 60_000 }, { status: 429 }), "rate_limited", "cloudConversation.slowDown"],
+  ["a slow-down", "codex-cloud", "running", () => Response.json({ code: "rate_limited", retryAfterMs: 60_000 }, { status: 429 }), "rate_limited", "cloudConversation.slowDownFirst"],
   ["an outage", "claude-cloud", "running", () => Response.json({ code: "unavailable" }, { status: 503 }), "late", "cloudConversation.lateFirst"],
 ];
 for (const lang of ["en", "uk"] as Locale[]) for (const small of [false, true]) test.each(states)(`%s reads as itself (${lang}, ${small ? "phone" : "desktop"})`, async (_name, runtime, state, response, shown, key) => {
@@ -138,11 +140,53 @@ for (const lang of ["en", "uk"] as Locale[]) for (const small of [false, true]) 
     expect(q("[data-cloud-conversation-status]")!.textContent).toContain(translate(lang, `kanban.graphState.${state as "passed" | "failed"}`));
   } else {
     // Up to the first parameter: the clock in the rest is the reader's.
-    const words = translate(lang, key as "cloudConversation.slowDown", { provider: runtime === "claude-cloud" ? "Claude Cloud" : "Codex Cloud", next: "@", time: "@" }).split("@")[0]!;
+    const words = translate(lang, key as "cloudConversation.slowDown", { provider: cloudName(lang, runtime), next: "@", time: "@" }).split("@")[0]!;
     expect(said!.textContent).toStartWith(words);
     expect(said!.closest("[role='status']")).not.toBeNull();
+    // The notice is the one place that gives the reason: the feed under it adds no sentence of its own.
+    if (response().status !== 200) expect(q("[data-log-feed-scroller]")!.textContent).toBe("");
   }
+  expect(q("[data-cloud-conversation-place]")!.textContent).toBe(`${cloudName(lang, runtime)}, ${translate(lang, "cloudConversation.readOnly")}`);
+  expect(q("[data-cloud-conversation-status]")!.textContent).not.toContain("·");
+  expect(q("[data-cloud-conversation]")!.textContent).not.toContain("Claude Cloud");
+  if (lang === "uk") expect(q("[data-cloud-conversation]")!.textContent).not.toContain("Codex Cloud");
   expect(q("[data-cloud-conversation]")!.textContent).toContain(translate(lang, "cloudConversation.notShown"));
+});
+
+const command = claude("3", { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "c1", name: "Bash", input: { command: "bun test src/lib/export.test.ts" } }] } });
+for (const lang of ["en", "uk"] as Locale[]) for (const small of [false, true]) test.each([
+  ["rate_limited", 429, "cloudConversation.slowDown"], ["unavailable", 503, "cloudConversation.late"], ["login_changed", 409, "cloudConversation.loginChanged"],
+] as const)(`steps known only from an earlier read are dated and claim nothing about now: %s (${lang}, ${small ? "phone" : "desktop"})`, async (code, status, key) => {
+  setLocale(lang); phone = small;
+  const newest = reply([input, prose("2", "Next I run its test."), command]);
+  answer = newest;
+  await mount(<Opened pipeline={lane()} />);
+  const feed = () => q("[data-cloud-conversation]")!;
+  const live = () => [all("[data-live-tail-pill]").length, all("[data-turn-status]").length, all("[data-cloud-conversation] .animate-spin, [data-cloud-conversation] .animate-bounce").length > 0];
+  expect(live()).toEqual(small ? [0, 0, true] : [1, 1, true]);
+  expect(feed().textContent).not.toContain(translate(lang, "feed.wasRunning"));
+  const read = q("[data-cloud-conversation-now]")!.textContent!.match(/\d\d:\d\d:\d\d/)![0];
+  answer = () => Response.json({ code, ...(status === 429 ? { retryAfterMs: 60_000 } : {}) }, { status });
+  await pass(5_000);
+  const said = q("[data-cloud-conversation-notice]")!;
+  expect(said.textContent).toStartWith(translate(lang, key, { provider: cloudName(lang, "claude-cloud"), time: read, next: "@" }).split("@")[0]!);
+  expect((status === 409 ? q("[data-cloud-conversation-now]")! : said).textContent).toContain(read);
+  expect(live()).toEqual([0, 0, false]);
+  // The step stays, and says what was known of it.
+  expect(all("[data-tool-row]")).toHaveLength(1);
+  expect(q("[data-tool-row]")!.textContent).toContain(translate(lang, "feed.wasRunning"));
+  expect(q("[data-tool-row]")!.textContent).not.toContain(translate(lang, "mobile2.feed.running", { summary: "@" }).split("@")[0]!);
+  if (status === 409) return;
+  answer = newest;
+  await pass(61_000, 500);
+  expect(q("[data-cloud-conversation-notice]")).toBeNull();
+  expect(live()).toEqual(small ? [0, 0, true] : [1, 1, true]);
+  expect(feed().textContent).not.toContain(translate(lang, "feed.wasRunning"));
+});
+
+test("an earlier attempt is named beside the place, with no mark between the parts", async () => {
+  await mount(<Opened pipeline={lane("claude-cloud", "running", [{ state: "failed" }, {}])} />);
+  expect([...q("[data-cloud-conversation-place]")!.children].map(part => part.textContent)).toEqual(["Claude Code cloud, read-only", "attempt 2"]);
 });
 
 test("Escape and × close the window, reading stops, and neither key nor press reaches the card under it", async () => {
@@ -222,7 +266,7 @@ for (const lang of ["en", "uk"] as Locale[]) test.each([
   const load = all("[data-cloud-conversation] button").find(button => button.textContent === translate(lang, "feed.showEarlier"));
   if (!q("[data-cloud-conversation-notice]")) { click(load!); await settle(); }
   const said = q("[data-cloud-conversation-notice]")!;
-  expect(said.textContent).toStartWith(translate(lang, key as "cloudConversation.olderLate", { provider: "Claude Cloud", next: "@" }).split("@")[0]!);
+  expect(said.textContent).toStartWith(translate(lang, key as "cloudConversation.olderLate", { provider: cloudName(lang, "claude-cloud"), next: "@" }).split("@")[0]!);
   // The steps already here stay, and asking again before the time changes nothing.
   expect(all("[data-feed-kind='prose']")).toHaveLength(1);
   const asked = () => requests.filter(url => url.includes("before=")).length;

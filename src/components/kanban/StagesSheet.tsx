@@ -622,6 +622,10 @@ function StagePane(props: Parameters<typeof StagesSheet>[0] & {
         <button type="button" className="btn quiet" onClick={() => props.onOpenRecorded(recorded)}>{t("kanban.past.open")}</button>
       </div>
     );
+  } else if (cloudConversation) {
+    /* The conversation exists on the provider's machine and the control above
+       opens it: one line says so, and no empty box stands for it. */
+    body = <p className="pane-note" data-pane-cloud={stage.id}>{t("kanban.stages.inCloud")}</p>;
   } else {
     /* With no conversation to show, a setup the attempt ran has the pane's
        room, and the note under it is one line. */

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type ReactNode } from "react";
+import { useContext, useState, type ReactNode } from "react";
 import { useCollapsedTools } from "../toolDisclosure";
 
 import { useCoarsePointer } from "@/hooks/useCoarsePointer";
@@ -11,6 +11,7 @@ import { GlyphIcon, Loader2 } from "../../icons";
 import { hhmm } from "../../utils";
 import { MESSAGE_ACTION } from "../actionStyles";
 import { CopyButton } from "../CopyButton";
+import { StaleStepsContext } from "../fileGrant";
 import { ContextTokensCaption } from "./ContextTokensCaption";
 import { hasImageBlock, tr, type ToolEvent, type ToolOutputBlock } from "../parse";
 import type { ContextTokens } from "../contextTokens";
@@ -75,8 +76,9 @@ function exitLabel(event: ToolEvent): string | null {
    call shows nothing, because its exit code belongs to the expanded block's
    meta row and adds nothing to a line that already says the command ran. */
 function RowStatusChip({ event }: { event: ToolEvent }) {
+  const stale = useContext(StaleStepsContext);
   if (event.status === "ok") return null;
-  const label = (event.status === "err" ? exitLabel(event) : null) || event.statusLabel;
+  const label = (event.status === "err" ? exitLabel(event) : stale ? tr("feed.wasRunning") : null) || event.statusLabel;
   if (!label) return null;
   return (
     <span className={`inline-flex shrink-0 items-center gap-1 text-caption font-semibold ${statusClass(event.status)}`}>
@@ -372,6 +374,10 @@ export function ToolLine({
   const duration = durationMs === undefined ? "" : formatDuration(durationMs);
   const isErr = event.status === "err";
   const running = event.status === "run";
+  const stale = useContext(StaleStepsContext);
+  /* What the phone's line says in words and with a spinner; a step known only
+     from an earlier read says it was running, in its status chip. */
+  const saysRunning = isMobile && running && !stale;
   const pictured = hasImageBlock(event);
   const line = (
     <details
@@ -397,18 +403,18 @@ export function ToolLine({
           <span className="shrink-0 tabular-nums text-caption font-semibold text-muted">{index}.</span>
         ) : null}
         {nested ? <span className="shrink-0 select-none text-muted" aria-hidden>↳</span> : null}
-        {isMobile && running ? (
+        {saysRunning ? (
           <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden />
         ) : (
           <GlyphIcon name={event.icon} className="h-3.5 w-3.5 shrink-0" />
         )}
         <span className="min-w-0 flex-1 truncate text-secondary" title={event.summary}>
-          {isMobile && running ? tr("mobile2.feed.running", { summary: event.summary }) : event.summary}
+          {saysRunning ? tr("mobile2.feed.running", { summary: event.summary }) : event.summary}
         </span>
         {/* On the phone a running line already said "running …" with its
             spinner, so the status chip (a second spinner, "executing…") stays
             off it; the duration is the trailing word. */}
-        {isMobile && running ? null : <RowStatusChip event={event} />}
+        {saysRunning ? null : <RowStatusChip event={event} />}
         {/* Duration and tokens are one unit, so the dot between them keeps its own margin and no row gap. */}
         {duration || event.contextTokens ? (
           <span data-tool-meta className="flex shrink-0 items-center whitespace-nowrap">
@@ -450,11 +456,12 @@ export function ToolCard({ event }: { event: ToolEvent }) {
 export function MobileRunRow({ event }: { event: ToolEvent }) {
   const isErr = event.status === "err";
   const running = event.status === "run";
+  const stale = useContext(StaleStepsContext);
   const time = mobileClock(event.ts);
   const durationMs = toolDurationMs(event);
   const duration = durationMs === undefined ? "" : formatDuration(durationMs);
   const exit = exitLabel(event);
-  const meta = [isErr ? exit : "", time, duration].filter(Boolean).join(" · ");
+  const meta = [isErr ? exit : running && stale ? tr("feed.wasRunning") : "", time, duration].filter(Boolean).join(" · ");
   const tokens = event.contextTokens;
   return (
     <span
@@ -462,7 +469,7 @@ export function MobileRunRow({ event }: { event: ToolEvent }) {
       data-tool-row={running ? "running" : isErr ? "failed" : "done"}
       className="flex min-h-9 items-center gap-1.5 text-ui text-secondary"
     >
-      {running ? (
+      {running && !stale ? (
         <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden />
       ) : isErr ? (
         <StatusIcon status="err" className="h-3.5 w-3.5 shrink-0 text-danger" />
@@ -470,7 +477,7 @@ export function MobileRunRow({ event }: { event: ToolEvent }) {
         <GlyphIcon name={event.icon} className="h-3.5 w-3.5 shrink-0" />
       )}
       <span className="min-w-0 flex-1 truncate" title={event.summary}>
-        {running ? tr("mobile2.feed.running", { summary: event.summary }) : event.summary}
+        {running && !stale ? tr("mobile2.feed.running", { summary: event.summary }) : event.summary}
       </span>
       {meta || tokens ? (
         <span className={`shrink-0 whitespace-nowrap text-caption tabular-nums ${isErr ? "text-danger" : "text-muted"}`}>

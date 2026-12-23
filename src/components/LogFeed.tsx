@@ -67,7 +67,7 @@ import { createFeedSession, rawUserTextFor, type FeedSession, type FeedSnapshot 
 import { claimFeedSession, releaseFeedSession, takeFeedSession } from "./feed/sessionPool";
 import { FeedItem, resolveDeliveredItem } from "./feed/FeedItem";
 import { MdMessageSourceContext, StreamingMd } from "./feed/markdown";
-import { FileGrantContext, LocalFilesContext, useConversationFileGrant } from "./feed/fileGrant";
+import { FileGrantContext, LocalFilesContext, StaleStepsContext, useConversationFileGrant } from "./feed/fileGrant";
 import { READING_MEASURE } from "./feed/measure";
 import { heldMandateFor, heldMandateMatches, holdMandate } from "./conversation/heldMandate";
 import { useConversationGallery } from "./feed/imageGallery";
@@ -397,6 +397,9 @@ interface Props {
       authorship, runtime session or deputy is looked up for it, and no path in
       it opens a file here. */
   tail?: LogTailState;
+  /** The supplied lines are only as of an earlier read, and what came after is
+      not known: the feed then says nothing about what happens now. */
+  stale?: boolean;
 }
 
 /* The band at the feed's foot that fades out while the way back floats over
@@ -404,7 +407,7 @@ interface Props {
 export const JUMP_FADE_PX = 44;
 const JUMP_FADE = `linear-gradient(to bottom, #000 calc(100% - ${JUMP_FADE_PX}px), transparent)`;
 
-export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, setFollow, compact = false, readOnly = false, sendBlockedReason = null, onLaunchRetry, deputies: deputiesProp, stepsMount = null, tail: suppliedTail }: Props) {
+export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, setFollow, compact = false, readOnly = false, sendBlockedReason = null, onLaunchRetry, deputies: deputiesProp, stepsMount = null, tail: suppliedTail, stale = false }: Props) {
   /* Mobile v2 §3.4, §6: on the phone the transcript ends at the composer. The
      live-tail pill and the turn status bar below it are both gone — following
      is the feed's default and needs no pill, and elapsed time lives in the
@@ -1925,7 +1928,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
   const awayFromTail = Boolean(file && feed.items.length && !magnet);
   /* The live-tail pill sits over the feed's bottom padding, so while it shows
      the padding is taller than the pill and its offset together. */
-  const liveTailPill = Boolean(file && feed.items.length && magnet && file.activity === "live" && !phone);
+  const liveTailPill = Boolean(file && feed.items.length && magnet && file.activity === "live" && !stale && !phone);
   /* The way back to the tail floats at the feed's bottom right (operator,
      2026-10-11): it takes no row from the transcript. While it shows, the
      feed's last band fades out under it, so the pill lies on the faded edge
@@ -1952,6 +1955,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     <ImageGalleryProvider value={gallery}>
     <FileGrantContext.Provider value={fileGrant}>
     <LocalFilesContext.Provider value={!suppliedTail}>
+    <StaleStepsContext.Provider value={stale}>
     <MandateConversationContext.Provider value={memoryKey}>
     <div className="flex min-h-0 flex-1 flex-col">
     <AgentMemoryCapNote cap={file?.memoryCap ?? launch?.memoryCap} />
@@ -2288,7 +2292,8 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
                  instead of the word «Loading…». A tail read before paints at
                  once from `logTailStore` and never reaches this branch. */
               <FeedSkeleton className="min-h-[40vh]" />
-            ) : (
+            ) : suppliedTail && tail.error ? null : (
+              /* Above: whoever supplies the lines says why there are none, once, in its own words. */
               <div className="mt-[14vh] text-center text-muted">
                 {tail.loading
                   ? t("common.loadingCap")
@@ -2344,11 +2349,12 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
         the phone (mobile v2 §3.4): the bar's meta line carries the state phrase
         and its clock, and a second one under the feed is the row the operator
         asked us to remove. */}
-    {file && !phone ? (
+    {file && !phone && !stale ? (
       <TurnStatusBar file={file} workingLabel={working.label} workingIcon={working.icon} compact={compact} />
     ) : null}
     </div>
     </MandateConversationContext.Provider>
+    </StaleStepsContext.Provider>
     </LocalFilesContext.Provider>
     </FileGrantContext.Provider>
     </ImageGalleryProvider>

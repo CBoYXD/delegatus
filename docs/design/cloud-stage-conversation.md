@@ -30,6 +30,16 @@ nothing it reads is stored.
   attempt before the provider is asked, so a reply with `live: false` holds
   every step and is the last one asked for. It never shares a request that
   began while the stage was running.
+- **Late steps are not shown as live.** While reads are late, or once they are
+  refused, the feed draws no "live tail" pill and no activity strip, and a step
+  that had not ended says that it was running. The notice gives the time of the
+  last read and of the next try.
+- **A reason is given once.** The notice over the feed says why there are no
+  steps, and the feed under it stays empty.
+- **One name per provider.** The window and its notices use the name on the
+  stage's card (`kanban.identity.claudeCloud`, `kanban.identity.codexCloud`).
+  The card says that the conversation is in the cloud wherever the control that
+  opens it stands.
 - **A gap is marked.** When the newest page does not meet the known steps, up to
   five pages are read. If they still do not meet, a system row says so. Pages
   that overlap keep each step once, in its newest form.

@@ -10,7 +10,7 @@ import { useModalLayer } from "@/components/modalLayer";
 import { useCloudTail, type CloudTailState } from "@/hooks/useCloudTail";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useLocale, type Locale, type TFunction } from "@/lib/i18n";
-import { cloudEngine, cloudLabel } from "@/lib/pipelines/cloudStage";
+import { cloudEngine } from "@/lib/pipelines/cloudStage";
 import type { FileEntry } from "@/lib/types";
 
 import type { StageCloudConversation } from "./pipelineModel";
@@ -44,14 +44,15 @@ function notice(t: TFunction, locale: Locale, provider: string, conversation: St
   if (tail.refused) return { kind: tail.refused, words: t(tail.refused === "login_changed" ? "cloudConversation.loginChanged" : tail.refused === "submitter_unknown" ? "cloudConversation.submitterUnknown" : "cloudConversation.unreadableHere") };
   if (tail.late) {
     const next = clock(tail.late.retryAt, locale);
-    if (tail.late.reason === "rate_limited") return { kind: "rate_limited", words: t("cloudConversation.slowDown", { provider, next }) };
-    return { kind: "late", words: tail.readAt === null ? t("cloudConversation.lateFirst", { provider, next }) : t("cloudConversation.late", { provider, time: clock(tail.readAt, locale), next }) };
+    const slow = tail.late.reason === "rate_limited", kind = slow ? "rate_limited" : "late";
+    if (tail.readAt === null) return { kind, words: t(slow ? "cloudConversation.slowDownFirst" : "cloudConversation.lateFirst", { provider, next }) };
+    return { kind, words: t(slow ? "cloudConversation.slowDown" : "cloudConversation.late", { provider, time: clock(tail.readAt, locale), next }) };
   }
   if (tail.olderLate) {
     const next = clock(tail.olderLate.retryAt, locale);
     return { kind: `older-${tail.olderLate.reason}`, words: t(tail.olderLate.reason === "rate_limited" ? "cloudConversation.olderSlowDown" : "cloudConversation.olderLate", { provider, next }) };
   }
-  if (conversation.runtime === "codex-cloud" && tail.live && !tail.hasSteps) return { kind: "codex-silent", words: t("cloudConversation.codexSilent") };
+  if (conversation.runtime === "codex-cloud" && tail.live && !tail.hasSteps) return { kind: "codex-silent", words: t("cloudConversation.codexSilent", { provider }) };
   return null;
 }
 
@@ -67,8 +68,11 @@ export function CloudStageConversation({ conversation, stageName, onClose }: { c
     const at = document.activeElement;
     if (!at || at === document.body || frame.current?.contains(at) && at.matches(":disabled")) frame.current?.focus({ preventScroll: true });
   }, [tail.loadingOlder]);
-  const provider = cloudLabel(conversation.runtime);
+  /* The name the stage's card gives the place. */
+  const provider = t(cloudEngine(conversation.runtime) === "claude" ? "kanban.identity.claudeCloud" : "kanban.identity.codexCloud");
   const live = tail.live === true;
+  /* Nothing newer than the last read is known while reads are late, or once they are refused. */
+  const stale = tail.late !== null || tail.refused !== null;
   const file = useMemo(() => describedFile(conversation, stageName, live),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the attempt; its state reaches the feed as `live`
     [conversation.pipelineId, conversation.stageId, conversation.attempt, conversation.runtime, stageName, live]);
@@ -110,13 +114,18 @@ export function CloudStageConversation({ conversation, stageName, onClose }: { c
         <header className={`flex shrink-0 items-center gap-3 border-b border-border ${phone ? "py-1 pl-4 pr-1" : "px-6 py-2.5"}`}>
           <div className="min-w-0 flex-1">
             <h2 className="m-0 truncate text-title font-bold">{stageName}</h2>
-            <p className="m-0 flex min-w-0 flex-wrap items-center gap-x-1.5 text-label text-secondary" data-cloud-conversation-status="">
-              <span className={`h-2 w-2 shrink-0 rounded-full ${tone}`} aria-hidden />
-              {/* Each part ends with its own dot, so a wrapped line never starts with one. */}
-              <span><span className="font-semibold text-primary">{t(`kanban.graphState.${shown}`)}</span> ·</span>
-              {status ? <span className="tabular-nums">{status} ·</span> : null}
-              <span>{provider}, {t("cloudConversation.readOnly")}{conversation.attempts > 1 ? " ·" : ""}</span>
-              {conversation.attempts > 1 ? <span>{t("cloudConversation.attempt", { n: conversation.position })}</span> : null}
+            {/* Two groups, set apart by space and on the phone by a line: the
+                state with its time, then where it runs. No mark stands between
+                them, so a wrapped line has none to end with. */}
+            <p className={`m-0 flex min-w-0 text-label text-secondary ${phone ? "flex-col" : "flex-wrap gap-x-4"}`} data-cloud-conversation-status="">
+              <span className="flex min-w-0 items-center gap-x-1.5" data-cloud-conversation-now="">
+                <span className={`h-2 w-2 shrink-0 rounded-full ${tone}`} aria-hidden />
+                <span className="min-w-0 tabular-nums"><span className="font-semibold text-primary">{t(`kanban.graphState.${shown}`)}</span>{status ? `, ${status}` : null}</span>
+              </span>
+              <span className="flex min-w-0 flex-wrap gap-x-4" data-cloud-conversation-place="">
+                <span>{provider}, {t("cloudConversation.readOnly")}</span>
+                {conversation.attempts > 1 ? <span>{t("cloudConversation.attempt", { n: conversation.position })}</span> : null}
+              </span>
             </p>
           </div>
           {conversation.taskUrl ? (
@@ -142,7 +151,7 @@ export function CloudStageConversation({ conversation, stageName, onClose }: { c
             <p data-cloud-conversation-notice={said.kind} className={`m-0 border-b border-border bg-sunken text-ui ${phone ? "px-4 py-2" : "px-6 py-2"} ${said.kind === "codex-silent" ? "text-secondary" : "text-warning"}`}>{said.words}</p>
           ) : null}
         </div>
-        <LogFeed file={file} tail={tail} showSvc={false} lineFilter="" onStatus={noop} paused={false} follow={follow} setFollow={setFollow} compact={phone} readOnly />
+        <LogFeed file={file} tail={tail} showSvc={false} lineFilter="" onStatus={noop} paused={false} follow={follow} setFollow={setFollow} compact={phone} readOnly stale={stale} />
         <p className={`m-0 shrink-0 border-t border-border text-label text-muted ${phone ? "px-4 pb-[max(6px,env(safe-area-inset-bottom))] pt-1.5" : "px-6 py-1.5"}`}>{t("cloudConversation.notShown")}</p>
       </div>
     </div>,
