@@ -3867,8 +3867,8 @@ describe("a cloud agent beside a local one", () => {
     const failures: string[] = [];
     const readings: Record<string, unknown> = {};
     type Surface = "window" | "stages" | "phone";
-    const open = async (surface: Surface, side: "local" | "cloud", state: string, lang: "en" | "uk", theme: "light" | "dark", width: number) => {
-      const query = `scenario=cloud-pair&side=${side}&runtime=${read.runtime}&state=${state}&last=${(240 - (read.rows.length - 1) * 20 - 4)}`;
+    const open = async (surface: Surface, side: "local" | "cloud", state: string, lang: "en" | "uk", theme: "light" | "dark", width: number, more = "") => {
+      const query = `scenario=cloud-pair&side=${side}&runtime=${read.runtime}&state=${state}&last=${(240 - (read.rows.length - 1) * 20 - 4)}${more}`;
       const phone = surface === "phone";
       const { context, page, pageErrors } = await openFixture(browser, `${server.base}?${query}`, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 2, OPENED);
       const target = phone ? '[data-phone-card="task:t-cloud-pair"]' : '.card[data-id="task:t-cloud-pair"]';
@@ -3972,11 +3972,40 @@ describe("a cloud agent beside a local one", () => {
           if (local.feed !== cloud.feed) failures.push(`${key} feed differs: «${local.feed.slice(0, 200)}» / «${cloud.feed.slice(0, 200)}»`);
         }
       }
+      /* Opened from the phone's Overview, a cloud agent stays through a reload as a local one does. */
+      for (const [lang, theme] of [["en", "light"], ["uk", "dark"]] as const) {
+        read.mode = "ok"; read.asked = 0; read.runtime = "claude-cloud"; read.rows = claudeRows(false);
+        const shots: Buffer[] = [];
+        const switchers: Buffer[] = [];
+        const headers: string[] = [];
+        for (const side of ["local", "cloud"] as const) {
+          const { context, page, pageErrors } = await open("phone", side, "running", lang, theme, 390, "&railview=overview");
+          try {
+            await page.reload();
+            await page.locator('[data-testid="mobile-chat-shell"] [data-feed-key]').first().waitFor({ timeout: 20_000 });
+            await page.waitForTimeout(1_000);
+            const key = `reload-overview-phone-390-${lang}-${theme} ${side}`;
+            if ((await page.locator("body").innerText()).includes(translate(lang, "viewer.staleFocusEntry"))) failures.push(`${key} says the conversation is gone`);
+            if (decodeURIComponent(page.url()).includes("cloud:")) failures.push(`${key} address ${page.url()}`);
+            headers.push((await measure(page, "phone")).withoutLabel);
+            shots.push(await page.screenshot());
+            /* The switcher lists the conversation on screen, local or cloud. */
+            await page.click('[data-mobile2-open="switch"]');
+            await page.locator('[data-mobile2-sheet="switch"] [aria-current="true"]').waitFor({ timeout: 10_000 });
+            switchers.push(await page.screenshot());
+            if (pageErrors.length) failures.push(`${key} page errors: ${pageErrors.join("; ")}`);
+          } finally { await context.close(); }
+        }
+        await compose(`reload-overview-phone-390-${lang}-${theme}`, shots[0]!, shots[1]!);
+        await compose(`reload-overview-switcher-390-${lang}-${theme}`, switchers[0]!, switchers[1]!);
+        if (headers[0] !== headers[1]) failures.push(`reload-overview-phone-390-${lang}-${theme} header differs: «${headers[0]}» / «${headers[1]}»`);
+      }
       /* What only a cloud conversation has: late, refused, silent and failed. */
-      for (const [mode, state, runtime] of [["late", "running", "claude-cloud"], ["refused", "running", "claude-cloud"], ["silent", "running", "codex-cloud"], ["ok", "failed", "claude-cloud"]] as const)
+      for (const [mode, state, runtime] of [["late", "running", "claude-cloud"], ["refused", "running", "claude-cloud"], ["silent", "running", "codex-cloud"], ["ok", "failed", "claude-cloud"],
+        ["ok", "unresolved", "codex-cloud"], ["refused", "saving", "codex-cloud"]] as const)
         for (const [lang, theme] of (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).map((theme) => [lang, theme] as const)))
           for (const [surface, width] of [["window", 1440], ["stages", 1440], ["phone", 390]] as const) {
-            const key = `state-${mode === "ok" ? state : mode}-${surface}-${width}-${lang}-${theme}`;
+            const key = `state-${mode === "ok" ? state : state === "running" ? mode : `${mode}-${state}`}-${surface}-${width}-${lang}-${theme}`;
             read.mode = mode; read.asked = 0; read.runtime = runtime; read.rows = runtime === "claude-cloud" ? claudeRows(false) : codexRows();
             const { context, page, pageErrors, root } = await open(surface, "cloud", state, lang, theme, width);
             try {
@@ -3986,6 +4015,11 @@ describe("a cloud agent beside a local one", () => {
               await (surface === "phone" ? page : page.locator(root)).screenshot({ path: path.join(out, `${key}.png`) });
               if (mode === "late" && (!seen.notice || seen.running)) failures.push(`${key} late steps shown as live: ${seen.running} «${seen.notice}»`);
               if (mode === "refused" && seen.notice !== translate(lang, "cloudConversation.loginChanged")) failures.push(`${key} notice «${seen.notice}»`);
+              /* A turn whose end is unknown is not said to have stopped or finished. */
+              /* The Stages pane's own head names the stage's state; the reader under it draws none. */
+              if (state === "unresolved" && surface !== "stages" && !seen.header.includes(translate(lang, surface === "phone" ? "mobile2.chat.stateWaiting" : "orchPanel.badgeWaiting", { age: "" }).replace(/\s*·\s*$/, ""))) failures.push(`${key} header «${seen.header}»`);
+              /* With no age to tell, no separator stands before nothing. */
+              if (state === "saving" && surface === "phone" && /·\s*(·|$)/.test(await page.locator("[data-mobile2-chat-state]").innerText())) failures.push(`${key} dangling separator`);
               if (mode === "silent" && !seen.notice?.includes(translate(lang, "kanban.identity.codexCloud"))) failures.push(`${key} notice «${seen.notice}»`);
               if (state === "failed" && seen.running) failures.push(`${key} a failed stage is drawn as running`);
               if (seen.composer || !seen.labelWhole) failures.push(`${key} composer ${seen.composer}, label whole ${seen.labelWhole}`);

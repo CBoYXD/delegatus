@@ -71,7 +71,7 @@ import { attentionKey } from "./mobile/phoneKanbanModel";
 import { laneFocusId } from "./attention/attentionQueue";
 import { MobileFocusView } from "./mobile/MobileFocusView";
 import { cloudConversationFiles } from "./pipelines/cloudConversation";
-import { isCloudConversationPath } from "@/lib/pipelines/cloudStage";
+import { useOpenedCloudConversations } from "./pipelines/openedCloud";
 import { MobileHostSheet } from "./mobile/MobileHostSheet";
 import { MobileSeatCard } from "./mobile/MobileSeatCard";
 import { HeaderMenuSheet } from "./headerMenu/HeaderMenu";
@@ -273,6 +273,12 @@ export function pendingFocusTarget(pending: string | null, files: readonly FileE
     settled arrangement. */
 export function boardFirstPaintReady(scanLoaded: boolean, boardLoaded: boolean): boolean {
   return scanLoaded && boardLoaded;
+}
+
+/** `list` with the files the phone's conversation screen needs and the board does not hold; the same list when it holds them all. */
+function withExtraFiles(list: FileEntry[], extra: readonly FileEntry[]): FileEntry[] {
+  const missing = extra.filter((file) => !list.some((entry) => entry.path === file.path));
+  return missing.length ? [...list, ...missing] : list;
 }
 
 /* Kept outside the component: the React Compiler's immutability check flags
@@ -1821,9 +1827,16 @@ function ProjectDashboardView({
   const mobileSeatTranscript = openedSeatTranscript?.project === project && openedSeatTranscript.file.path === mobileConversationKey
     ? files.find((file) => file.path === mobileConversationKey) ?? openedSeatTranscript.file
     : null;
-  const mobileCloudConversation = useMemo(() => (isCloudConversationPath(mobileConversationKey)
-    ? cloudConversationFiles(t, pipelines).find((file) => file.path === mobileConversationKey) ?? null : null), [t, pipelines, mobileConversationKey]);
-  const mobileExtraFile = mobilePendingLaunch ?? mobileSeatTranscript ?? mobileCloudConversation;
+  /* A cloud conversation is no node of the board, so the phone keeps the ones
+     opened in this tab: the switcher lists them and a swipe comes back to one,
+     as for a local agent. */
+  const openedCloud = useOpenedCloudConversations(mobileConversationKey);
+  const mobileCloudConversations = useMemo(() => (mobileConversationKey === null ? []
+    : cloudConversationFiles(t, pipelines).filter((file) => file.path === mobileConversationKey
+      || file.project === project && openedCloud.includes(file.path))), [t, pipelines, project, openedCloud, mobileConversationKey]);
+  const mobileCloudConversation = mobileCloudConversations.find((file) => file.path === mobileConversationKey) ?? null;
+  const mobileExtraFiles = useMemo(() => [mobilePendingLaunch ?? mobileSeatTranscript, ...mobileCloudConversations]
+    .filter((file): file is FileEntry => file !== null), [mobilePendingLaunch, mobileSeatTranscript, mobileCloudConversations]);
   useEffect(() => {
     if (!mobileLaunchSuccessor) return;
     mobileNav.replace({ kind: "chat", id: mobileLaunchSuccessor.path });
@@ -2516,8 +2529,8 @@ function ProjectDashboardView({
                   project={project}
                   projectName={projectName}
                   groups={layoutGroups}
-                  manual={mobileExtraFile && !layoutManual.some((file) => file.path === mobileExtraFile.path) ? [...layoutManual, mobileExtraFile] : layoutManual}
-                  files={mobileExtraFile && !files.some((file) => file.path === mobileExtraFile.path) ? [...files, mobileExtraFile] : files}
+                  manual={withExtraFiles(layoutManual, mobileExtraFiles)}
+                  files={withExtraFiles(files, mobileExtraFiles)}
                   flows={flows}
                   reviewGroups={directReviewGroups}
                   pipelines={pipelines}

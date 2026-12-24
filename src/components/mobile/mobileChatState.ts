@@ -179,17 +179,22 @@ export function chatStateBits(t: TFunction, file: FileEntry, options: ChatStateO
   const key = chatState(file, { ...options, nowMs });
   const tone = TONES[key];
   const age = fmtAge(file.mtime);
+  /* With no age to tell, the phrase ends at its word: no separator before nothing. */
+  const aged = (message: "mobile2.chat.stateKilledAge" | "mobile2.chat.stateStalled" | "mobile2.chat.stateWaiting" | "mobile2.chat.stateQuestion" | "mobile2.chat.stateReturned" | "mobile2.chat.stateDone") => {
+    const phrase = t(message, { age });
+    return age ? phrase : phrase.replace(/\s*·\s*$/u, "");
+  };
   switch (key) {
     case "offline":
       return { key, tone, phrase: t("mobile2.chat.stateOffline"), badge: null };
     case "killed":
-      return { key, tone, phrase: t("mobile2.chat.stateKilledAge", { age }), badge: null };
+      return { key, tone, phrase: aged("mobile2.chat.stateKilledAge"), badge: null };
     case "stalled": {
       if (file.agentActivity) {
         const minutes = Math.floor((fileAgentActivity(file, nowMs).idleForMs ?? 0) / 60_000);
         return { key, tone, phrase: `${t("cardStatus.idle")} ${t("cardStatus.idleMinutes", { n: minutes })}`, badge: t("mobile2.chat.badgeStalled") };
       }
-      return { key, tone, phrase: t("mobile2.chat.stateStalled", { age }), badge: t("mobile2.chat.badgeStalled") };
+      return { key, tone, phrase: aged("mobile2.chat.stateStalled"), badge: t("mobile2.chat.badgeStalled") };
     }
     case "limit": {
       const reset = limitReset(file);
@@ -208,12 +213,12 @@ export function chatStateBits(t: TFunction, file: FileEntry, options: ChatStateO
       /* An idle seat with no form open asks nothing: its word is «waiting»,
          with no «needs you» chip beside it. */
       if (mobileRowState(file, nowMs / 1000, { decisionWaiting: options.decisionWaiting, seatWaiting: options.seatWaiting }).badge === null) {
-        return { key, tone: "neutral", phrase: t("mobile2.chat.stateWaiting", { age }), badge: null };
+        return { key, tone: "neutral", phrase: aged("mobile2.chat.stateWaiting"), badge: null };
       }
       return {
         key,
         tone,
-        phrase: question ? t("mobile2.chat.stateQuestion", { age }) : t("mobile2.chat.stateWaiting", { age }),
+        phrase: aged(question ? "mobile2.chat.stateQuestion" : "mobile2.chat.stateWaiting"),
         badge: question ? t("mobile2.chat.badgeQuestion") : t("mobile2.chat.badgeWaiting"),
       };
     }
@@ -225,9 +230,9 @@ export function chatStateBits(t: TFunction, file: FileEntry, options: ChatStateO
       return { key, tone, phrase: elapsed === null ? t("mobile2.chat.stateWorking") : t("mobile2.chat.stateWorkingFor", { elapsed }), badge: null };
     }
     case "returned":
-      return { key, tone, phrase: t("mobile2.chat.stateReturned", { age }), badge: null };
+      return { key, tone, phrase: aged("mobile2.chat.stateReturned"), badge: null };
     default:
-      return { key, tone, phrase: t("mobile2.chat.stateDone", { age }), badge: null };
+      return { key, tone, phrase: aged("mobile2.chat.stateDone"), badge: null };
   }
 }
 

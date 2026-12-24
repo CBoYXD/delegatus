@@ -2015,18 +2015,22 @@ const PAIR_TASK = L("Export finished lanes", "Експорт завершени�
 const cloudPairPipelines: Pipeline[] = CLOUD_PAIR ? (() => {
   const engine = PAIR_RUNTIME === "codex-cloud" ? "codex" : "claude";
   const running = PAIR_STATE === "running";
-  const state = running ? "running" : PAIR_STATE === "failed" ? "failed" : "passed";
+  /* `failed`: the turn itself failed. `unresolved`: the stage was given up with the turn's end unknown.
+     `saving`: the turn completed and the lane is still saving it, so the attempt has no end yet. */
+  const unresolved = PAIR_STATE === "unresolved", saving = PAIR_STATE === "saving";
+  const state = running ? "running" : PAIR_STATE === "failed" || unresolved ? "failed" : saving ? "committing" : "passed";
   const effectiveRole = { ...role("builder", engine), model: engine === "claude" ? "opus" : "gpt-5.6" };
-  const over = { effectiveRole, startedAt: iso(4 * MIN), completedAt: running ? null : iso(Number(PAIR.get("last") ?? 60)), accountId: "default",
+  const over = { effectiveRole, startedAt: iso(4 * MIN), completedAt: running || saving ? null : iso(Number(PAIR.get("last") ?? 60)), accountId: "default",
     ...(state === "passed" ? { verdict: { status: "pass", findings: [] } } : {}) };
   const file = PAIR.get("side") === "local" ? add(conversation("pair-build", `Implement · ${PAIR_TASK}`, {
     engine, fmt: engine, root: engine === "claude" ? "claude-projects" : "codex-sessions", model: effectiveRole.model, effort: "high", mtime: now - Number(PAIR.get("last") ?? 60),
     ...(running ? { activity: "live", proc: "running", pid: 4_402, authoritativeTurn: { state: "busy", source: "lifecycle", terminalAt: null }, lastTurn: { startedAt: (now - 4 * MIN) * 1_000, endedAt: null } }
       : { activity: "idle", proc: state === "failed" ? "killed" : null, pid: null, lastTurn: { startedAt: (now - 4 * MIN) * 1_000, endedAt: state === "failed" ? null : (now - Number(PAIR.get("last") ?? 60)) * 1_000 } }),
   })) : null;
-  const cloud = { definition: { runtime: PAIR_RUNTIME }, cloud: { phase: running ? "polling" : state === "failed" ? "failed" : "completed", taskId: "session_fixture",
+  const cloud = { definition: { runtime: PAIR_RUNTIME }, cloud: { phase: running || saving ? "polling" : state === "failed" ? "failed" : "completed", taskId: "session_fixture",
+    ...(PAIR_STATE === "failed" ? { failureConfirmed: true } : {}), ...(saving ? { save: { completed: true, failures: 0, nextAt: iso(0) } } : {}),
     taskUrl: "https://example.com/cloud/session_fixture", thread: { threadId: "session_fixture", turnId: "turn_fixture" }, accountId: "default", model: null } };
-  return [pipeline("lane-cloud-pair", PAIR_TASK, "t-cloud-pair", running ? "running" : state === "failed" ? "needs_decision" : "completed",
+  return [pipeline("lane-cloud-pair", PAIR_TASK, "t-cloud-pair", running || saving ? "running" : state === "failed" ? "needs_decision" : "completed",
     [stage("implement", "builder", "review", file ? {} : { runtime: PAIR_RUNTIME, effectiveRole }), stage("review", "reviewer", null)],
     [{ stageId: "implement", attempts: [attempt(1, state, file, { ...over, ...(file ? {} : cloud) })] }],
     { stageId: "implement", state, input: null, activatedBy: null })];

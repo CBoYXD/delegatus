@@ -46,6 +46,7 @@ const { flushSync } = await import("react-dom");
 const { createRoot } = await import("react-dom/client");
 const { KanbanBoard } = await import("./KanbanBoard");
 const { READER_STORAGE_PREFIX } = await import("./readerMemory");
+const { timelineStorageKey } = await import("./boardTimelineStore");
 
 const NOW = 1_800_000_000;
 const iso = (secondsAgo: number) => new Date((NOW - secondsAgo) * 1000).toISOString();
@@ -150,6 +151,9 @@ test("a click on the stage's node opens the cloud conversation in the agent wind
   expect(q(".ch-engine", head)!.textContent).toContain("Claude");
   expect(q(".ch-effort", head)!.textContent).toBe("high");
   expect(q("[data-account-static]", head)).not.toBeNull();
+  /* The card marks the stage whose conversation is open, as for a local one. */
+  expect(q('.pb-pill[data-stage="verify"]', card(host))!.classList.contains("selected")).toBe(true);
+  expect(q('.pb-pill[data-stage="implement"]', card(host))!.classList.contains("selected")).toBe(false);
   expect(q(".ch-state", head)!.textContent).toStartWith(translate("en", "kanban.memberState.working"));
   expect(q("textarea, [contenteditable='true']", reader)).toBeNull();
   expect(reader.textContent).toContain("Reading the brief.");
@@ -203,6 +207,16 @@ test("the Stages pane holds the cloud conversation itself, the earlier attempt i
   click(q('[data-open-conversation="verify"]', pane()));
   await pass(1_400);
   expect(q(".gsheet", host)).toBeNull();
+  expect(windowReader()!.getAttribute("data-kanban-reader")).toBe(second);
+});
+
+test("a stage row of the chronology opens the cloud conversation in the agent window", async () => {
+  localStorage.setItem(timelineStorageKey("fixture"), JSON.stringify({ view: "timeline", hours: 24, expanded: { "t-search": true, "group:still": true } }));
+  const host = await mount();
+  const rows = [...host.querySelectorAll<HTMLElement>('.bt-stage[data-openable]')].filter((row) => row.textContent!.includes("Verify"));
+  expect(rows.length).toBeGreaterThan(0);
+  click(rows.at(-1)!);
+  await pass(1_400);
   expect(windowReader()!.getAttribute("data-kanban-reader")).toBe(second);
 });
 

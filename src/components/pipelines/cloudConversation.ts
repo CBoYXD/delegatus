@@ -17,17 +17,30 @@ const instant = (value: string | null | undefined) => {
   return Number.isFinite(at) ? at : null;
 };
 
+/** What the record knows of how the remote turn ended. The stage's own state is
+ * no answer: the engine also fails an attempt after its turn completed (a moved
+ * head, a refused diff), and stops watching a task that may still be running. */
+function turnEnd(attempt: PipelineStageAttempt): "completed" | "failed" | "unknown" {
+  const cloud = attempt.cloud!;
+  if (cloud.observed?.state === "completed" || cloud.phase === "completed" || cloud.result || cloud.patch || cloud.save?.completed) return "completed";
+  return cloud.failureConfirmed || cloud.observed?.state === "failed" ? "failed" : "unknown";
+}
+
 function conversationFile(t: TFunction, pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ref: CloudAttemptRef): FileEntry {
   const engine = cloudEngine(ref.runtime);
   const path = cloudConversationPath(ref.pipelineId, ref.stageId, ref.attempt);
   const running = cloudTurnRunning(pipeline, attempt);
-  /* A turn that ended with no result is the one a local agent shows as stopped. */
-  const died = !running && attempt.state === "failed" && !attempt.verdict && !attempt.report;
+  /* The provider saying the turn failed is what a local agent shows as stopped.
+     A stage given up with the turn's end unknown is neither stopped nor done. */
+  const unsettled = !running && attempt.state === "failed" && !attempt.verdict && !attempt.report;
+  const end = turnEnd(attempt);
+  const died = unsettled && end === "failed";
+  const unresolved = unsettled && end === "unknown";
   const started = instant(attempt.startedAt), completed = instant(attempt.completedAt);
   const task = (pipeline.task ?? "").split("\n").map((line) => line.trim()).find(Boolean) ?? t("kanban.pipeline");
   const title = `${stageCardLabel(t, stage, stageAttemptPlace(pipeline, stage.id, { path }))} · ${task}`;
   return {
-    path, cloudAttempt: ref, root: engine === "claude" ? "claude-projects" : "codex-sessions", name: title, title, project: pipeline.project,
+    path, cloudAttempt: unresolved ? { ...ref, unresolved } : ref, root: engine === "claude" ? "claude-projects" : "codex-sessions", name: title, title, project: pipeline.project,
     engine, fmt: engine, kind: "session", parent: null, size: 0, sessionStartedAt: attempt.startedAt,
     /* The age of the last step: unknown until it is read, unless the attempt has ended. */
     mtime: running ? 0 : (completed ?? 0) / 1000,

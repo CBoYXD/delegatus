@@ -15,6 +15,13 @@ conversation stands in the stage's pane), the agent window with its open-agents
 list, earlier attempts, past attempts and the board timeline, and on the phone
 the same conversation screen.
 
+No file stands behind `cloud:<pipeline>:<stage>:<attempt>`, so the phone never
+puts it in the address or asks the file list for it. Its screen is an entry of
+the phone's own history: over the Overview the lane names the project, so a
+reload, Back and Forward find it again. The phone keeps the cloud conversations
+opened in the tab (`openedCloud.ts`, at most 20), as the board keeps a local
+agent's window: the switcher lists them and a swipe comes back to one.
+
 ## How it is one conversation
 
 | Part | What it does |
@@ -31,10 +38,15 @@ the engine accepts. With a page and no session it opens and says that the
 session cannot be read, so the page stays reachable.
 
 The header's facts come from the record. The state reads as a local agent's:
-working while the provider may still add steps, stopped when the attempt failed
-with no result, done otherwise. The age is that of the newest step read, or the
-attempt's end once it has ended; before either is known there is none. A
-recorded account is shown and cannot be switched.
+working while the provider may still add steps, stopped when the provider says
+the turn failed, done otherwise. A stage that failed after its turn completed (a
+moved head, a refused diff) reads done, as a local one does. A stage given up
+with nothing saying how the turn ended (a time or observation limit, reads that
+kept failing) reads «waiting», neither stopped nor done, because the task may
+still run. The engine records its last observation of the turn for both
+providers for this. The age is that of the newest step read, or the attempt's
+end once it has ended; before either is known there is none, and the state word
+stands alone. A recorded account is shown and cannot be switched.
 
 The pane takes no composer, Stop host, rename, delete, link or handoff. Its
 `…` menu, on the desktop and on the phone, holds the provider's own page.

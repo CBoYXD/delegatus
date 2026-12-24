@@ -37,6 +37,10 @@ export function cloudEngine(runtime: CloudRuntime): "claude" | "codex" { return 
  * phone's screen all address it by this. No file stands behind it. */
 export function cloudConversationPath(pipelineId: string, stageId: string, attempt: number): string { return `cloud:${pipelineId}:${stageId}:${attempt}`; }
 export function isCloudConversationPath(path: string | null | undefined): boolean { return path?.startsWith("cloud:") === true; }
+/** The lane a cloud conversation belongs to, among these: its name starts with the lane's id. */
+export function cloudConversationLane<T extends { id: string }>(path: string, pipelines: readonly T[]): T | null {
+  return pipelines.find((pipeline) => path.startsWith(`cloud:${pipeline.id}:`)) ?? null;
+}
 /** The attempt a conversation of the cloud stands for, as the board names it. */
 export type CloudAttemptRef = {
   pipelineId: string;
@@ -48,6 +52,8 @@ export type CloudAttemptRef = {
   accountId: string | null;
   /** The provider's own page of the task. */
   taskUrl: string | null;
+  /** The stage was given up with nothing saying how the remote turn ended: it may still be running. */
+  unresolved?: true;
 };
 /** Whether the provider may still add steps to a cloud attempt, by the engine's own last observation. */
 export function cloudTurnRunning(pipeline: { closedAt?: string | null }, attempt: Pick<PipelineStageAttempt, "historical" | "completedAt" | "cloud">): boolean {

@@ -307,8 +307,8 @@ test("what the record says of an attempt is what the header's facts are filled f
   expect(running.lastTurn).toEqual({ startedAt: Date.parse(AT), endedAt: null });
   const done = conversation(lane("claude-cloud", "passed"));
   expect([done.activity, done.proc, done.mtime]).toEqual(["idle", null, Date.parse(AT) / 1000]);
-  // A turn that ended with no result reads as stopped, as a local agent that died mid-turn does.
-  const died = conversation(lane("claude-cloud", "failed"));
+  // A turn the provider reports failed reads as stopped, as a local agent that died mid-turn does.
+  const died = conversation(lane("claude-cloud", "failed", [{ cloud: { phase: "failed", failureConfirmed: true, taskId: "cse_1", taskUrl: "https://claude.ai/code/session_1", thread: { threadId: "cse_1", turnId: "t" }, model: null } }]));
   expect([died.proc, died.lastTurn?.endedAt]).toEqual(["killed", null]);
   expect(running.path).toBe("cloud:lane-1:build:1");
 });
