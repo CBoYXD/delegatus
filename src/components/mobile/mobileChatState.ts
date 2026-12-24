@@ -2,6 +2,7 @@ import { accountIdFromPath } from "@/lib/accounts/badge";
 import { activeCardMigration } from "@/lib/accounts/migration";
 import { fileAgentActivity } from "@/lib/lifecycle/agentActivity";
 import type { TFunction } from "@/lib/i18n";
+import { cloudConversationPath, isCloudConversationPath } from "@/lib/pipelines/cloudStage";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
 
@@ -252,6 +253,8 @@ export function stagePosition(pipelines: readonly Pipeline[], path: string | nul
   for (const pipeline of pipelines) {
     if (pipeline.state === "closed") continue;
     const index = pipeline.stages.findIndex((stage) => {
+      /* A cloud conversation names its own attempt, an earlier one too. */
+      if (isCloudConversationPath(path)) return (pipeline.runs.find((run) => run.stageId === stage.id)?.attempts ?? []).some((entry) => cloudConversationPath(pipeline.id, stage.id, entry.n) === path);
       const attempt = latestAttempt(pipeline, stage.id);
       if (!attempt) return false;
       if (path && attempt.agentPath === path) return true;

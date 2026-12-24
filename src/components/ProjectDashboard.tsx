@@ -70,6 +70,8 @@ import { useMobileBoardRowActions } from "./mobile/MobileRowActions";
 import { attentionKey } from "./mobile/phoneKanbanModel";
 import { laneFocusId } from "./attention/attentionQueue";
 import { MobileFocusView } from "./mobile/MobileFocusView";
+import { cloudConversationFiles } from "./pipelines/cloudConversation";
+import { isCloudConversationPath } from "@/lib/pipelines/cloudStage";
 import { MobileHostSheet } from "./mobile/MobileHostSheet";
 import { MobileSeatCard } from "./mobile/MobileSeatCard";
 import { HeaderMenuSheet } from "./headerMenu/HeaderMenu";
@@ -1667,6 +1669,12 @@ function ProjectDashboardView({
      pinned round trip. The focus it records types the screen's own entry
      (#2105): one gesture, one history entry. */
   const openBoardRow = (file: FileEntry) => {
+    /* A cloud conversation is no file of the board: nothing to place, mark seen or put in the address. */
+    if (file.cloudAttempt) {
+      onUserNavigate?.();
+      showMobileConversation(file.path);
+      return;
+    }
     openSwitchboardFile(file);
     showMobileConversation(file.path);
   };
@@ -1813,7 +1821,9 @@ function ProjectDashboardView({
   const mobileSeatTranscript = openedSeatTranscript?.project === project && openedSeatTranscript.file.path === mobileConversationKey
     ? files.find((file) => file.path === mobileConversationKey) ?? openedSeatTranscript.file
     : null;
-  const mobileExtraFile = mobilePendingLaunch ?? mobileSeatTranscript;
+  const mobileCloudConversation = useMemo(() => (isCloudConversationPath(mobileConversationKey)
+    ? cloudConversationFiles(t, pipelines).find((file) => file.path === mobileConversationKey) ?? null : null), [t, pipelines, mobileConversationKey]);
+  const mobileExtraFile = mobilePendingLaunch ?? mobileSeatTranscript ?? mobileCloudConversation;
   useEffect(() => {
     if (!mobileLaunchSuccessor) return;
     mobileNav.replace({ kind: "chat", id: mobileLaunchSuccessor.path });
@@ -2501,7 +2511,7 @@ function ProjectDashboardView({
                   onShown={reportMobileKanbanShown}
                   onHiddenCount={setMobileHiddenCount}
                 />
-              ) : mobileSeatTranscript || (projectView === "scheme" && schemeAvailable) ? (
+              ) : mobileSeatTranscript || mobileCloudConversation || (projectView === "scheme" && schemeAvailable) ? (
                 <MobileFocusView
                   project={project}
                   projectName={projectName}

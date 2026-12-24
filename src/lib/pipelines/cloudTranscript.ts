@@ -3,7 +3,7 @@ import { accountManager } from "@/lib/accounts/manager";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { hardenedRedact } from "@/lib/view/compactText";
 import { HostedCloudError, HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, HostedSubmitterUnknown, withoutCredentials } from "./cloudHostedErrors";
-import { cloudEngine, isCloudRuntime, stageExecution, type CloudRuntime, type CloudStageAttempt, type CloudStageClient, type CloudTranscriptEntry, type CloudTranscriptPage } from "./cloudStage";
+import { cloudEngine, cloudTurnRunning, isCloudRuntime, stageExecution, type CloudRuntime, type CloudStageAttempt, type CloudStageClient, type CloudTranscriptEntry, type CloudTranscriptPage } from "./cloudStage";
 import { TRANSCRIPT_BACKOFF_MAX_MS, TRANSCRIPT_REFUSALS, type CloudTranscriptRefusalCode, type CloudTranscriptReply, type CloudTranscriptStep } from "./cloudTranscriptContract";
 import { cleanStructuredText } from "./cloudStructuredText";
 import type { Pipeline, PipelineStage, PipelineStageAttempt } from "./types";
@@ -258,12 +258,6 @@ const productionPorts: Omit<CloudTranscriptPorts, "positions"> = {
   now: () => Date.now(),
 };
 
-/** Whether the provider may still add steps, by the engine's own last observation. */
-function turnRunning(pipeline: Pipeline, attempt: PipelineStageAttempt, cloud: CloudStageAttempt): boolean {
-  return cloud.phase === "polling" && !pipeline.closedAt && !attempt.historical && !attempt.completedAt
-    && !cloud.save?.completed && (cloud.observed?.state ?? "pending") === "pending";
-}
-
 function findAttempt(pipeline: Pipeline | null, stageId: string, n: number): { stage: PipelineStage; attempt: PipelineStageAttempt; cloud: CloudStageAttempt; runtime: CloudRuntime } {
   const stage = pipeline?.stages.find(candidate => candidate.id === stageId);
   const attempt = pipeline?.runs.find(run => run.stageId === stageId)?.attempts.find(candidate => candidate.n === n);
@@ -340,7 +334,7 @@ export function createCloudTranscriptReader(overrides: Partial<CloudTranscriptPo
     if (asked.before !== null && before === null) throw new CloudTranscriptRefusal("position_lost");
     const request = { ...asked, before };
     // Judged before the read: a turn that had ended by now has no step this page can miss.
-    const live = turnRunning(pipeline!, attempt, cloud);
+    const live = cloudTurnRunning(pipeline!, attempt);
     const account = ports.account(pipeline!, runtime, attempt, cloud);
     if (!account) throw new CloudTranscriptRefusal("account_unavailable");
     const assertCurrent = () => {

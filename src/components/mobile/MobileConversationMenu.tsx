@@ -1,7 +1,7 @@
 "use client";
 
 import { RoleAvatar } from "@/components/brand/RoleAvatar";
-import { ArrowRightLeft, Bot, Boxes, ChevronRight, CornerDownRight, Crown, FoldVertical, GitFork, Info, Layers, ListTree, PencilLine, RotateCw, Search, ScrollText, Square, SquareTerminal, StickyNote, TriangleAlert, X } from "lucide-react";
+import { ArrowRightLeft, Bot, Boxes, ChevronRight, CornerDownRight, Crown, ExternalLink, FoldVertical, GitFork, Info, Layers, ListTree, PencilLine, RotateCw, Search, ScrollText, Square, SquareTerminal, StickyNote, TriangleAlert, X } from "lucide-react";
 
 import { useState } from "react";
 
@@ -139,6 +139,8 @@ export function MobileConversationMenu({
   const bits = chatStateBits(t, file, { seatWaiting, decisionWaiting });
   const badge = engineBadge(file);
   const controls = actions.caps.controls;
+  /* A cloud attempt takes nothing from here: its menu keeps what leads elsewhere and the provider's own page. */
+  const cloud = file.cloudAttempt ?? null;
   /* Legatus's own menu is headed as its bar is, by Legatus's name: the stored conversation title is
      the English word in every language. */
   const title = onOpenSeat && seatRole(file.project) === "legatus" ? t("legatus.title") : cleanTitle(file.title, 90);
@@ -262,7 +264,15 @@ export function MobileConversationMenu({
           {/* Stop lives here until lane 5 makes it the composer's send slot
               (§2 rule 8); dropping it in between would leave a working agent
               unstoppable on the phone. */}
-          {controls.stop.state === "hidden" ? null : (
+          {cloud?.taskUrl ? (
+            <MobileSheetRow
+              icon={<ExternalLink className="h-[18px] w-[18px]" aria-hidden />}
+              label={t("pipelineStage.openCloudTask")}
+              onSelect={act(() => { window.open(cloud.taskUrl!, "_blank", "noopener,noreferrer"); })}
+              attrs={{ "data-mobile2-menu-row": "cloud-task" }}
+            />
+          ) : null}
+          {cloud || controls.stop.state === "hidden" ? null : (
             <MobileSheetRow
               icon={<Square className="h-[18px] w-[18px]" fill="currentColor" aria-hidden />}
               label={t("mobile2.chat.menuStop")}
@@ -300,7 +310,7 @@ export function MobileConversationMenu({
               ))}
             </MobileSheetFold>
           ) : null}
-          <MobileSheetFold id="turn" title={t("mobile2.chat.sectionTurn")} open={opened === "turn"} onToggle={() => toggle("turn")}>
+          {cloud ? null : <MobileSheetFold id="turn" title={t("mobile2.chat.sectionTurn")} open={opened === "turn"} onToggle={() => toggle("turn")}>
             {controls.compact.state === "hidden" ? null : (
               <MobileSheetRow
                 icon={<FoldVertical className="h-[18px] w-[18px]" aria-hidden />}
@@ -320,7 +330,7 @@ export function MobileConversationMenu({
               onSelect={actions.recheck}
               attrs={{ "data-mobile2-menu-row": "recheck" }}
             />
-          </MobileSheetFold>
+          </MobileSheetFold>}
           {actions.status ? (
             <span
               role="status"
@@ -330,7 +340,8 @@ export function MobileConversationMenu({
               {actions.status.text}
             </span>
           ) : null}
-          <MobileSheetFold id="manage" title={t("mobile2.chat.sectionManage")} open={opened === "manage"} onToggle={() => toggle("manage")}>
+          {cloud && !onOpenProjectMenu ? null : <MobileSheetFold id="manage" title={t("mobile2.chat.sectionManage")} open={opened === "manage"} onToggle={() => toggle("manage")}>
+            {cloud ? null : <>
             <MobileSheetRow
               icon={<PencilLine className="h-[18px] w-[18px]" aria-hidden />}
               label={t("mobile2.chat.menuRename")}
@@ -394,6 +405,7 @@ export function MobileConversationMenu({
                 attrs={{ "data-mobile2-menu-row": "terminal" }}
               />
             )}
+            </>}
             {onOpenProjectMenu ? (
               <MobileSheetRow
                 icon={<Boxes className="h-[18px] w-[18px]" aria-hidden />}
@@ -403,8 +415,8 @@ export function MobileConversationMenu({
                 attrs={{ "data-mobile2-menu-row": "project" }}
               />
             ) : null}
-          </MobileSheetFold>
-          {onCloseCard || kill.state !== "hidden" ? (
+          </MobileSheetFold>}
+          {!cloud && (onCloseCard || kill.state !== "hidden") ? (
             <MobileSheetFold id="end" title={t("mobile2.chat.sectionEnd")} open={opened === "end"} onToggle={() => toggle("end")}>
               {onCloseCard ? (
                 <MobileSheetRow

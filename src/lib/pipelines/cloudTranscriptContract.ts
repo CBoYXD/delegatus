@@ -1,4 +1,4 @@
-/** What the cloud conversation window and its route agree on. Client-safe: no server module is reached from here. */
+/** What the cloud conversation and its route agree on. Client-safe: no server module is reached from here. */
 
 /** Steps on opening, and in every page further back. */
 export const TRANSCRIPT_OPEN_STEPS = 100;

@@ -1,11 +1,45 @@
 # A cloud stage's conversation
 
 A stage that runs in Claude Cloud or Codex Cloud has no transcript on this
-machine. Its window reads the newest steps from the provider while it is open
-and draws them in the feed every local conversation uses. It is read-only, and
-nothing it reads is stored.
+machine. It is still one more conversation: it opens, looks and behaves like a
+local agent wherever a local one appears, and the one visible difference is a
+small label, «in the cloud», with the cloud glyph. Its steps are read from the
+provider while it is on screen. It takes nothing from here, and nothing it
+reads is stored.
 
-## The parts
+## Where it opens
+
+The same ways in as a local stage, under the same controls and words: the
+stage's node or chip on the card, the graph, the Stages window (the
+conversation stands in the stage's pane), the agent window with its open-agents
+list, earlier attempts, past attempts and the board timeline, and on the phone
+the same conversation screen.
+
+## How it is one conversation
+
+| Part | What it does |
+| --- | --- |
+| `cloudAttemptRef`, `attemptConversation` (`pipelineModel.ts`) | Which attempt is a cloud conversation, and what every way in opens: a transcript, or `cloud:<pipeline>:<stage>:<attempt>`. |
+| `cloudConversationFiles` (`cloudConversation.ts`) | The attempt as the `FileEntry` the readers already take, built from the pipeline record. The scanner never sees it. |
+| `KanbanReader`, `BranchPane`, the phone's bar | The same header with the same parts in the same order: role, state, age of the last step, engine, model, effort, account. A part with no value is absent. |
+| `CloudFeed.tsx` | The feed inside the pane: the tail below, one line when reads are late, refused or silent, and the on-screen rule. |
+| `cloudReadStatus.ts` | The age of the last step and whether reads are late, from the feed to the headers and the open-agents list. In memory only. |
+
+A conversation exists for an attempt that really ran in the cloud (a task id,
+no move to this machine, no transcript here) and that has a session or a page
+the engine accepts. With a page and no session it opens and says that the
+session cannot be read, so the page stays reachable.
+
+The header's facts come from the record. The state reads as a local agent's:
+working while the provider may still add steps, stopped when the attempt failed
+with no result, done otherwise. The age is that of the newest step read, or the
+attempt's end once it has ended; before either is known there is none. A
+recorded account is shown and cannot be switched.
+
+The pane takes no composer, Stop host, rename, delete, link or handoff. Its
+`…` menu, on the desktop and on the phone, holds the provider's own page.
+
+## The parts that read
 
 | Part | What it does |
 | --- | --- |
@@ -14,16 +48,19 @@ nothing it reads is stored.
 | `src/lib/pipelines/cloudTranscript.ts` | Finds the attempt and the account that submitted it, limits the reads, redacts every string and turns provider rows into the lines `feed/parse.ts` already reads. |
 | `GET /api/pipelines/[id]/transcript` | `stageId`, `attempt`, `limit` (1 to 100), `before`. The member gate treats it as a raw transcript, like `/api/log`. |
 | `src/hooks/useCloudTail.ts` | Rhythm, catch-up, back-off and scroll back, as a `LogTailState`. |
-| `LogFeed`'s `tail` prop | Draws supplied lines: no file tail, authorship lookup, runtime session or local file link. |
-| `CloudStageConversation.tsx` | The window, opened from the Stages window and the lane's screen. |
+| `LogFeed`'s `tail` and `notice` props | Draws supplied lines (no file tail, authorship lookup, runtime session or local file link) and the one line about them. |
 
 ## Rules
 
-- **Reads happen only while the window is open and the page is visible.** Claude
-  every 5 seconds, Codex every 15. A page opens with 100 steps and refreshes
-  with 20 or 30. A Codex refresh reaches back, over at most five pages, to every
-  command the window still shows as running, because Codex reports its end on
-  the same item. One that lies further back is marked.
+- **Reads happen only while the conversation is on screen and the page is
+  visible.** A reader that is mounted and parked for another agent, covered by
+  the agent window, inert, hidden or scrolled out reads nothing, and a read in
+  flight is dropped. The one being brought into the window reads, as a local
+  transcript does before it is drawn. Claude every 5 seconds, Codex every 15.
+  A page opens with 100 steps and refreshes with 20 or 30. A Codex refresh
+  reaches back, over at most five pages, to every command still shown as
+  running, because Codex reports its end on the same item. One that lies
+  further back is marked.
 - **A history read is a read.** Hiding the page cancels it, a refusal is shown
   with the time it may be repeated, and a changed login ends it.
 - **The last read follows the end.** The reply's `live` is judged from the
@@ -31,42 +68,41 @@ nothing it reads is stored.
   every step and is the last one asked for. It never shares a request that
   began while the stage was running.
 - **Late steps are not shown as live.** While reads are late, or once they are
-  refused, the feed draws no "live tail" pill and no activity strip, and a step
-  that had not ended says that it was running. The notice gives the time of the
-  last read and of the next try.
-- **A reason is given once.** The notice over the feed says why there are no
-  steps, and the feed under it stays empty.
-- **One name per provider.** The window and its notices use the name on the
-  stage's card (`kanban.identity.claudeCloud`, `kanban.identity.codexCloud`).
-  The card says that the conversation is in the cloud wherever the control that
-  opens it stands.
+  refused, the feed draws no "live tail" pill and no activity strip, the header's
+  and the list's dots stop pulsing, and a step that had not ended says that it
+  was running. The line gives the time of the last read and of the next try.
+- **One line, in the feed.** It says why there are no newer steps at the end of
+  the feed, or why earlier ones did not come at its start, and the feed adds no
+  sentence of its own.
+- **One name per provider.** The line uses the name on the stage's card
+  (`kanban.identity.claudeCloud`, `kanban.identity.codexCloud`).
 - **A gap is marked.** When the newest page does not meet the known steps, up to
   five pages are read. If they still do not meet, a system row says so. Pages
   that overlap keep each step once, in its newest form.
-- **A window holds at most 1,000 steps and 8 million characters.** At the end of
-  the feed the oldest steps go, back to a point the provider can continue from,
-  and load again on the way back. Further back the newest go, a system row says
-  so, refreshes stop, and the end is read afresh when the reader returns to it.
-  The parsed feed goes with the window; it takes no place in the local pool.
-- **A page weighs at most half of what a window holds.** A heavier one is asked
-  for again with fewer steps, because the provider continues only from where a
-  page ends, and the size that fitted is used for the next one. A single step
-  heavier than a page is named in its place and not drawn.
-- **A history read belongs to the edge it was asked from.** If the window let
+- **A conversation holds at most 1,000 steps and 8 million characters.** At the
+  end of the feed the oldest steps go, back to a point the provider can continue
+  from, and load again on the way back. Further back the newest go, a system row
+  says so, refreshes stop, and the end is read afresh when the reader returns to
+  it. The parsed feed goes with the reader; it takes no place in the local pool.
+- **A page weighs at most half of what a conversation holds.** A heavier one is
+  asked for again with fewer steps, because the provider continues only from
+  where a page ends, and the size that fitted is used for the next one. A single
+  step heavier than a page is named in its place and not drawn.
+- **A history read belongs to the edge it was asked from.** If the reader let
   its oldest steps go meanwhile, the answer is dropped, and the next scroll back
   asks from the edge there is now.
 - **A page can hold nothing to draw** (a run of subagent events, an empty last
-  turn). "Show earlier" stays on screen then, on the desktop too.
+  turn). "Show earlier" stays on screen then.
 - **A continuation leaves sealed.** It is the provider's own text and comes back
   in an address, so it is encrypted for its task with a key that lives as long
-  as the process. After a restart an open window says that earlier steps need it
-  to be opened again.
+  as the process. After a restart an open conversation says that earlier steps
+  need it to be opened again.
 - **Two reads at once per process**, identical ones shared. A reply is at most
   16 MB; a larger page is asked for again with a quarter of the steps.
 - **A 429 rests the whole account** for its `Retry-After`, however long, or 60
   seconds; of two at once the later deadline holds. A Codex RPC refused with
   429 or `rateLimitExceeded` counts as one. Other
-  failures double the window's wait up to 60 seconds, also for a reader who has
+  failures double the reader's wait up to 60 seconds, also for a reader who has
   just come back to the end: only the ordinary rhythm is skipped on a return. Neither touches the
   attempt's record, so the engine's own failure count is unaffected. The rest is
   kept in memory: after a restart one request finds out again.
@@ -79,8 +115,8 @@ nothing it reads is stored.
   that was checked is the one that asks and the one removed from the answer.
 - **An unproven submitter is refused too.** A Claude attempt recorded before
   `login` existed, or submitted by a login that names no user, cannot show whose
-  session it is. The window says that there is no record of the sign-in, and the
-  link to the provider's own page stays.
+  session it is. The feed says that there is no record of the sign-in, and the
+  provider's page stays in the menu.
 - **Redaction precedes the line.** The transport removes its own token,
   organization and account ids, then the shared redactors run over each string.
   A field named like a secret, or like an account or organization id, loses its
@@ -97,5 +133,6 @@ nothing it reads is stored.
 
 ## Not shown
 
-Pictures, the steps of subagents, and text while it is being written. The window
-cannot be docked in the board, is not searched, and sends nothing to the agent.
+Pictures, the steps of subagents, and text while it is being written. The
+conversation is not searched and sends nothing to the agent. A cloud agent has
+no tile on a card outside its stage.

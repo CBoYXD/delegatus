@@ -126,7 +126,6 @@ const MANDATE = [
 const ECHO = `You are the Orchestrator. Drive work through the production Viewer MCP tools.\n\n${MANDATE}\n\n## Handoff\nSupersedes the predecessor seat.`;
 
 export type ConversationWindowCase =
-  | "cloud-conversation"
   | "operator-delivery"
   | "dictation-status"
   | "document-links"
@@ -2731,39 +2730,6 @@ if (root && requested === "memory-cap") {
       ? <div data-memory-surface="placeholder" className="mx-auto h-[350px] max-w-2xl"><StagePlaceholderPane slot={slot} interactive={false} /></div>
       : <div data-memory-surface="screen" className="mx-auto max-w-2xl"><PipelineBlock summary={summary} density="screen" nowMs={ADMITTED_AT} /></div>}
   </main>);
-}
-/* A stage in the cloud, with the controls that open its conversation: the
-   Stages window on the desktop, and the lane's own screen on the phone, whole,
-   with its bar and shell. The driver answers the transcript route; everything
-   drawn is the production tree. */
-else if (root && requested === "cloud-conversation") {
-  const runtime = params.get("runtime") === "codex-cloud" ? "codex-cloud" : "claude-cloud";
-  const state = (params.get("state") ?? "running") as PipelineStageAttempt["state"];
-  const role = { roleId: "builder", engine: runtime === "claude-cloud" ? "claude" : "codex", model: runtime === "claude-cloud" ? "claude-opus-5-5" : "gpt-6.1-sol", effort: "high", access: "read-write", promptScaffold: null };
-  const stage = { id: "build", kind: "run", runtime, next: null, prompt: "Build the export", role: { roleId: "builder" }, effectiveRole: role };
-  const attempt = { n: 1, state, verdict: null, effectiveRole: role, definition: { runtime }, conversationId: null, agentPath: null, startedAt: new Date(ADMITTED_AT).toISOString(), completedAt: null,
-    cloud: { phase: state === "running" ? "polling" : state === "failed" ? "failed" : "completed", error: state === "failed" ? "Codex Cloud turn failed" : undefined,
-      taskId: "session_fixture", taskUrl: "https://example.com/cloud/session_fixture", thread: { threadId: "session_fixture", turnId: "turn_fixture" } } };
-  const pipeline = { id: params.get("pipeline"), task: "Export finished lanes", project: "demo", repoDir: "/repo", worktreeDir: "/repo-lane", branch: "pipeline/export", baseBranch: "main", baseRef: "a".repeat(40), lastPassedCommit: "a".repeat(40),
-    state: state === "running" ? "running" : state === "passed" ? "completed" : "needs_decision", pausedState: null, stateDetail: null, stages: [stage],
-    runs: [{ stageId: "build", attempts: [attempt] }], cursor: state === "passed" ? null : { stageId: "build", state, input: null, activatedBy: null },
-    srcPath: null, srcConversationId: null, taskIds: [], createdAt: new Date(ADMITTED_AT).toISOString(), closedAt: null } as unknown as Pipeline;
-  const summary = summarizePipeline(pipeline);
-  const noop = () => {};
-  function CloudConversationFixture() {
-    const mobile = useIsMobile();
-    if (mobile) return <main className="h-dvh min-h-0 min-w-0 bg-canvas text-primary"><MobilePipelineScreen pipeline={pipeline} files={[]} now={ADMITTED_AT / 1000} onOpenConversation={noop} /></main>;
-    return <main className="kb min-h-dvh w-full overflow-y-auto bg-canvas p-3 text-primary">
-      <div className="fixed inset-0"><StagesSheet
-        title={pipeline.task} summary={summary}
-        panes={[{ stage: pipeline.stages[0]!, attempts: pipeline.runs[0]!.attempts, shown: pipeline.runs[0]!.attempts[0]!, file: null, readerKey: null }]}
-        flowsById={new Map()} selected="build" onSelect={noop} nowMs={ADMITTED_AT} windowReader={null} placement={new ReaderPlacement()}
-        drafts={new StageDrafts(() => ADMITTED_AT)} ports={{ read: async () => ({ pipeline, stageDigests: {}, revision: "fixture" }), patch: async () => ({ ok: true, pipeline }), refresh: noop }} onChooseAttempt={noop}
-        onStageMenu={noop} onAnswer={noop} onOpenRecorded={noop} onLeaveWindow={noop} onClose={noop}
-      /></div>
-    </main>;
-  }
-  createRoot(root).render(<CloudConversationFixture />);
 }
 else if (root && requested === "dictation-status") createRoot(root).render(<DictationStatusFixture />);
 else if (root && requested === "member-accounts") mountMemberAccounts(root);

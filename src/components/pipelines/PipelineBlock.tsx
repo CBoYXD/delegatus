@@ -36,10 +36,8 @@ import {
   type StageNavTarget,
   attemptStateLabel,
   stageAgentRowModel,
-  stageCloudConversation,
-  stageCloudTaskUrl,
+  attemptConversation,
 } from "./pipelineModel";
-import { CloudStageConversation } from "./CloudStageConversation";
 import {
   blockAgeSeconds, cardChain, chainSteps, cardChainLevels, laneMergeWord, pendingCheckNames, mergeNeedsYou, mergeReasonText, parkedStage, pipelineAnswers, pipelineEnded, pipelineMovedAtMs, pipelineNeedsYou, pipelineReason, reviewStopFindings, reviewStopReason, sameTitle, screenCurrentStageId, STAGE_MARK, stageFindings,
   type ChainItem, type PipelineAnswers, type PipelineBlockDensity, type ReviewStop,
@@ -145,7 +143,7 @@ function StagePill({ pipeline, chip, name, suffix, interactive, selected, onOpen
   const { t } = useLocale();
   const state = graphStateWord(t, chip.state);
   const attempt = latestAttempt(pipeline, chip.stage.id);
-  const conversation = Boolean(attempt?.agentPath || attempt?.conversationId);
+  const conversation = Boolean(attemptConversation(pipeline, chip.stage.id, attempt));
   const openable = interactive && Boolean(onOpen) && (conversation || (!onCard && stageDraftable(pipeline, chip.stage.id)));
   const who = whoRuns(t, pipeline, chip.stage);
   const rework = chip.rework ? t("kanban.graph.workingAgain") : null;
@@ -942,9 +940,6 @@ function ScreenBlock(props: PipelineBlockProps & {
   const { pipeline } = summary;
   const links = useWorkLinks().of({ kind: "pipeline", id: pipeline.id });
   const [passedOpen, setPassedOpen] = useState(false);
-  /* The attempt whose cloud conversation is open over this screen; a newer attempt does not replace it. */
-  const [cloudOpen, setCloudOpen] = useState<{ stageId: string; attempt: number } | null>(null);
-  const openedCloud = cloudOpen ? stageCloudConversation(pipeline, cloudOpen.stageId, cloudOpen.attempt) : null;
   const chips = summary.chips;
   const ended = pipelineEnded(pipeline);
   const needs = pipelineNeedsYou(pipeline);
@@ -969,7 +964,7 @@ function ScreenBlock(props: PipelineBlockProps & {
   const conversationOf = (stage: PipelineStage): StageConversation => {
     if (props.stageConversation) return props.stageConversation(stage);
     const attempt = latestAttempt(pipeline, stage.id);
-    return { openable: Boolean(attempt?.agentPath || attempt?.conversationId) || stageDraftable(pipeline, stage.id), latest: null };
+    return { openable: Boolean(attemptConversation(pipeline, stage.id, attempt)) || stageDraftable(pipeline, stage.id), latest: null };
   };
 
   /* The fail edges this stage stands in, in the loop words: the work it runs
@@ -1019,9 +1014,6 @@ function ScreenBlock(props: PipelineBlockProps & {
     const { stage } = chip;
     const isCurrent = stage.id === currentId;
     const agent = stageAgentRowModel(pipeline, stage.id);
-    const cloudUrl = stageCloudTaskUrl(pipeline, stage.id);
-    /* A lane another machine runs has no record here to read by. */
-    const cloudConversation = props.managedOn ? null : stageCloudConversation(pipeline, stage.id);
     const conversation = conversationOf(stage);
     const openable = Boolean(props.onOpenStage) && conversation.openable;
     const configurable = !conversation.openable && Boolean(props.onConfigureStage) && stageConfigurable(pipeline, stage.id);
@@ -1103,7 +1095,7 @@ function ScreenBlock(props: PipelineBlockProps & {
       >
         {control}
         <AgentMemoryCapNote cap={latestAttempt(pipeline, stage.id)?.memoryCap} />
-        {isCurrent || agent.target || cloudUrl || cloudConversation || agent.earlier.length ? (
+        {isCurrent || agent.target || agent.earlier.length ? (
           <div className="pb-stage-body">
             {agent.question && !(isCurrent && askedId === stage.id) ? <p className="pb-latest whitespace-pre-wrap" data-stage-question={stage.id}>{agent.question}</p> : null}
             {isCurrent && answers ? (
@@ -1124,18 +1116,6 @@ function ScreenBlock(props: PipelineBlockProps & {
                 <span>{t("pipelineStage.openAgent")}</span>
                 <ChevronRight />
               </button>
-            ) : null}
-            {cloudConversation ? (
-              <button type="button" className="pb-open-conv" data-open-cloud-conversation={stage.id} aria-label={t("pipelineStage.openCloudConversationAria", { stage: name })} onClick={() => setCloudOpen({ stageId: stage.id, attempt: cloudConversation.attempt })}>
-                <span>{t("kanban.past.open")}</span>
-                <ChevronRight />
-              </button>
-            ) : null}
-            {cloudUrl ? (
-              <a className="pb-open-conv" data-open-cloud={stage.id} href={cloudUrl} target="_blank" rel="noopener noreferrer" aria-label={t("pipelineStage.openCloudTaskAria", { stage: name })}>
-                <span>{t("pipelineStage.openCloudTask")}</span>
-                <ChevronRight />
-              </a>
             ) : null}
             {agent.earlier.length && props.onOpenAttempt ? (
               <details data-stage-attempts={stage.id}>
@@ -1227,7 +1207,6 @@ function ScreenBlock(props: PipelineBlockProps & {
         ) : null}
         {chips.map((chip, index) => (folded.has(chip.stage.id) ? null : row(chip, index)))}
       </ol>
-      {openedCloud ? <CloudStageConversation conversation={openedCloud} stageName={names.get(openedCloud.stageId) ?? openedCloud.stageId} onClose={() => setCloudOpen(null)} /> : null}
       {afterStages}
       {summary.loops.length ? (
         <ul className="pb-loops">

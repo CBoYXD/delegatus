@@ -11,7 +11,7 @@ import {
 
 import type { LogTailState } from "./useLogTail";
 
-/** The cloud stage attempt a window reads. */
+/** The cloud stage attempt a conversation reads. */
 export interface CloudTailSource {
   pipelineId: string;
   stageId: string;
@@ -36,12 +36,16 @@ export interface CloudTailState extends LogTailState {
   late: Late | null;
   /** Why a page further back did not come, and when it may be asked for again. */
   olderLate: Late | null;
-  /** A refusal that ends the reading for as long as the window stays open. */
+  /** A refusal that ends the reading for as long as the conversation stays open. */
   refused: CloudTranscriptRefusalCode | null;
   /** When the provider last answered (epoch ms). */
   readAt: number | null;
   /** The provider listed something besides the stage's own input. */
   hasSteps: boolean;
+  /** When the newest step read happened (epoch ms); null while none is known. */
+  lastStepAt: number | null;
+  /** Looks again at whether the conversation is on screen: off it, the read in flight is dropped. */
+  look: () => void;
 }
 
 /** Pages a scroll back may read while they hold nothing to draw. */
@@ -49,6 +53,9 @@ const OLDER_EMPTY_PAGES = 4;
 /** A full window that follows the end lets this much more go than it must, so it is not cut on every read. */
 const TRIM_TO = 0.8;
 const LONGEST_TIMER_MS = 2 ** 31 - 1;
+/** How often a conversation that is off screen is looked at again, when nothing said it came back. */
+const OFF_SCREEN_LOOK_MS = 1_000;
+const ALWAYS_ON_SCREEN = () => true;
 
 const isOpen = (step: CloudTailStep): boolean => step.kind !== "gap" && step.open === true;
 const lineCount = (step: CloudTailStep): number => (step.kind === "gap" ? 1 : step.lines.length);
@@ -153,6 +160,22 @@ function retained(held: HeldSteps, following: boolean, keep = 0): HeldSteps {
   return next;
 }
 
+/** The newest time a step's lines carry: when it ended where the provider says, else when it happened. */
+export function lastStepTime(steps: readonly CloudTailStep[]): number | null {
+  for (let index = steps.length - 1; index >= 0; index -= 1) {
+    const step = steps[index]!;
+    if (step.kind === "gap") continue;
+    for (let line = step.lines.length - 1; line >= 0; line -= 1) {
+      let row: { timestamp?: unknown; payload?: { completed_at_ms?: unknown } };
+      try { row = JSON.parse(step.lines[line]!) as typeof row; } catch { continue; }
+      const ended = row.payload?.completed_at_ms;
+      const at = typeof ended === "number" ? ended : typeof row.timestamp === "string" ? Date.parse(row.timestamp) : NaN;
+      if (Number.isFinite(at)) return at;
+    }
+  }
+  return null;
+}
+
 /** A marker in the feed's own format, drawn as a system row in the reader's language. */
 export function gapLine(runtime: CloudRuntime, locale: Locale, what: CloudGap = "missed"): string {
   const words = translate(locale, `cloudConversation.gap.${what}`);
@@ -218,12 +241,14 @@ const noRest = () => ({ account: 0, newest: 0, newestFailures: 0, older: 0, olde
 
 /**
  * A cloud stage's steps in the shape the feed reads a file tail in. It reads
- * while it is mounted and the page is visible, and at no other time: the newest
- * page on the provider's own rhythm, older pages when the reader scrolls back,
- * one last page once the stage has ended. `following` says whether the reader is
- * at the end, which decides what a full window lets go (`retained`).
+ * while its conversation is on screen and the page is visible, and at no other
+ * time: the newest page on the provider's own rhythm, older pages when the
+ * reader scrolls back, one last page once the stage has ended. `following` says
+ * whether the reader is at the end, which decides what a full window lets go
+ * (`retained`). `onScreen` is asked before every read: a reader that is mounted
+ * and hidden, parked or scrolled away reads nothing.
  */
-export function useCloudTail(source: CloudTailSource, following = true): CloudTailState {
+export function useCloudTail(source: CloudTailSource, following = true, onScreen: () => boolean = ALWAYS_ON_SCREEN): CloudTailState {
   const { locale } = useLocale();
   const { pipelineId, stageId, attempt, runtime } = source;
   const key = JSON.stringify([pipelineId, stageId, attempt, runtime]);
@@ -237,6 +262,9 @@ export function useCloudTail(source: CloudTailSource, following = true): CloudTa
   const rest = useRef(noRest());
   const fit = useRef<PageFit>({ steps: TRANSCRIPT_OPEN_STEPS });
   const followingRef = useRef(following);
+  const shown = useRef(onScreen);
+  useEffect(() => { shown.current = onScreen; }, [onScreen]);
+  const reading = useRef<AbortController | null>(null);
   /** Looks again at whether, and when, the newest steps are due. */
   const wake = useRef<() => void>(() => undefined);
 
@@ -288,7 +316,6 @@ export function useCloudTail(source: CloudTailSource, following = true): CloudTa
     if (viewRef.current.key !== key) { viewRef.current = emptyView(key); rest.current = noRest(); fit.current = { steps: TRANSCRIPT_OPEN_STEPS }; }
     let closed = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
-    let reading: AbortController | null = null;
 
     const refresh = async (signal: AbortSignal) => {
       const { steps: held, detached, readAt } = viewRef.current;
@@ -334,14 +361,19 @@ export function useCloudTail(source: CloudTailSource, following = true): CloudTa
       if (timer) clearTimeout(timer);
       timer = null;
       const { live, refused, detached } = viewRef.current;
-      if (closed || paused || reading || refused || (detached ? !followingRef.current : live === false) || document.visibilityState === "hidden") return;
+      if (closed || paused || reading.current || refused || (detached ? !followingRef.current : live === false) || document.visibilityState === "hidden") return;
+      if (!shown.current()) {
+        timer = setTimeout(() => { timer = null; schedule(); }, OFF_SCREEN_LOOK_MS);
+        return;
+      }
       // A return to the end does not wait for the rhythm; a failure's wait holds for it as for any other read.
       const due = Math.max(rest.current.account, detached && !rest.current.newestFailures ? 0 : rest.current.newest);
       timer = setTimeout(() => { timer = null; void tick(); }, Math.min(LONGEST_TIMER_MS, Math.max(0, due - Date.now())));
     };
     const tick = async () => {
+      if (!shown.current()) return schedule();
       const controller = new AbortController(), started = Date.now();
-      reading = controller;
+      reading.current = controller;
       try {
         await refresh(controller.signal);
         rest.current.newestFailures = 0;
@@ -350,13 +382,13 @@ export function useCloudTail(source: CloudTailSource, following = true): CloudTa
       } catch (error) {
         failed(error, controller.signal, "newest", everyMs);
       } finally {
-        if (reading === controller) reading = null;
+        if (reading.current === controller) reading.current = null;
         schedule();
       }
     };
     const visibility = () => {
       if (document.visibilityState === "hidden") {
-        reading?.abort();
+        reading.current?.abort();
         cancelOlder();
         if (timer) clearTimeout(timer);
         timer = null;
@@ -371,14 +403,15 @@ export function useCloudTail(source: CloudTailSource, following = true): CloudTa
       if (timer) clearTimeout(timer);
       if (olderTimer.current) clearTimeout(olderTimer.current);
       olderTimer.current = null;
-      reading?.abort();
+      reading.current?.abort();
+      reading.current = null;
       cancelOlder();
     };
   }, [key, pipelineId, stageId, attempt, runtime, paused, update, failed, cancelOlder]);
 
   const loadOlder = useCallback(async (): Promise<number> => {
     const opened = viewRef.current;
-    if (olderBusy.current || opened.key !== key || opened.before === null || opened.refused || document.visibilityState === "hidden"
+    if (olderBusy.current || opened.key !== key || opened.before === null || opened.refused || document.visibilityState === "hidden" || !shown.current()
       || Date.now() < Math.max(rest.current.account, rest.current.older)
       // At the end, a full window would let these very steps go again.
       || followingRef.current && (opened.steps.length + TRANSCRIPT_OPEN_STEPS > TRANSCRIPT_RETAINED.steps || weightOf(opened.steps) + TRANSCRIPT_PAGE_CHARS > TRANSCRIPT_RETAINED.chars)) return 0;
@@ -425,13 +458,21 @@ export function useCloudTail(source: CloudTailSource, following = true): CloudTa
 
   const lines = useMemo(() => view.steps.flatMap((step) => (step.kind === "gap" ? [gapLine(runtime, locale, step.what)] : step.large ? [gapLine(runtime, locale, "large")] : step.lines)), [view.steps, runtime, locale]);
   const tickTime = useMemo(() => (view.changedAt === null ? null : new Date(view.changedAt)), [view.changedAt]);
+  const lastStepAt = useMemo(() => lastStepTime(view.steps), [view.steps]);
+  const look = useCallback(() => {
+    if (!shown.current()) {
+      reading.current?.abort();
+      cancelOlder();
+    }
+    wake.current();
+  }, [cancelOlder]);
   const clear = useCallback(() => {}, []);
   return {
     lines,
     linesStart: view.start,
     size: lines.length,
     loading: view.loading,
-    // A code, never drawn: the window's notice gives the reason in words.
+    // A code, never drawn: the feed's notice gives the reason in words.
     error: view.refused ?? (view.late && !view.steps.length ? view.late.reason : null),
     tickTime,
     paused,
@@ -447,5 +488,7 @@ export function useCloudTail(source: CloudTailSource, following = true): CloudTa
     refused: view.refused,
     readAt: view.readAt,
     hasSteps: view.steps.some((step) => step.kind === "step" && step.lines.length > 0),
+    lastStepAt,
+    look,
   };
 }

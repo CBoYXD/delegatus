@@ -400,6 +400,21 @@ interface Props {
   /** The supplied lines are only as of an earlier read, and what came after is
       not known: the feed then says nothing about what happens now. */
   stale?: boolean;
+  /** Why supplied lines are late, refused or silent: one line of the feed, at
+      its end, or at its start when it is about the earlier ones. */
+  notice?: FeedNotice | null;
+}
+
+export interface FeedNotice { kind: string; words: string; at: "start" | "end" }
+
+/* One polite line: a reader hears that steps are late once, not on every try.
+   The live region stands whether or not it has anything to say. */
+function SuppliedNotice({ notice, at }: { notice: FeedNotice | null; at: FeedNotice["at"] }) {
+  return (
+    <div role="status" aria-live="polite">
+      {notice?.at === at ? <div data-feed-notice={notice.kind}><FeedItem item={{ kind: "note", text: notice.words }} /></div> : null}
+    </div>
+  );
 }
 
 /* The band at the feed's foot that fades out while the way back floats over
@@ -407,7 +422,7 @@ interface Props {
 export const JUMP_FADE_PX = 44;
 const JUMP_FADE = `linear-gradient(to bottom, #000 calc(100% - ${JUMP_FADE_PX}px), transparent)`;
 
-export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, setFollow, compact = false, readOnly = false, sendBlockedReason = null, onLaunchRetry, deputies: deputiesProp, stepsMount = null, tail: suppliedTail, stale = false }: Props) {
+export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, setFollow, compact = false, readOnly = false, sendBlockedReason = null, onLaunchRetry, deputies: deputiesProp, stepsMount = null, tail: suppliedTail, stale = false, notice = null }: Props) {
   /* Mobile v2 §3.4, §6: on the phone the transcript ends at the composer. The
      live-tail pill and the turn status bar below it are both gone — following
      is the feed's default and needs no pill, and elapsed time lives in the
@@ -2127,10 +2142,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
                 )}
               </button>
             ) : null}
-            {/* Supplied lines can be a page that draws nothing with drawn steps
-                before it; with no row there is nothing to scroll either, so the
-                button is the only way back. */}
-            {!compact && canRevealOlder && (feed.items.length || suppliedTail) ? (
+            {!compact && canRevealOlder && feed.items.length ? (
               <button
                 className="mb-3 flex w-full items-center justify-center gap-1.5 rounded-control border border-dashed border-border bg-sunken px-3 py-1.5 text-ui font-semibold text-muted [@media(pointer:coarse)]:min-h-11 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
                 disabled={tail.loadingOlder}
@@ -2140,13 +2152,14 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
                   ? t("common.loading")
                   : hiddenLocal
                     ? t("feed.showEarlierHidden", { count: hiddenLocal })
-                    : t(suppliedTail ? "feed.showEarlier" : "feed.loadEarlier")}
+                    : t("feed.loadEarlier")}
               </button>
             ) : null}
             {!compact && !canRevealOlder && feed.items.length ? (
               <div className="mb-3 text-center text-[11px] text-muted">{t("feed.startOfConvo")}</div>
             ) : null}
             {compact ? null : <TaskHeader file={file} />}
+            {suppliedTail ? <SuppliedNotice notice={notice} at="start" /> : null}
             {/* ONE list: the transcript's rows and the operator's own submitted
                 rows are siblings in the same parent, reconciled by one set of
                 keys. That is what lets a message the operator sent keep its DOM
@@ -2292,7 +2305,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
                  instead of the word «Loading…». A tail read before paints at
                  once from `logTailStore` and never reaches this branch. */
               <FeedSkeleton className="min-h-[40vh]" />
-            ) : suppliedTail && tail.error ? null : (
+            ) : suppliedTail && (tail.error || notice) ? null : (
               /* Above: whoever supplies the lines says why there are none, once, in its own words. */
               <div className="mt-[14vh] text-center text-muted">
                 {tail.loading
@@ -2316,6 +2329,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
                 ) : null}
               </div>
             )}
+            {suppliedTail ? <SuppliedNotice notice={notice} at="end" /> : null}
             {/* Held while a compact feed loads: the card sits under the rows, so
                 it would be drawn below the skeleton and step up to the
                 transcript's end when the read lands. It arrives with the rows,

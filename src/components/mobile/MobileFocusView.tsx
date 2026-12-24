@@ -1,7 +1,7 @@
 "use client";
 
 import { GLOBAL_RUNTIME_GATES } from "@/hooks/runtimeSubscriptions";
-import { ScrollText } from "lucide-react";
+import { Cloud, ScrollText } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { taskRelationsByPath } from "@/components/tasks/taskRelations";
@@ -23,6 +23,7 @@ import { firstLineTitle } from "@/lib/tasks/helpers";
 import type { FileEntry } from "@/lib/types";
 
 import { BranchPane } from "@/components/BranchPane";
+import { useCloudRead } from "@/hooks/cloudReadStatus";
 import { DraftAgentPane } from "@/components/DraftAgentPane";
 import { dropLegacyWorkflowDrafts } from "@/components/workflows/workflowModel";
 import { RoundDeck } from "@/components/flows/RoundDeck";
@@ -338,13 +339,15 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
   /* Presence: the phone reports the pinned pane as the sole visible transcript
      (a deck/draft carries no transcript path, so focus is null there). */
   useEffect(() => {
-    const focusedPath = activeFile ? activeFile.path : null;
+    /* Presence names transcripts of this machine; a cloud conversation is none. */
+    const shownPath = activeFile && !activeFile.cloudAttempt ? activeFile.path : null;
+    const focusedPath = shownPath;
     const boardOrder = layout.nodes.map((node) => node.file.path);
     viewBus.reportSlice({
       mode: "mobile-focus",
       focusedPath,
       selectedPaths: selectionInOrder(boardOrder, board.selection, { includeUnordered: true }),
-      visiblePaths: activeFile ? [activeFile.path] : [],
+      visiblePaths: shownPath ? [shownPath] : [],
       camera: null,
     });
   }, [activeFile, layout, board.selection]);
@@ -963,14 +966,15 @@ function ChatIdentity({ file, working = false }: { file: FileEntry; working?: bo
  */
 function ChatAccountTag({ file }: { file: FileEntry }) {
   const { t } = useLocale();
-  const account = file.spawn?.accountId ?? accountIdFromPath(file.path);
+  const account = file.cloudAttempt ? file.cloudAttempt.accountId : file.spawn?.accountId ?? accountIdFromPath(file.path);
   /* #1846: a pick waiting for the next message is named here too, in the frame the sheet names it, so
      the conversation says where the next message goes with the sheet closed. */
   const runtime = useRuntimeSessionForConversation(file.conversationId, file.path);
-  const { next } = useIntendedAccount(conversationIdentity(file), account, runtime?.session.pendingReconfigure?.accountId);
+  const { next } = useIntendedAccount(conversationIdentity(file), account ?? "default", runtime?.session.pendingReconfigure?.accountId);
   /* Named by label, as the sheet's rows and the board name the same account. */
   const nameOf = useAccountName(file.engine === "codex" ? "codex" : "claude");
-  const moving = next !== account;
+  if (!account) return null;
+  const moving = next !== account && !file.cloudAttempt;
   if (!moving) {
     return (
       <span data-mobile2-chat-account className="max-w-[45%] shrink-0 truncate text-label font-medium leading-tight text-muted" title={nameOf(account)}>
@@ -1016,7 +1020,11 @@ export function ChatBarTitle({ file, offline, stage, bump, renamed = null, taskC
   /** The seat is hosted and idle with no form open: its finished turn reads «waiting», quietly. */
   seatWaiting?: boolean }) {
   const { t } = useLocale();
-  const bits = chatStateBits(t, file, { offline, decisionWaiting, seatWaiting });
+  /* A cloud attempt's last step is known to its read; while that read is late nothing on the bar pulses. */
+  const cloud = file.cloudAttempt ?? null;
+  const read = useCloudRead(cloud ? file.path : null);
+  const bits = chatStateBits(t, cloud && read?.lastStepAt ? { ...file, mtime: read.lastStepAt / 1000 } : file, { offline, decisionWaiting, seatWaiting });
+  const working = bits.key === "working" && !read?.stale;
   /* While the server is being reconnected (#2071 D7) the quiet reconnecting
      line takes the meta line's place: the state it would show is the state
      from before the outage. */
@@ -1041,11 +1049,11 @@ export function ChatBarTitle({ file, offline, stage, bump, renamed = null, taskC
       ) : (
       <span className={BAR_META_ROW}>
         <span className={BAR_META_LINE}>
-          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${CHAT_TONE_DOT[bits.tone]} ${bits.key === "working" ? "animate-pulse motion-reduce:animate-none" : ""}`} aria-hidden />
+          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${CHAT_TONE_DOT[bits.tone]} ${working ? "animate-pulse motion-reduce:animate-none" : ""}`} aria-hidden />
           <span data-mobile2-chat-state title={bits.phrase} className={`${BAR_META_STATE} ${CHAT_TONE_TEXT[bits.tone]}`}>{bits.phrase}</span>
           {offline ? null : (
             <>
-              <ChatIdentity file={file} working={bits.key === "working"} />
+              <ChatIdentity file={file} working={working} />
               {stage?.current ? (
                 <span className="flex shrink-0 items-center gap-1">
                   <span aria-hidden className="text-muted">·</span>
@@ -1068,6 +1076,17 @@ export function ChatBarTitle({ file, offline, stage, bump, renamed = null, taskC
         ) : null}
       </span>
       )}
+      {/* The one thing a cloud agent wears that a local one does not. Its own
+          line: the meta line has no room for one more cell, and a label there
+          would push the model or the stage off it. */}
+      {cloud ? (
+        <span className="flex min-w-0 items-center gap-1 text-label font-medium leading-tight text-secondary">
+          <span className="flex min-w-0 items-center gap-1" data-cloud-label="">
+            <Cloud className="h-3 w-3 shrink-0" aria-hidden />
+            <span className="truncate">{t("kanban.identity.inCloud")}</span>
+          </span>
+        </span>
+      ) : null}
     </span>
   );
 }

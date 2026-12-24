@@ -32,6 +32,29 @@ export function isCloudRuntime(value: unknown): value is CloudRuntime { return v
 /** The provider's name in every operator-visible message. */
 export function cloudLabel(runtime: CloudRuntime): string { return runtime === "claude-cloud" ? "Claude Cloud" : "Codex Cloud"; }
 export function cloudEngine(runtime: CloudRuntime): "claude" | "codex" { return runtime === "claude-cloud" ? "claude" : "codex"; }
+/** How a cloud attempt's conversation is named where a local one names its
+ * transcript file: the reader, the open agents, the Stages window and the
+ * phone's screen all address it by this. No file stands behind it. */
+export function cloudConversationPath(pipelineId: string, stageId: string, attempt: number): string { return `cloud:${pipelineId}:${stageId}:${attempt}`; }
+export function isCloudConversationPath(path: string | null | undefined): boolean { return path?.startsWith("cloud:") === true; }
+/** The attempt a conversation of the cloud stands for, as the board names it. */
+export type CloudAttemptRef = {
+  pipelineId: string;
+  stageId: string;
+  /** The engine's own number of the attempt, which the read names. */
+  attempt: number;
+  runtime: CloudRuntime;
+  /** The account that submitted the task, when the record names one. */
+  accountId: string | null;
+  /** The provider's own page of the task. */
+  taskUrl: string | null;
+};
+/** Whether the provider may still add steps to a cloud attempt, by the engine's own last observation. */
+export function cloudTurnRunning(pipeline: { closedAt?: string | null }, attempt: Pick<PipelineStageAttempt, "historical" | "completedAt" | "cloud">): boolean {
+  const { cloud } = attempt;
+  return cloud?.phase === "polling" && !pipeline.closedAt && !attempt.historical && !attempt.completedAt
+    && !cloud.save?.completed && (cloud.observed?.state ?? "pending") === "pending";
+}
 /** Shared result projection, including durable records written before fallback was refused. */
 export function stageExecution(stage: Pick<PipelineStage, "runtime">, attempt: PipelineStageAttempt | null | undefined) {
   const requestedRuntime = attempt?.definition ? attempt.definition.runtime ?? "local"

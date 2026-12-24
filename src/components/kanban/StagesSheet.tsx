@@ -14,8 +14,9 @@ import { useLocale } from "@/lib/i18n";
 import type { Pipeline, PipelineAttemptState, PipelineStage, PipelineStageAttempt } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
 import { roleNameById } from "@/components/builderCopy";
-import { CloudStageConversation } from "@/components/pipelines/CloudStageConversation";
-import { stageAgentRowModel, stageCloudConversation, stageCloudTaskUrl, type StageChipState } from "@/components/pipelines/pipelineModel";
+import { attemptConversation, stageAgentRowModel, type StageChipState } from "@/components/pipelines/pipelineModel";
+import { useStaleCloudPaths } from "@/hooks/cloudReadStatus";
+import { cloudConversationPath } from "@/lib/pipelines/cloudStage";
 
 import type { KanbanPipeline } from "./kanbanModel";
 import { ChevronRight, CloseGlyph, MoreGlyph, svgProps } from "./kanbanGlyphs";
@@ -513,15 +514,11 @@ function StagePane(props: Parameters<typeof StagesSheet>[0] & {
   const view = views.get(stage.id);
   const latest = attempts.at(-1) ?? null;
   const agent = stageAgentRowModel(pipeline, stage.id);
-  /* Both cloud controls belong to the attempt the pane shows. */
-  const cloudUrl = shown ? stageCloudTaskUrl(pipeline, stage.id, shown.n) : null;
-  const cloudConversation = shown ? stageCloudConversation(pipeline, stage.id, shown.n) : null;
-  /* The attempt whose cloud conversation is open; it stays open when the pane moves to another attempt. */
-  const [cloudOpen, setCloudOpen] = useState<number | null>(null);
-  const openedCloud = cloudOpen === null ? null : stageCloudConversation(pipeline, stage.id, cloudOpen);
   const state: StageChipState = shown && shown !== latest ? chipState(shown.state) : view?.state ?? "pending";
-  /* An earlier attempt the pane shows is history: its glyph holds still. */
-  const motion = shown && shown !== latest ? "still" : view?.motion;
+  /* An earlier attempt the pane shows is history: its glyph holds still. So does one whose cloud reads are late. */
+  const staleCloud = useStaleCloudPaths();
+  const late = staleCloud.has(cloudConversationPath(pipeline.id, stage.id, shown?.n ?? 0));
+  const motion = (shown && shown !== latest) || late ? "still" : view?.motion;
   /* A stage that never ran says why it is not waiting: it runs only if another fails, or it is off the chain. */
   const word = note.word && !shown ? t(`kanban.stages.tab.${note.word}`) : graphStateWord(t, state);
   const roleId = stageRoleId(stage);
@@ -571,7 +568,11 @@ function StagePane(props: Parameters<typeof StagesSheet>[0] & {
     facts.onFail && !ruleLine ? t("kanban.stages.onFail", { stage: nameOf(facts.onFail.to), fired: facts.onFail.fired, max: facts.onFail.max }) : null,
   ].filter(Boolean).join(" · ");
   const rounds = stage.kind === "review-loop" ? roundsOf(shown, props.flowsById) : [];
-  const recorded = shown && (shown.agentPath || shown.conversationId) ? { path: shown.agentPath, conversationId: shown.conversationId } : null;
+  /* The shown attempt's conversation: a transcript here, or the cloud one. */
+  const target = attemptConversation(pipeline, stage.id, shown);
+  const recorded = target ? { path: target.agentPath, conversationId: target.conversationId } : null;
+  /* A cloud attempt takes no answer here, so no hint points at a composer. */
+  const cloudShown = Boolean(target && !shown?.conversationId && !shown?.agentPath);
 
   /* A pipeline that ended before this stage launched leaves at most an attempt
      that never ran: the pane still shows the first message it never sent. */
@@ -622,10 +623,6 @@ function StagePane(props: Parameters<typeof StagesSheet>[0] & {
         <button type="button" className="btn quiet" onClick={() => props.onOpenRecorded(recorded)}>{t("kanban.past.open")}</button>
       </div>
     );
-  } else if (cloudConversation) {
-    /* The conversation exists on the provider's machine and the control above
-       opens it: one line says so, and no empty box stands for it. */
-    body = <p className="pane-note" data-pane-cloud={stage.id}>{t("kanban.stages.inCloud")}</p>;
   } else {
     /* With no conversation to show, a setup the attempt ran has the pane's
        room, and the note under it is one line. */
@@ -658,7 +655,8 @@ function StagePane(props: Parameters<typeof StagesSheet>[0] & {
       </div>
       {/* A stage that never ran says when it starts once, in its draft. */}
       {neverRan ? null : <div className="pane-sub">{bits}</div>}
-      {!neverRan && shownPlace ? <StagePlaceLine place={shownPlace} /> : null}
+      {/* A cloud conversation in the pane says where it runs in its own header: once is enough. */}
+      {!neverRan && shownPlace && !(cloudShown && pane.readerKey && props.windowReader !== pane.readerKey) ? <StagePlaceLine place={shownPlace} /> : null}
       {/* A question the form answers stands in the form, under its status line. */}
       {agent.question && !answeredHere ? <p className="m-0 max-h-40 shrink-0 overflow-y-auto whitespace-pre-wrap break-words text-ui text-primary" tabIndex={0} data-stage-question={stage.id}>{agent.question}</p> : null}
       {stopped ? (
@@ -668,7 +666,7 @@ function StagePane(props: Parameters<typeof StagesSheet>[0] & {
             {stopWhy ? <p className="stage-report" data-lane-stop={laneStop?.kind}>{stopWhy}</p> : null}
             <AnswerReport pipeline={pipeline} answers={stopped} names={names} nameOf={(entry) => nameOf(entry.id)} reason={!stopWhy} questionShown={Boolean(agent.question) && !answeredHere} ports={props.ports} />
             {/* One primary action. A settled question is answered in the form above (#5088); a question the engine has not settled points to the conversation's composer, below; any other stop is retried from here. Skip stays in the ⋯. */}
-            {stopped.kind === "decision" && agent.question && !answeredHere ? <p className="pane-note" data-answer-hint={stage.id} data-answer-kind="question">{t("kanban.stages.answerBelow")}</p> : null}
+            {stopped.kind === "decision" && agent.question && !answeredHere && !cloudShown ? <p className="pane-note" data-answer-hint={stage.id} data-answer-kind="question">{t("kanban.stages.answerBelow")}</p> : null}
             {stopped.kind === "decision" && !agent.question && !answeredHere ? (
               <>
                 {primary ? (
@@ -683,13 +681,7 @@ function StagePane(props: Parameters<typeof StagesSheet>[0] & {
           </div>
         </div>
       ) : null}
-      {cloudConversation ? (
-        <button type="button" className="btn quiet" data-open-cloud-conversation={stage.id} aria-label={t("pipelineStage.openCloudConversationAria", { stage: name })} onClick={() => setCloudOpen(cloudConversation.attempt)}>{t("kanban.past.open")}</button>
-      ) : null}
-      {openedCloud ? <CloudStageConversation conversation={openedCloud} stageName={name} onClose={() => setCloudOpen(null)} /> : null}
-      {cloudUrl ? (
-        <a className="btn quiet" data-open-cloud={stage.id} href={cloudUrl} target="_blank" rel="noopener noreferrer" aria-label={t("pipelineStage.openCloudTaskAria", { stage: name })}>{t("pipelineStage.openCloudTask")}</a>
-      ) : agent.target ? (
+      {agent.target ? (
         <button type="button" className="btn quiet" data-open-conversation={stage.id} onClick={() => {
           props.onClose();
           props.onOpenRecorded({ path: agent.target!.agentPath, conversationId: agent.target!.conversationId });

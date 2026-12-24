@@ -1280,99 +1280,8 @@ test.each(["running", "passed", "failed", "needs_decision"] as const)("desktop s
   expect(reader!.closest('[data-stages-sheet]')).toBeNull();
 });
 
-test("a cloud stage's pane opens its stored cloud task through the conversation control's place, a local stage keeps its button", async () => {
-  const taskUrl = "https://example.com/cloud/tasks/task_abc123";
-  const cloudOf = (cloud: Record<string, unknown>) => {
-    const p = searchPipeline();
-    const run = p.runs.find((entry) => entry.stageId === "verify")!;
-    run.attempts = [{ ...run.attempts.at(-1)!, n: 1, conversationId: null, agentPath: null, definition: { runtime: "codex-cloud" }, cloud } as unknown as typeof run.attempts[number]];
-    return p;
-  };
-  const cleanup = () => {
-    for (const root of roots.splice(0)) flushSync(() => root.unmount());
-    document.body.replaceChildren();
-    localStorage.clear();
-  };
-  const openPane = async (p: Pipeline) => {
-    const { host } = mount(p);
-    await tick();
-    click(card(host).querySelector("[data-open-stages]"));
-    await tick();
-    return pane(host, "verify")!;
-  };
-  const withUrl = await openPane(cloudOf({ phase: "completed", taskId: "task_abc123", taskUrl }));
-  const link = withUrl.querySelector<HTMLAnchorElement>('[data-open-cloud="verify"]');
-  expect(link?.getAttribute("href")).toBe(taskUrl);
-  expect(link?.getAttribute("target")).toBe("_blank");
-  expect(link?.getAttribute("rel")).toBe("noopener noreferrer");
-  expect(link?.textContent).toBe("Open cloud task");
-  expect(withUrl.querySelector('[data-open-conversation="verify"]')).toBeNull();
-  cleanup();
-  const without = await openPane(cloudOf({ phase: "submitting", taskId: null, taskUrl: null, submissionUnresolved: true }));
-  expect(without.querySelector("[data-open-cloud]")).toBeNull();
-  expect(without.querySelector("[data-open-conversation]")).toBeNull();
-  cleanup();
-  const local = await openPane(searchPipeline());
-  expect(local.querySelector('[data-open-conversation="verify"]')?.textContent).toBe("Open agent");
-  expect(local.querySelector("[data-open-cloud]")).toBeNull();
-});
-
-test("the conversation of the cloud attempt the pane shows opens over the sheet, and Escape closes only it", async () => {
-  const p = searchPipeline();
-  const run = p.runs.find((entry) => entry.stageId === "verify")!;
-  const cloud = { phase: "completed", taskId: "cse_1", taskUrl: "https://claude.ai/code/session_1", thread: { threadId: "cse_1", turnId: "t" } };
-  run.attempts = [1, 2].map((n) => ({ ...run.attempts.at(-1)!, n, state: n === 1 ? "failed" : "passed", conversationId: null, agentPath: null, definition: { runtime: "claude-cloud" }, cloud })) as unknown as typeof run.attempts;
-  const { host } = mount(p);
-  await tick();
-  click(card(host).querySelector("[data-open-stages]"));
-  await tick();
-  const controls = () => [...pane(host, "verify")!.querySelectorAll<HTMLElement>("[data-open-cloud-conversation], [data-open-cloud]")];
-  expect(controls().map((control) => control.textContent)).toEqual(["Open conversation", "Open cloud task"]);
-  click(pane(host, "verify")!.querySelector('[data-attempt="1"]'));
-  await tick();
-  click(controls()[0]!);
-  await tick();
-  const window = document.querySelector<HTMLElement>("[data-cloud-conversation]")!;
-  expect(window.querySelector("[data-cloud-conversation-status]")!.textContent).toContain("attempt 1");
-  expect(host.contains(window)).toBe(false);
-  flushSync(() => { window.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as unknown as Event); });
-  await tick();
-  expect(document.querySelector("[data-cloud-conversation]")).toBeNull();
-  expect(sheet(host)).not.toBeNull();
-});
-
-const held = { phase: "polling", taskId: "cse_1", taskUrl: "https://claude.ai/code/session_1", thread: { threadId: "cse_1", turnId: "t" } };
-for (const lang of ["en", "uk"] as const) test.each([
-  ["a running Claude stage", "claude-cloud", "running", held, true],
-  ["a finished Codex stage", "codex-cloud", "passed", { ...held, taskUrl: null }, true],
-  ["a failed Claude stage", "claude-cloud", "failed", held, true],
-  // Nothing of these can be read: no session was bound, or nothing ran in the cloud.
-  ["a Codex stage with no session", "codex-cloud", "failed", { ...held, thread: undefined }, false],
-  ["a stage of this machine", "local", "failed", undefined, false],
-] as const)(`a pane says that no conversation was recorded only where none can be opened: %s (${lang})`, async (_name, runtime, state, cloud, opens) => {
-  setLocale(lang);
-  try {
-    const p = searchPipeline();
-    const run = p.runs.find((entry) => entry.stageId === "verify")!;
-    run.attempts = [{ ...run.attempts.at(-1)!, n: 1, state, conversationId: null, agentPath: null, definition: { runtime }, cloud }] as unknown as typeof run.attempts;
-    const { host } = mount(p);
-    await tick();
-    click(card(host).querySelector("[data-open-stages]"));
-    await tick();
-    const verify = pane(host, "verify")!;
-    expect(verify.querySelector("[data-open-cloud-conversation]") !== null).toBe(opens);
-    expect(verify.textContent!.includes(translate(lang, "kanban.graph.noConversationTitle"))).toBe(!opens);
-    expect(verify.textContent!.includes(translate(lang, "kanban.stages.inCloud"))).toBe(opens);
-  } finally { setLocale("en"); }
-});
-
-test("selected cloud attempt owns both links", async () => {
-  const p = searchPipeline();
-  const run = p.runs.find((entry) => entry.stageId === "verify")!;
-  const own = (n: number) => ({ phase: "completed", taskId: `cse_${n}`, taskUrl: `https://claude.ai/code/session_${n}`, thread: { threadId: `cse_${n}`, turnId: "t" } });
-  // Two cloud attempts, then one on this machine.
-  run.attempts = [1, 2, 3].map((n) => ({ ...run.attempts.at(-1)!, n, state: n === 3 ? "passed" : "failed", agentPath: null,
-    ...(n === 3 ? { conversationId: "conversation_local", definition: { runtime: "local" }, cloud: undefined } : { conversationId: null, definition: { runtime: "claude-cloud" }, cloud: own(n) }) })) as unknown as typeof run.attempts;
+/** The provider's read, scripted: which attempts were asked for, kept beside the board's other requests. */
+function cloudReads(): { asked: string[]; restore: () => void } {
   const asked: string[] = [], kept = globalThis.fetch;
   globalThis.fetch = (async (target: string | URL | Request, init?: RequestInit) => {
     const url = String(target instanceof Request ? target.url : target);
@@ -1380,32 +1289,64 @@ test("selected cloud attempt owns both links", async () => {
     asked.push(new URL(url, "http://localhost").searchParams.get("attempt")!);
     return Response.json({ steps: [], before: null, live: false });
   }) as typeof fetch;
+  return { asked, restore: () => { globalThis.fetch = kept; } };
+}
+const cloudStagePipeline = (runtime: string, attempts: Record<string, unknown>[]) => {
+  const p = searchPipeline();
+  const run = p.runs.find((entry) => entry.stageId === "verify")!;
+  run.attempts = attempts.map((over, index) => ({ ...run.attempts.at(-1)!, n: index + 1, conversationId: null, agentPath: null, definition: { runtime }, ...over })) as unknown as typeof run.attempts;
+  return p;
+};
+const openVerifyPane = async (p: Pipeline) => {
+  const { host } = mount(p);
+  await tick();
+  click(card(host).querySelector("[data-open-stages]"));
+  await tick();
+  return { host, verify: () => pane(host, "verify")! };
+};
+const cloudPath = (n: number) => `cloud:p-search:verify:${n}`;
+const held = { phase: "polling", taskId: "cse_1", taskUrl: "https://claude.ai/code/session_1", thread: { threadId: "cse_1", turnId: "t" } };
+
+for (const lang of ["en", "uk"] as const) test.each([
+  ["a running Claude stage", "claude-cloud", "running", held, true],
+  ["a finished Codex stage", "codex-cloud", "passed", { ...held, taskUrl: null }, true],
+  ["a failed Claude stage", "claude-cloud", "failed", held, true],
+  // A task with a page and no session opens too: the page stays reachable from its menu.
+  ["a Codex stage with no session", "codex-cloud", "failed", { ...held, thread: undefined }, true],
+  ["a task still being submitted", "codex-cloud", "running", { phase: "submitting", taskId: null, taskUrl: null, submissionUnresolved: true }, false],
+  ["a stage of this machine", "local", "failed", undefined, false],
+] as const)(`a pane holds the conversation of a cloud stage itself, under the local stage's control: %s (${lang})`, async (_name, runtime, state, cloud, opens) => {
+  setLocale(lang);
+  const reads = cloudReads();
   try {
-    const { host } = mount(p);
+    const { verify } = await openVerifyPane(cloudStagePipeline(runtime, [{ state, cloud }]));
     await tick();
-    click(card(host).querySelector("[data-open-stages]"));
-    await tick();
+    expect(readerIn(verify())).toBe(opens ? cloudPath(1) : null);
+    expect(verify().querySelector('[data-open-conversation="verify"]')?.textContent ?? null).toBe(opens ? translate(lang, "pipelineStage.openAgent") : null);
+    // The provider's page is in the conversation's menu; the pane has no control of its own for it.
+    expect(verify().querySelector("a[href^='https://claude.ai/code/']")).toBeNull();
+    if (opens) expect(verify().querySelector("[data-cloud-label]")!.textContent).toBe(translate(lang, "kanban.identity.inCloud"));
+    if (opens) expect(verify().querySelector("textarea")).toBeNull();
+  } finally { reads.restore(); setLocale("en"); }
+});
+
+test("each attempt the pane shows is its own conversation, read by its own number, and a local one keeps its transcript", async () => {
+  const own = (n: number) => ({ state: n === 3 ? "passed" : "failed", cloud: { phase: "completed", taskId: `cse_${n}`, taskUrl: `https://claude.ai/code/session_${n}`, thread: { threadId: `cse_${n}`, turnId: "t" } } });
+  const p = cloudStagePipeline("claude-cloud", [own(1), own(2), { state: "passed", conversationId: idOf(verify1), agentPath: verify1.path, definition: { runtime: "local" }, cloud: undefined }]);
+  const reads = cloudReads();
+  try {
+    const { verify } = await openVerifyPane(p);
     for (const n of [1, 2, 1]) {
-      click(pane(host, "verify")!.querySelector(`[data-attempt="${n}"]`));
+      click(verify().querySelector(`[data-attempt="${n}"]`));
       await tick();
-      const link = pane(host, "verify")!.querySelector("[data-open-cloud]")!;
-      expect(link.getAttribute("href")).toBe(`https://claude.ai/code/session_${n}`);
-      click(pane(host, "verify")!.querySelector("[data-open-cloud-conversation]"));
-      await tick(); await tick();
-      const window = document.querySelector<HTMLElement>("[data-cloud-conversation]")!;
-      expect(window.querySelector("[data-cloud-conversation-status]")!.textContent).toContain(`attempt ${n}`);
-      expect(window.querySelector("a[data-open-cloud]")!.getAttribute("href")).toBe(`https://claude.ai/code/session_${n}`);
-      expect(asked.at(-1)).toBe(String(n));
-      flushSync(() => { window.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as unknown as Event); });
-      await tick();
+      expect(readerIn(verify())).toBe(cloudPath(n));
+      expect(reads.asked.at(-1)).toBe(String(n));
     }
-    expect(asked).toHaveLength(3);
-    // The attempt that ran here has neither.
-    click(pane(host, "verify")!.querySelector('[data-attempt="3"]'));
+    click(verify().querySelector('[data-attempt="3"]'));
     await tick();
-    expect(pane(host, "verify")!.querySelectorAll("[data-open-cloud], [data-open-cloud-conversation]")).toHaveLength(0);
-    expect(pane(host, "verify")!.querySelector("[data-open-conversation]")).not.toBeNull();
-  } finally { globalThis.fetch = kept; }
+    expect(readerIn(verify())).toBe(idOf(verify1));
+    expect(verify().querySelector("[data-cloud-label]")).toBeNull();
+  } finally { reads.restore(); }
 });
 
 test("stage memory follows the displayed attempt and stays absent for legacy attempts", async () => {
