@@ -53,16 +53,21 @@ const iso = (secondsAgo: number) => new Date((NOW - secondsAgo) * 1000).toISOStr
 const REV = "task-v1:00000000:0000:4000:8000:000000000001";
 
 let requests: string[] = [];
+/** What the route answers about the turn, and the refusal it gives instead when set. */
+let remoteLive = true, refusal: string | null = null;
 const roots: Root[] = [];
 beforeEach(() => {
   jest.useFakeTimers({ now: NOW * 1000 });
   requests = [];
+  remoteLive = true;
+  refusal = null;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input);
     let body: unknown = {};
     if (url.includes("/transcript?")) {
       requests.push(url);
-      body = { steps: [{ id: "1", kind: "step", lines: [JSON.stringify({ timestamp: iso(60), type: "assistant", uuid: "e1", message: { role: "assistant", content: [{ type: "text", text: "Reading the brief." }] } })] }], before: null, live: true };
+      if (refusal) return Response.json({ code: refusal }, { status: 409 });
+      body = { steps: [{ id: "1", kind: "step", lines: [JSON.stringify({ timestamp: iso(60), type: "assistant", uuid: "e1", message: { role: "assistant", content: [{ type: "text", text: "Reading the brief." }] } })] }], before: null, live: remoteLive };
     } else if (url.startsWith("/api/logs")) {
       const { reqs } = JSON.parse(String(init?.body ?? "{}")) as { reqs: Array<{ id: string }> };
       body = { chunks: Object.fromEntries(reqs.map((req) => [req.id, { data: "", start: 0, offset: 0, size: 0 }])) };
@@ -117,15 +122,19 @@ const TASKS: BoardTask[] = [{
 } as BoardTask];
 const idlePorts: TaskMutationPorts = { patch: async () => ({ ok: false, status: 500, error: "unused" }), read: async () => null, changed: () => {} };
 
+const board = (pipeline: Pipeline) => (
+  <KanbanBoard project="fixture" seatRefs={null} groups={[]} manual={[local]} files={[local]} flows={[]} pipelines={[pipeline]} tasks={[]} allTasks={TASKS} drafts={[]}
+    now={NOW} loaded catalogFailures={0} selection={new Set()} onOpenConversations={() => {}} mutationPorts={idlePorts} />
+);
+/** The last mounted board's next poll: the same board over a newer record. */
+let update: (pipeline: Pipeline) => Promise<void>;
 async function mount(pipeline: Pipeline = lane()) {
   const host = document.createElement("div");
   document.body.appendChild(host);
   const root = createRoot(host);
   roots.push(root);
-  flushSync(() => root.render(
-    <KanbanBoard project="fixture" seatRefs={null} groups={[]} manual={[local]} files={[local]} flows={[]} pipelines={[pipeline]} tasks={[]} allTasks={TASKS} drafts={[]}
-      now={NOW} loaded catalogFailures={0} selection={new Set()} onOpenConversations={() => {}} mutationPorts={idlePorts} />,
-  ));
+  flushSync(() => root.render(board(pipeline)));
+  update = async (next) => { flushSync(() => root.render(board(next))); await pass(); };
   await pass();
   return host;
 }
@@ -260,4 +269,67 @@ test("the … menu holds the provider's page and no control that cannot work", a
   expect(items.map((item) => item.textContent)).toEqual([translate("en", "pipelineStage.openCloudTask")]);
   click(items[0]!);
   expect(opened).toEqual(["https://claude.ai/code/session_2"]);
+});
+
+/** The lane after its cloud stage reached its limit: parked on the operator, the same attempt ended. */
+function parked(): Pipeline {
+  const running = lane();
+  return {
+    ...running, state: "needs_decision", cursor: { ...running.cursor!, state: "needs_decision" },
+    runs: [running.runs[0]!, { stageId: "verify", attempts: [cloud(1, "failed"), cloud(2, "failed", { cloud: { ...cloud(2, "running").cloud, phase: "failed" }, error: "observation limit" })] }],
+  } as unknown as Pipeline;
+}
+
+for (const place of ["agent window", "Stages pane"] as const) test(`«Retry» starts the reading again in the ${place} that stayed open`, async () => {
+  const host = await mount();
+  if (place === "agent window") {
+    click(card(host).querySelector('[data-stage="verify"]'));
+  } else {
+    click(card(host).querySelector("[data-open-stages]"));
+    await pass();
+    click(q('[data-tab-stage="verify"]', host));
+  }
+  await pass(1_400);
+  const reader = () => q(place === "agent window" ? ".agent-window [data-kanban-reader]" : '.gsheet .pane[data-stage="verify"] [data-kanban-reader]')!;
+  const node = reader();
+  remoteLive = false;
+  await update(parked());
+  await pass(12_000, 500);
+  const ended = requests.length;
+  await pass(120_000, 500);
+  expect(requests).toHaveLength(ended);
+  /* `retry-stage` resumes the same attempt: the same reader, the record running again. */
+  remoteLive = true;
+  await update(lane());
+  await pass(12_000, 500);
+  expect(reader()).toBe(node);
+  expect(requests.length).toBeGreaterThan(ended + 1);
+  expect(new Set(transcripts())).toEqual(new Set(["2"]));
+});
+
+test("a refused cloud conversation is asked for again when it is opened again, by the stage and by the pill", async () => {
+  refusal = "login_changed";
+  const host = await mount();
+  const open = () => click(card(host).querySelector('[data-stage="verify"]'));
+  const notice = () => q(".agent-window [data-feed-notice]");
+  open();
+  await pass(1_400);
+  await pass(60_000, 500);
+  expect(requests).toHaveLength(1);
+  /* Escape, and the stage again. */
+  press(windowReader()!, "Escape");
+  await pass(2_000, 500);
+  open();
+  await pass(2_000, 500);
+  expect(requests).toHaveLength(2);
+  expect(notice()!.getAttribute("data-feed-notice")).toBe("login_changed");
+  /* Closed with ×, the sign-in restored meanwhile, and reopened from the pill. */
+  click(q(`.agent-window [data-reader-close="${second}"]`));
+  await pass(2_000, 500);
+  refusal = null;
+  click(q("[data-open-agents-pill]", host));
+  await pass(2_000, 500);
+  expect(requests).toHaveLength(3);
+  expect(notice()).toBeNull();
+  expect(windowReader()!.textContent).toContain("Reading the brief.");
 });

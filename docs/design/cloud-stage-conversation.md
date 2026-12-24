@@ -13,7 +13,9 @@ The same ways in as a local stage, under the same controls and words: the
 stage's node or chip on the card, the graph, the Stages window (the
 conversation stands in the stage's pane), the agent window with its open-agents
 list, earlier attempts, past attempts and the board timeline, and on the phone
-the same conversation screen.
+the same conversation screen and the pipeline screen. The phone's pipeline
+screen draws no header over the conversation in its pane, so the pane itself
+wears the label there.
 
 No file stands behind `cloud:<pipeline>:<stage>:<attempt>`, so the phone never
 puts it in the address or asks the file list for it. Its screen is an entry of
@@ -74,11 +76,19 @@ The pane takes no composer, Stop host, rename, delete, link or handoff. Its
   running, because Codex reports its end on the same item. One that lies
   further back is marked.
 - **A history read is a read.** Hiding the page cancels it, a refusal is shown
-  with the time it may be repeated, and a changed login ends it.
+  with the time it may be repeated, and a changed login ends the reading.
 - **The last read follows the end.** The reply's `live` is judged from the
   attempt before the provider is asked, so a reply with `live: false` holds
   every step and is the last one asked for. It never shares a request that
   began while the stage was running.
+- **A retry starts the reading again.** `retry-stage` resumes the same attempt,
+  so the reader that is already open is the one that has to go on. While the
+  record says the attempt runs, an earlier `live: false` does not end the
+  reading.
+- **A refusal lasts while the conversation stays open.** Put away and opened
+  again (the window closed and reopened, another pane or agent and back), it
+  asks once more. The line stays until the provider answers; an outage met then
+  is read on like any other.
 - **Late steps are not shown as live.** While reads are late, or once they are
   refused, the feed draws no "live tail" pill and no activity strip, the header's
   and the list's dots stop pulsing, and a step that had not ended says that it

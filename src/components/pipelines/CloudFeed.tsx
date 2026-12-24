@@ -64,7 +64,8 @@ export function CloudFeed({ file, pane, stepsMount }: {
   const { t, locale } = useLocale();
   const [follow, setFollow] = useState(true);
   const intersecting = useRef(typeof IntersectionObserver === "undefined");
-  const tail = useCloudTail(source, follow, () => conversationOnScreen(pane.current, intersecting.current));
+  /* A cloud attempt's `activity` is the record's own word on whether it runs (`cloudConversation.ts`). */
+  const tail = useCloudTail(source, follow, () => conversationOnScreen(pane.current, intersecting.current), file.activity === "live");
   const { look } = tail;
   useEffect(() => {
     const element = pane.current;

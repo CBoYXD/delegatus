@@ -3,6 +3,7 @@
 import { AgentMemoryCapNote } from "@/components/AgentMemoryCapNote";
 import { StageSetupResult } from "@/components/pipelines/StageSetupResult";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Cloud } from "lucide-react";
 
 import { openReviewHistory } from "@/components/flows/ReviewHistory";
 import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
@@ -16,6 +17,7 @@ import type { FileEntry } from "@/lib/types";
 import { roleNameById } from "@/components/builderCopy";
 import { attemptConversation, stageAgentRowModel, type StageChipState } from "@/components/pipelines/pipelineModel";
 import { useStaleCloudPaths } from "@/hooks/cloudReadStatus";
+import { useIsMobile } from "@/hooks/useIsMobile";
 import { cloudConversationPath } from "@/lib/pipelines/cloudStage";
 
 import type { KanbanPipeline } from "./kanbanModel";
@@ -573,6 +575,9 @@ function StagePane(props: Parameters<typeof StagesSheet>[0] & {
   const recorded = target ? { path: target.agentPath, conversationId: target.conversationId } : null;
   /* A cloud attempt takes no answer here, so no hint points at a composer. */
   const cloudShown = Boolean(target && !shown?.conversationId && !shown?.agentPath);
+  /* The cloud conversation stands in this pane, and on the phone nothing draws a header over it. */
+  const cloudHere = Boolean(cloudShown && pane.readerKey && props.windowReader !== pane.readerKey);
+  const isMobile = useIsMobile();
 
   /* A pipeline that ended before this stage launched leaves at most an attempt
      that never ran: the pane still shows the first message it never sent. */
@@ -655,8 +660,11 @@ function StagePane(props: Parameters<typeof StagesSheet>[0] & {
       </div>
       {/* A stage that never ran says when it starts once, in its draft. */}
       {neverRan ? null : <div className="pane-sub">{bits}</div>}
-      {/* A cloud conversation in the pane says where it runs in its own header: once is enough. */}
-      {!neverRan && shownPlace && !(cloudShown && pane.readerKey && props.windowReader !== pane.readerKey) ? <StagePlaceLine place={shownPlace} /> : null}
+      {/* A cloud conversation in the pane says where it runs in its own header: once is enough.
+          The phone's pane draws no header, so the label the header would wear stands here. */}
+      {cloudHere && isMobile
+        ? <span className="iplace-line" data-cloud-label=""><Cloud aria-hidden="true" size={12} /><span>{t("kanban.identity.inCloud")}</span></span>
+        : !neverRan && shownPlace && !cloudHere ? <StagePlaceLine place={shownPlace} /> : null}
       {/* A question the form answers stands in the form, under its status line. */}
       {agent.question && !answeredHere ? <p className="m-0 max-h-40 shrink-0 overflow-y-auto whitespace-pre-wrap break-words text-ui text-primary" tabIndex={0} data-stage-question={stage.id}>{agent.question}</p> : null}
       {stopped ? (

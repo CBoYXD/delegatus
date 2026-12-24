@@ -229,6 +229,131 @@ test("a hidden page reads nothing, and coming back reads again", async () => {
   } finally { await visibility("visible"); }
 });
 
+/* `retry-stage` resumes the same attempt number, so the mounted reader is the one that has to start again. */
+for (const runtime of ["claude-cloud", "codex-cloud"] as const) test(`a retried attempt is read again by the reader already on screen (${runtime})`, async () => {
+  const every = runtime === "claude-cloud" ? 5_000 : 15_000;
+  answer = reply([input, prose("2", "Reading the brief.")]);
+  const root = await mount(<Placed pipeline={lane(runtime)} />);
+  /* The stage reaches its limit: the record parks the attempt, and the last read says it has ended. */
+  answer = reply([input, prose("2", "Reading the brief.")], false);
+  await pass(every, 500);
+  await act(async () => root.render(<Placed pipeline={lane(runtime, "failed", [{ cloud: { phase: "failed", taskId: "cse_1", taskUrl: "https://claude.ai/code/session_1", thread: { threadId: "cse_1", turnId: "t" }, model: null, observed: { state: "pending", at: AT } } }])} />));
+  await pass(60_000, 500);
+  const parked = transcripts().length;
+  await pass(60_000, 500);
+  expect(transcripts()).toHaveLength(parked);
+  answer = reply([input, prose("2", "Reading the brief."), prose("3", "Back after the retry.")]);
+  await act(async () => root.render(<Placed pipeline={lane(runtime, "running", [{ cloud: { phase: "polling", taskId: "cse_1", taskUrl: "https://claude.ai/code/session_1", thread: { threadId: "cse_1", turnId: "t" }, model: null, observed: { state: "pending", at: AT } } }])} />));
+  await settle();
+  expect(transcripts()).toHaveLength(parked + 1);
+  expect(all("[data-feed-key]").map((row) => row.textContent!.includes("Back after the retry."))).toContain(true);
+  await pass(every, 500);
+  expect(transcripts().length).toBeGreaterThan(parked + 1);
+});
+
+/* A final refusal ends the reading while the conversation stays open, and no longer. */
+for (const code of ["login_changed", "not_found"] as const) test(`a refused conversation is asked for again when it is opened again (${code})`, async () => {
+  const running = lane();
+  const newest = reply([input, prose("2", "Reading the brief.")]);
+  answer = newest;
+  const root = await mount(<Placed pipeline={running} />);
+  answer = () => Response.json({ code }, { status: code === "login_changed" ? 409 : 404 });
+  await pass(5_000, 500);
+  expect(notice()!.getAttribute("data-feed-notice")).toBe(code);
+  const refused = transcripts().length;
+  /* While it stays on screen nothing is asked again. */
+  await pass(60_000, 500);
+  expect(transcripts()).toHaveLength(refused);
+  /* Put away, with the sign-in restored meanwhile, it still asks for nothing. */
+  await act(async () => root.render(<Placed pipeline={running} place="park" />));
+  await scrolledOut(true);
+  await pass(60_000, 500);
+  expect(transcripts()).toHaveLength(refused);
+  answer = newest;
+  await act(async () => root.render(<Placed pipeline={running} />));
+  await scrolledOut(false);
+  await settle();
+  expect(transcripts()).toHaveLength(refused + 1);
+  expect(notice()).toBeNull();
+  await pass(5_000, 500);
+  expect(transcripts().length).toBeGreaterThan(refused + 1);
+});
+
+/* A return to a conversation whose refusal still stands says the same thing, once per opening. */
+test("a conversation still refused on reopening keeps its line and asks once", async () => {
+  const running = lane();
+  answer = () => Response.json({ code: "login_changed" }, { status: 409 });
+  const root = await mount(<Placed pipeline={running} />);
+  expect(transcripts()).toHaveLength(1);
+  const late = held();
+  answer = () => late.answered;
+  await act(async () => root.render(<Placed pipeline={running} place="park" />));
+  await pass(5_000, 500);
+  await act(async () => root.render(<Placed pipeline={running} />));
+  await pass(5_000, 500);
+  expect(transcripts()).toHaveLength(2);
+  /* Until the provider answers, the line stands and nothing is drawn as happening now. */
+  expect(notice()!.getAttribute("data-feed-notice")).toBe("login_changed");
+  await act(async () => { late.release(Response.json({ code: "login_changed" }, { status: 409 })); await drain(); });
+  await pass(60_000, 500);
+  expect(transcripts()).toHaveLength(2);
+  expect(notice()!.getAttribute("data-feed-notice")).toBe("login_changed");
+});
+
+/* An outage on the way back is an outage: it backs off and reads on, as any late read does. */
+test("a reopened refusal that meets an outage goes on reading with the late line", async () => {
+  const running = lane();
+  answer = () => Response.json({ code: "login_changed" }, { status: 409 });
+  const root = await mount(<Placed pipeline={running} />);
+  await act(async () => root.render(<Placed pipeline={running} place="park" />));
+  await pass(5_000, 500);
+  answer = () => Response.json({ code: "unavailable" }, { status: 503 });
+  await act(async () => root.render(<Placed pipeline={running} />));
+  await pass(1_500, 500);
+  expect(notice()!.getAttribute("data-feed-notice")).toBe("late");
+  answer = reply([input, prose("2", "Reading the brief.")]);
+  await pass(120_000, 1_000);
+  expect(notice()).toBeNull();
+});
+
+/* A finished conversation asks for no newest page of its own accord, so the one asked for on return is asked until it is answered. */
+test("an outage on reopening a finished conversation is tried again until it answers", async () => {
+  const finished = lane("claude-cloud", "passed");
+  const newest = reply([prose("2", "Done.")], false, "older");
+  answer = (url) => url.includes("before=") ? Response.json({ code: "login_changed" }, { status: 409 }) : newest();
+  const root = await mount(<Placed pipeline={finished} />);
+  if (!notice()) { click(earlier()!); await settle(); }
+  expect(notice()!.getAttribute("data-feed-notice")).toBe("login_changed");
+  await act(async () => root.render(<Placed pipeline={finished} place="park" />));
+  await pass(5_000, 500);
+  answer = () => Response.json({ code: "unavailable" }, { status: 503 });
+  await act(async () => root.render(<Placed pipeline={finished} />));
+  await pass(1_500, 500);
+  expect(notice()!.getAttribute("data-feed-notice")).toBe("late");
+  const tried = transcripts().length;
+  answer = newest;
+  await pass(120_000, 1_000);
+  expect(notice()).toBeNull();
+  expect(transcripts()).toHaveLength(tried + 1);
+});
+
+/* A newest read that left before the refusal says nothing about the sign-in that refused the older one. */
+test("a newest read in flight when an earlier page is refused does not lift the refusal", async () => {
+  const late = held();
+  let newest = reply([prose("2", "Working.")], true, "older");
+  answer = (url) => url.includes("before=") ? Response.json({ code: "login_changed" }, { status: 409 }) : newest();
+  await mount(<Placed pipeline={lane()} />);
+  newest = () => late.answered as unknown as Response;
+  await pass(5_000, 500);
+  click(earlier()!); await settle();
+  expect(notice()!.getAttribute("data-feed-notice")).toBe("login_changed");
+  const asked = transcripts().length;
+  await act(async () => { late.release(reply([prose("2", "Working.")], true, "older")()); await drain(); });
+  await pass(60_000, 500);
+  expect(notice()!.getAttribute("data-feed-notice")).toBe("login_changed");
+  expect(transcripts()).toHaveLength(asked);
+});
+
 test("an ended stage is read once and no more, and closing releases the cloud parser without touching the local pool", async () => {
   resetFeedSessionPoolForTests();
   const local = Array.from({ length: 16 }, (_, index) => [`local-${index}`, createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" })] as const);

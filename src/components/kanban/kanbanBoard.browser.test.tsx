@@ -3810,8 +3810,9 @@ describe("a cloud agent beside a local one", () => {
    * One builder lane with the same role, state, account and steps, run here and
    * run in the cloud. The steps are a provider's rows put through the route's own
    * converter; the local read answers the same lines. Frames of the agent window,
-   * the Stages pane and the phone's conversation screen, side by side, local on
-   * the left; and the states only a cloud conversation has. Readings and frames go
+   * the Stages pane, the phone's conversation screen and the phone's pipeline
+   * screen, side by side, local on the left; and the states only a cloud
+   * conversation has. Readings and frames go
    * to $LLV_EVIDENCE_DIR/cloud-pair.
    */
   const OPENED = new Date("2026-11-01T12:00:00Z");
@@ -3836,7 +3837,7 @@ describe("a cloud agent beside a local one", () => {
     { type: "agentMessage", id: "i4", text: "The filter keeps finished lanes only." },
   ];
 
-  browserTest("the agent window, the Stages pane and the phone draw both the same, except the cloud label and the composer; late and refused reads are readable", async () => {
+  browserTest("the agent window, the Stages pane and both phone screens draw both the same, except the cloud label and the composer; late and refused reads are readable", async () => {
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "cloud-pair");
     fs.mkdirSync(out, { recursive: true });
     const { transcriptSteps } = await import("@/lib/pipelines/cloudTranscript");
@@ -3866,16 +3867,25 @@ describe("a cloud agent beside a local one", () => {
     });
     const failures: string[] = [];
     const readings: Record<string, unknown> = {};
-    type Surface = "window" | "stages" | "phone";
+    type Surface = "window" | "stages" | "phone" | "phone-pipeline";
     const open = async (surface: Surface, side: "local" | "cloud", state: string, lang: "en" | "uk", theme: "light" | "dark", width: number, more = "") => {
       const query = `scenario=cloud-pair&side=${side}&runtime=${read.runtime}&state=${state}&last=${(240 - (read.rows.length - 1) * 20 - 4)}${more}`;
-      const phone = surface === "phone";
+      const phone = surface === "phone" || surface === "phone-pipeline";
       const { context, page, pageErrors } = await openFixture(browser, `${server.base}?${query}`, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 2, OPENED);
       const target = phone ? '[data-phone-card="task:t-cloud-pair"]' : '.card[data-id="task:t-cloud-pair"]';
       await page.locator(target).waitFor({ timeout: 20_000 });
       if (surface === "window") await page.click(`${target} [data-stage="implement"]`);
       else if (surface === "stages") await page.click(`${target} [data-open-stages]`);
-      else {
+      else if (surface === "phone-pipeline") {
+        /* The card opens its task, and the task's lane ⋯ offers the pipeline screen. */
+        await page.locator(target).click();
+        /* A finished lane is folded under «1 completed». */
+        await page.locator('[data-mobile2-screen="task"] [data-phone-task-lanes]').waitFor();
+        const lane = page.locator('[data-phone-task-lane="lane-cloud-pair"]');
+        if (!await lane.count()) await page.locator("[data-phone-task-ended]").click();
+        await lane.locator("[data-pipeline-menu]").click();
+        await page.locator('[data-phone-task-lane-action="open-pipeline"]').click();
+      } else {
         /* A running lane's pill opens the agent from the card; a finished lane's card opens the task, where the same lane stands. */
         const pill = page.locator(`${target} [data-stage-open="implement"]`);
         if (await pill.count()) await pill.click();
@@ -3885,16 +3895,21 @@ describe("a cloud agent beside a local one", () => {
           await page.locator("button.chronology-open").first().click();
         }
       }
-      const root = surface === "window" ? ".agent-window" : surface === "stages" ? '.gsheet .pane[data-stage="implement"]' : '[data-testid="mobile-chat-shell"]';
+      const root = surface === "window" ? ".agent-window" : surface === "stages" ? '.gsheet .pane[data-stage="implement"]'
+        : surface === "phone-pipeline" ? '[data-mobile2-pipeline-body] .pane[data-stage="implement"]' : '[data-testid="mobile-chat-shell"]';
       await page.locator(`${root} [data-feed-key], ${root} [data-feed-notice]`).first().waitFor({ timeout: 20_000 });
       await page.waitForTimeout(400);
       return { context, page, pageErrors, root };
     };
     /** What a person can read in the header and whether the reader has a composer. */
     const measure = async (page: Page, surface: Surface) => page.evaluate((surface) => {
-      const header = surface === "phone" ? document.querySelector("[data-mobile2-chat-title]")!
+      const pane = document.querySelector('[data-mobile2-pipeline-body] .pane[data-stage="implement"]');
+      /* The phone's pipeline screen draws no reader header: the pane above the conversation stands for it. */
+      const header = surface === "phone-pipeline" ? pane!
+        : surface === "phone" ? document.querySelector("[data-mobile2-chat-title]")!
         : document.querySelector(surface === "window" ? ".agent-window .conv-head" : '.gsheet .pane[data-stage="implement"] .conv-head')!;
-      const reader = surface === "phone" ? document.querySelector('[data-testid="mobile-chat-shell"]')!
+      const reader = surface === "phone-pipeline" ? pane!
+        : surface === "phone" ? document.querySelector('[data-testid="mobile-chat-shell"]')!
         : document.querySelector(surface === "window" ? ".agent-window" : '.gsheet .pane[data-stage="implement"]')!;
       const label = header.querySelector<HTMLElement>("[data-cloud-label]");
       const whole = (element: HTMLElement | null) => {
@@ -3915,6 +3930,7 @@ describe("a cloud agent beside a local one", () => {
       };
       const copy = header.cloneNode(true) as HTMLElement;
       copy.querySelector("[data-cloud-label]")?.remove();
+      if (surface === "phone-pipeline") copy.querySelector(".pane-conv")?.remove();
       return {
         header: (header as HTMLElement).innerText.replace(/\s+/g, " ").trim(),
         withoutLabel: (copy.textContent ?? "").replace(/\s+/g, " ").trim(),
@@ -3936,8 +3952,9 @@ describe("a cloud agent beside a local one", () => {
         read.runtime = runtime;
         read.rows = runtime === "claude-cloud" ? claudeRows(state === "finished") : codexRows();
         const matrix = (runtime === "claude-cloud" && state === "running" ? (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).map((theme) => [lang, theme] as const)) : [["en", "light"], ["uk", "dark"]] as const);
-        for (const [lang, theme] of matrix) for (const [surface, width] of [["window", 1440], ["window", 768], ["stages", 1440], ["phone", 390]] as const) {
-          if (width === 768 && !(runtime === "claude-cloud" && state === "running")) continue;
+        for (const [lang, theme] of matrix) for (const [surface, width] of [["window", 1440], ["window", 768], ["stages", 1440], ["phone", 390],
+          ["phone-pipeline", 320], ["phone-pipeline", 360], ["phone-pipeline", 390], ["phone-pipeline", 430]] as const) {
+          if ((width === 768 || surface === "phone-pipeline" && width !== 390) && !(runtime === "claude-cloud" && state === "running")) continue;
           const key = `${runtime}-${state}-${surface}-${width}-${lang}-${theme}`;
           const shots: Buffer[] = [];
           const seen: Record<string, Awaited<ReturnType<typeof measure>>> = {};
@@ -3946,7 +3963,7 @@ describe("a cloud agent beside a local one", () => {
             const { context, page, pageErrors, root } = await open(surface, side, state, lang, theme, width);
             try {
               seen[side] = await measure(page, surface);
-              shots.push(await (surface === "phone" ? page.screenshot() : page.locator(root).screenshot()));
+              shots.push(await (surface === "phone" || surface === "phone-pipeline" ? page.screenshot() : page.locator(root).screenshot()));
               /* The phone's ⋯ holds what leads elsewhere and the provider's page, and no control that cannot work. */
               if (surface === "phone" && side === "cloud" && state === "running" && theme === "light") {
                 await page.click('[data-mobile2-open="menu"]');
@@ -3965,7 +3982,8 @@ describe("a cloud agent beside a local one", () => {
           if (cloud.label !== translate(lang, "kanban.identity.inCloud")) failures.push(`${key} label «${cloud.label}»`);
           if (!cloud.labelWhole) failures.push(`${key} the cloud label is cut or off screen: ${cloud.header}`);
           if (local.withoutLabel !== cloud.withoutLabel) failures.push(`${key} header differs: «${local.withoutLabel}» / «${cloud.withoutLabel}»`);
-          if (!local.composer) failures.push(`${key} the local reader has no composer`);
+          /* The pipeline screen's pane takes an answer only where a stage asks for one, so it may hold no composer. */
+          if (surface !== "phone-pipeline" && !local.composer) failures.push(`${key} the local reader has no composer`);
           if (cloud.composer) failures.push(`${key} the cloud reader has a composer`);
           if (local.running !== cloud.running) failures.push(`${key} live marks ${local.running}/${cloud.running}`);
           if (cloud.notice !== null) failures.push(`${key} a healthy read says «${cloud.notice}»`);
@@ -4004,7 +4022,7 @@ describe("a cloud agent beside a local one", () => {
       for (const [mode, state, runtime] of [["late", "running", "claude-cloud"], ["refused", "running", "claude-cloud"], ["silent", "running", "codex-cloud"], ["ok", "failed", "claude-cloud"],
         ["ok", "unresolved", "codex-cloud"], ["refused", "saving", "codex-cloud"]] as const)
         for (const [lang, theme] of (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).map((theme) => [lang, theme] as const)))
-          for (const [surface, width] of [["window", 1440], ["stages", 1440], ["phone", 390]] as const) {
+          for (const [surface, width] of [["window", 1440], ["stages", 1440], ["phone", 390], ["phone-pipeline", 390]] as const) {
             const key = `state-${mode === "ok" ? state : state === "running" ? mode : `${mode}-${state}`}-${surface}-${width}-${lang}-${theme}`;
             read.mode = mode; read.asked = 0; read.runtime = runtime; read.rows = runtime === "claude-cloud" ? claudeRows(false) : codexRows();
             const { context, page, pageErrors, root } = await open(surface, "cloud", state, lang, theme, width);
@@ -4012,12 +4030,12 @@ describe("a cloud agent beside a local one", () => {
               if (mode === "late") await page.locator(`${root} [data-feed-notice="rate_limited"]`).waitFor({ timeout: 20_000 });
               const seen = await measure(page, surface);
               readings[key] = seen;
-              await (surface === "phone" ? page : page.locator(root)).screenshot({ path: path.join(out, `${key}.png`) });
+              await (surface === "phone" || surface === "phone-pipeline" ? page : page.locator(root)).screenshot({ path: path.join(out, `${key}.png`) });
               if (mode === "late" && (!seen.notice || seen.running)) failures.push(`${key} late steps shown as live: ${seen.running} «${seen.notice}»`);
               if (mode === "refused" && seen.notice !== translate(lang, "cloudConversation.loginChanged")) failures.push(`${key} notice «${seen.notice}»`);
               /* A turn whose end is unknown is not said to have stopped or finished. */
               /* The Stages pane's own head names the stage's state; the reader under it draws none. */
-              if (state === "unresolved" && surface !== "stages" && !seen.header.includes(translate(lang, surface === "phone" ? "mobile2.chat.stateWaiting" : "orchPanel.badgeWaiting", { age: "" }).replace(/\s*·\s*$/, ""))) failures.push(`${key} header «${seen.header}»`);
+              if (state === "unresolved" && surface !== "stages" && surface !== "phone-pipeline" && !seen.header.includes(translate(lang, surface === "phone" ? "mobile2.chat.stateWaiting" : "orchPanel.badgeWaiting", { age: "" }).replace(/\s*·\s*$/, ""))) failures.push(`${key} header «${seen.header}»`);
               /* With no age to tell, no separator stands before nothing. */
               if (state === "saving" && surface === "phone" && /·\s*(·|$)/.test(await page.locator("[data-mobile2-chat-state]").innerText())) failures.push(`${key} dangling separator`);
               if (mode === "silent" && !seen.notice?.includes(translate(lang, "kanban.identity.codexCloud"))) failures.push(`${key} notice «${seen.notice}»`);
@@ -4031,7 +4049,7 @@ describe("a cloud agent beside a local one", () => {
       await browser.close(); server.stop();
     }
     expect(failures).toEqual([]);
-  }, 1_500_000);
+  }, 1_800_000);
 });
 
 describe("legacy review follow-up navigation", () => {

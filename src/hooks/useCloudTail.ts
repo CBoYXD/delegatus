@@ -246,9 +246,12 @@ const noRest = () => ({ account: 0, newest: 0, newestFailures: 0, older: 0, olde
  * reader scrolls back, one last page once the stage has ended. `following` says
  * whether the reader is at the end, which decides what a full window lets go
  * (`retained`). `onScreen` is asked before every read: a reader that is mounted
- * and hidden, parked or scrolled away reads nothing.
+ * and hidden, parked or scrolled away reads nothing. `running` is the record's
+ * word that the attempt runs: a retry resumes the same attempt, so while it
+ * says so an earlier last page does not end the reading. A final refusal ends
+ * it until the conversation is put away and opened again.
  */
-export function useCloudTail(source: CloudTailSource, following = true, onScreen: () => boolean = ALWAYS_ON_SCREEN): CloudTailState {
+export function useCloudTail(source: CloudTailSource, following = true, onScreen: () => boolean = ALWAYS_ON_SCREEN, running = false): CloudTailState {
   const { locale } = useLocale();
   const { pipelineId, stageId, attempt, runtime } = source;
   const key = JSON.stringify([pipelineId, stageId, attempt, runtime]);
@@ -262,6 +265,11 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
   const rest = useRef(noRest());
   const fit = useRef<PageFit>({ steps: TRANSCRIPT_OPEN_STEPS });
   const followingRef = useRef(following);
+  const runningRef = useRef(running);
+  /** The conversation has been off screen since it was refused. */
+  const away = useRef(false);
+  /** It is back: one read of the newest steps is due although the refusal still stands. */
+  const askAgain = useRef(false);
   const shown = useRef(onScreen);
   useEffect(() => { shown.current = onScreen; }, [onScreen]);
   const reading = useRef<AbortController | null>(null);
@@ -280,7 +288,10 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
     if (signal.aborted) return false;
     const code = error instanceof ReadRefused ? error.code : "unavailable", now = Date.now(), limits = rest.current;
     if (TRANSCRIPT_FINAL_REFUSALS.includes(code)) {
+      away.current = false;
       update({ refused: code, loading: false, late: null, olderLate: null });
+      // A refused older page arrives with no next read due, so the watch for a reopening starts here.
+      wake.current();
       return true;
     }
     const failures = kind === "newest" ? limits.newestFailures += 1 : limits.olderFailures += 1;
@@ -288,10 +299,11 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
     const late: Late = { reason: code === "rate_limited" ? code : "unavailable", retryAt };
     if (code === "rate_limited") limits.account = Math.max(limits.account, retryAt);
     else limits[kind] = retryAt;
-    if (kind === "newest") update({ loading: false, late });
+    // An outage met on asking a refused conversation again is read on as any late read is.
+    if (kind === "newest") update({ loading: false, late, ...(askAgain.current ? { refused: null } : {}) });
     else {
       // A slow-down holds back the newest steps too, while there are any to come.
-      update({ olderLate: late, ...(code === "rate_limited" && viewRef.current.live !== false && !viewRef.current.detached ? { late } : {}) });
+      update({ olderLate: late, ...(code === "rate_limited" && (viewRef.current.live !== false || runningRef.current) && !viewRef.current.detached ? { late } : {}) });
       if (olderTimer.current) clearTimeout(olderTimer.current);
       olderTimer.current = setTimeout(() => { olderTimer.current = null; if (viewRef.current.olderLate === late) update({ olderLate: null }); }, Math.min(LONGEST_TIMER_MS, retryAt - now));
       wake.current();
@@ -311,9 +323,14 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
   }, [following]);
 
   useEffect(() => {
+    runningRef.current = running;
+    if (running) wake.current();
+  }, [running]);
+
+  useEffect(() => {
     const target: CloudTailSource = { pipelineId, stageId, attempt, runtime };
     const { everyMs, steps: refreshSteps } = TRANSCRIPT_REFRESH[runtime];
-    if (viewRef.current.key !== key) { viewRef.current = emptyView(key); rest.current = noRest(); fit.current = { steps: TRANSCRIPT_OPEN_STEPS }; }
+    if (viewRef.current.key !== key) { viewRef.current = emptyView(key); rest.current = noRest(); fit.current = { steps: TRANSCRIPT_OPEN_STEPS }; away.current = askAgain.current = false; }
     let closed = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -341,10 +358,12 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
         met ||= joins();
       }
       if (signal.aborted) return;
-      const current = viewRef.current, answered = { live, loading: false, late: null, readAt: Date.now() };
+      /* Only the question put to a refused conversation lifts its refusal: one that began before the refusal does not. */
+      const lifted = askAgain.current ? { refused: null } : {};
+      const current = viewRef.current, answered = { live, loading: false, late: null, ...lifted, readAt: Date.now() };
       if (opening) {
         // The reader went back again before the end arrived: what is on screen stays.
-        if (current.detached && !followingRef.current) return update({ live, late: null, readAt: Date.now() });
+        if (current.detached && !followingRef.current) return update({ live, late: null, ...lifted, readAt: Date.now() });
         const start = current.seen ? current.seen - linesOf(fresh) : 0;
         return update({ ...answered, ...retained({ steps: fresh, start, before: page.before, cursors, detached: false }, followingRef.current), epoch: current.epoch + 1, changedAt: Date.now() });
       }
@@ -361,11 +380,16 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
       if (timer) clearTimeout(timer);
       timer = null;
       const { live, refused, detached } = viewRef.current;
-      if (closed || paused || reading.current || refused || (detached ? !followingRef.current : live === false) || document.visibilityState === "hidden") return;
-      if (!shown.current()) {
-        timer = setTimeout(() => { timer = null; schedule(); }, OFF_SCREEN_LOOK_MS);
-        return;
+      if (closed || paused || reading.current || document.visibilityState === "hidden") return;
+      const lookLater = () => { timer = setTimeout(() => { timer = null; schedule(); }, OFF_SCREEN_LOOK_MS); };
+      if (refused && !askAgain.current) {
+        // Nothing is asked while it stays open; it is only watched for being put away and opened again.
+        if (!shown.current()) away.current = true;
+        else if (away.current) { away.current = false; askAgain.current = true; }
+        if (!askAgain.current) return lookLater();
       }
+      if (!askAgain.current && (detached ? !followingRef.current : live === false && !runningRef.current)) return;
+      if (!shown.current()) return lookLater();
       // A return to the end does not wait for the rhythm; a failure's wait holds for it as for any other read.
       const due = Math.max(rest.current.account, detached && !rest.current.newestFailures ? 0 : rest.current.newest);
       timer = setTimeout(() => { timer = null; void tick(); }, Math.min(LONGEST_TIMER_MS, Math.max(0, due - Date.now())));
@@ -376,11 +400,13 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
       reading.current = controller;
       try {
         await refresh(controller.signal);
+        if (!controller.signal.aborted) askAgain.current = false;
         rest.current.newestFailures = 0;
         // Measured from the read's start, so a slow answer does not stretch the rhythm.
         rest.current.newest = Math.max(started + everyMs, Date.now() + 1_000);
       } catch (error) {
-        failed(error, controller.signal, "newest", everyMs);
+        // Refused again, the question is answered. After an outage it is still open, a finished conversation's too.
+        if (failed(error, controller.signal, "newest", everyMs) && viewRef.current.refused) askAgain.current = false;
       } finally {
         if (reading.current === controller) reading.current = null;
         schedule();
@@ -461,6 +487,7 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
   const lastStepAt = useMemo(() => lastStepTime(view.steps), [view.steps]);
   const look = useCallback(() => {
     if (!shown.current()) {
+      away.current = true;
       reading.current?.abort();
       cancelOlder();
     }
