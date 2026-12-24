@@ -3931,10 +3931,33 @@ describe("a cloud agent beside a local one", () => {
       const copy = header.cloneNode(true) as HTMLElement;
       copy.querySelector("[data-cloud-label]")?.remove();
       if (surface === "phone-pipeline") copy.querySelector(".pane-conv")?.remove();
+      /* The phone's header by its lines: the glyph may cost it neither height nor a cell of the second line. A cell
+         of the run that wrapped out of sight stands below the run's one line. */
+      const cell = (selector: string) => {
+        const element = header.querySelector<HTMLElement>(selector);
+        if (!element) return null;
+        const run = header.querySelector("[data-mobile2-chat-state]")!.parentElement!.getBoundingClientRect();
+        const box = element.getBoundingClientRect();
+        return (box.top + box.bottom) / 2 < run.bottom && box.right <= run.right + 0.5;
+      };
+      const glyph = label?.querySelector("svg")?.getBoundingClientRect();
       return {
+        phone: surface === "phone" ? {
+          height: header.getBoundingClientRect().height,
+          bar: document.querySelector("[data-mobile2-bar]")!.getBoundingClientRect().height,
+          rows: [...header.children].map((row) => row.getBoundingClientRect().height),
+          state: cell("[data-mobile2-chat-state]"),
+          model: cell("[data-mobile2-chat-model]"),
+          stage: cell("[data-mobile2-chat-stage]"),
+          modelText: header.querySelector<HTMLElement>("[data-mobile2-chat-model]")?.innerText ?? null,
+          glyph: glyph ? { width: glyph.width, height: glyph.height, sameLine: Math.abs((glyph.top + glyph.bottom) - (header.querySelector("[data-mobile2-chat-state]")!.getBoundingClientRect().top + header.querySelector("[data-mobile2-chat-state]")!.getBoundingClientRect().bottom)) / 2 } : null,
+          title: label?.getAttribute("title") ?? null,
+          text: label?.textContent ?? null,
+        } : null,
         header: (header as HTMLElement).innerText.replace(/\s+/g, " ").trim(),
         withoutLabel: (copy.textContent ?? "").replace(/\s+/g, " ").trim(),
-        label: label?.innerText.trim() ?? null,
+        /* The phone's header draws the glyph alone, under the same words. */
+        label: label ? label.getAttribute("aria-label") ?? label.innerText.trim() : null,
         labelWhole: whole(label),
         composer: reader.querySelector("textarea") !== null,
         notice: reader.querySelector<HTMLElement>("[data-feed-notice]")?.innerText ?? null,
@@ -3952,15 +3975,15 @@ describe("a cloud agent beside a local one", () => {
         read.runtime = runtime;
         read.rows = runtime === "claude-cloud" ? claudeRows(state === "finished") : codexRows();
         const matrix = (runtime === "claude-cloud" && state === "running" ? (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).map((theme) => [lang, theme] as const)) : [["en", "light"], ["uk", "dark"]] as const);
-        for (const [lang, theme] of matrix) for (const [surface, width] of [["window", 1440], ["window", 768], ["stages", 1440], ["phone", 390],
-          ["phone-pipeline", 320], ["phone-pipeline", 360], ["phone-pipeline", 390], ["phone-pipeline", 430]] as const) {
+        for (const [lang, theme] of matrix) for (const [surface, width, more] of [["window", 1440, ""], ["window", 768, ""], ["stages", 1440, ""], ["phone", 360, ""], ["phone", 390, ""],
+          ["phone", 360, "&long=1"], ["phone", 390, "&long=1"], ["phone-pipeline", 320, ""], ["phone-pipeline", 360, ""], ["phone-pipeline", 390, ""], ["phone-pipeline", 430, ""]] as const) {
           if ((width === 768 || surface === "phone-pipeline" && width !== 390) && !(runtime === "claude-cloud" && state === "running")) continue;
-          const key = `${runtime}-${state}-${surface}-${width}-${lang}-${theme}`;
+          const key = `${runtime}-${state}-${surface}-${width}-${lang}-${theme}${more ? "-long" : ""}`;
           const shots: Buffer[] = [];
           const seen: Record<string, Awaited<ReturnType<typeof measure>>> = {};
           for (const side of ["local", "cloud"] as const) {
             read.mode = "ok"; read.asked = 0;
-            const { context, page, pageErrors, root } = await open(surface, side, state, lang, theme, width);
+            const { context, page, pageErrors, root } = await open(surface, side, state, lang, theme, width, more);
             try {
               seen[side] = await measure(page, surface);
               shots.push(await (surface === "phone" || surface === "phone-pipeline" ? page.screenshot() : page.locator(root).screenshot()));
@@ -3981,6 +4004,14 @@ describe("a cloud agent beside a local one", () => {
           if (local.label !== null) failures.push(`${key} the local header wears the cloud label`);
           if (cloud.label !== translate(lang, "kanban.identity.inCloud")) failures.push(`${key} label «${cloud.label}»`);
           if (!cloud.labelWhole) failures.push(`${key} the cloud label is cut or off screen: ${cloud.header}`);
+          if (surface === "phone") {
+            const a = local.phone!, b = cloud.phone!, name = translate(lang, "kanban.identity.inCloud");
+            if (a.height !== b.height || a.bar !== b.bar || a.rows.join() !== b.rows.join()) failures.push(`${key} header height ${a.height}/${b.height}, bar ${a.bar}/${b.bar}, rows ${a.rows.join()}/${b.rows.join()}`);
+            if (b.rows.length !== 2) failures.push(`${key} ${b.rows.length} header rows`);
+            if (b.text !== "" || b.title !== name) failures.push(`${key} the glyph has text «${b.text}» or title «${b.title}»`);
+            if (b.glyph?.width !== 12 || b.glyph.height !== 12 || b.glyph.sameLine > 1) failures.push(`${key} glyph ${JSON.stringify(b.glyph)}`);
+            if (a.state !== b.state || a.model !== b.model || a.stage !== b.stage) failures.push(`${key} second line state/model/stage ${a.state}/${a.model}/${a.stage} → ${b.state}/${b.model}/${b.stage}`);
+          }
           if (local.withoutLabel !== cloud.withoutLabel) failures.push(`${key} header differs: «${local.withoutLabel}» / «${cloud.withoutLabel}»`);
           /* The pipeline screen's pane takes an answer only where a stage asks for one, so it may hold no composer. */
           if (surface !== "phone-pipeline" && !local.composer) failures.push(`${key} the local reader has no composer`);

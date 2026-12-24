@@ -927,8 +927,12 @@ const BAR_META_STATE = "min-w-0 max-w-[calc(100%-0.625rem)] truncate";
  * of the model) and takes what is left up to its own width. The model ends in
  * an ellipsis inside that; a line without the floor wraps the whole group out of
  * sight, so a model is never a single letter or a sliver.
+ *
+ * Beside a cloud glyph the floor drops by the 1rem the glyph and its gap take
+ * from the line, so the line wraps where a local agent's does and the model
+ * alone pays for the glyph.
  */
-function ChatIdentity({ file, working = false }: { file: FileEntry; working?: boolean }) {
+function ChatIdentity({ file, working = false, besideGlyph = false }: { file: FileEntry; working?: boolean; besideGlyph?: boolean }) {
   const { t } = useLocale();
   const badge = engineBadge(file);
   const modelName = conversationModelLabel(file);
@@ -938,7 +942,7 @@ function ChatIdentity({ file, working = false }: { file: FileEntry; working?: bo
   /* The cell ends in an ellipsis when the line has no room, so its title carries the full text, then the effort's own word. */
   const tier = effortTitle(file);
   return (
-    <span data-mobile2-chat-identity className="flex min-w-[calc(14px_+_0.5rem_+_6.5ch)] max-w-max grow basis-0 items-center gap-1">
+    <span data-mobile2-chat-identity className={`flex ${besideGlyph ? "min-w-[calc(14px_-_0.5rem_+_6.5ch)]" : "min-w-[calc(14px_+_0.5rem_+_6.5ch)]"} max-w-max grow basis-0 items-center gap-1`}>
       <span aria-hidden className="shrink-0 text-muted">·</span>
       <ChatEngineMark file={file} working={working} />
       <span data-mobile2-chat-model className="min-w-0 truncate" title={tier ? `${model} — ${tier}` : model}>{model}</span>
@@ -1029,6 +1033,20 @@ export function ChatBarTitle({ file, offline, stage, bump, renamed = null, taskC
      line takes the meta line's place: the state it would show is the state
      from before the outage. */
   const reach = useServerReach();
+  /* The one thing a cloud agent wears that a local one does not: the glyph,
+     on the second line. It stands outside the run that wraps and truncates, so
+     the text beside it can neither push it off nor cut it. */
+  const cloudMark = cloud ? (
+    <span role="img" aria-label={t("kanban.identity.inCloud")} title={t("kanban.identity.inCloud")} data-cloud-label="" className="inline-flex shrink-0 text-secondary">
+      <Cloud className="h-3 w-3" aria-hidden />
+    </span>
+  ) : null;
+  /* The line that takes the meta line's place, when one does. */
+  const notice = reach.kind === "reconnecting" ? <ReachLine reach={reach} /> : taskChange ? (
+    <span data-mobile2-chat-task-change="" className="min-w-0 truncate text-label font-medium leading-tight text-secondary">
+      {t("mobile2.chat.otherTask", { title: taskChange })}
+    </span>
+  ) : null;
   return (
     <span
       data-mobile2-chat-title
@@ -1042,18 +1060,14 @@ export function ChatBarTitle({ file, offline, stage, bump, renamed = null, taskC
         </span>
         {seat || file.engine === "opencode" ? null : <ChatAccountTag file={file} />}
       </span>
-      {reach.kind === "reconnecting" ? <ReachLine reach={reach} /> : taskChange ? (
-        <span data-mobile2-chat-task-change="" className="min-w-0 truncate text-label font-medium leading-tight text-secondary">
-          {t("mobile2.chat.otherTask", { title: taskChange })}
-        </span>
-      ) : (
+      {notice ? (cloudMark ? <span className="flex min-w-0 items-center gap-1">{notice}{cloudMark}</span> : notice) : (
       <span className={BAR_META_ROW}>
         <span className={BAR_META_LINE}>
           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${CHAT_TONE_DOT[bits.tone]} ${working ? "animate-pulse motion-reduce:animate-none" : ""}`} aria-hidden />
           <span data-mobile2-chat-state title={bits.phrase} className={`${BAR_META_STATE} ${CHAT_TONE_TEXT[bits.tone]}`}>{bits.phrase}</span>
           {offline ? null : (
             <>
-              <ChatIdentity file={file} working={working} />
+              <ChatIdentity file={file} working={working} besideGlyph={cloud !== null} />
               {stage?.current ? (
                 <span className="flex shrink-0 items-center gap-1">
                   <span aria-hidden className="text-muted">·</span>
@@ -1063,6 +1077,7 @@ export function ChatBarTitle({ file, offline, stage, bump, renamed = null, taskC
             </>
           )}
         </span>
+        {cloudMark}
         {/* The pending self-wake (#165). Its standing contract is that it shows
             on EVERY surface, the phone included, because a conversation that
             reads as idle is actually sleeping until a known time — and the
@@ -1076,17 +1091,6 @@ export function ChatBarTitle({ file, offline, stage, bump, renamed = null, taskC
         ) : null}
       </span>
       )}
-      {/* The one thing a cloud agent wears that a local one does not. Its own
-          line: the meta line has no room for one more cell, and a label there
-          would push the model or the stage off it. */}
-      {cloud ? (
-        <span className="flex min-w-0 items-center gap-1 text-label font-medium leading-tight text-secondary">
-          <span className="flex min-w-0 items-center gap-1" data-cloud-label="">
-            <Cloud className="h-3 w-3 shrink-0" aria-hidden />
-            <span className="truncate">{t("kanban.identity.inCloud")}</span>
-          </span>
-        </span>
-      ) : null}
     </span>
   );
 }

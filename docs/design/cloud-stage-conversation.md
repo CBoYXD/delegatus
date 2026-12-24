@@ -17,6 +17,10 @@ the same conversation screen and the pipeline screen. The phone's pipeline
 screen draws no header over the conversation in its pane, so the pane itself
 wears the label there.
 
+The phone's conversation header draws the glyph alone, on its second line beside
+the state, the model and the stage, so it has a local agent's height and lines.
+The words «in the cloud» stay as the glyph's accessible name and title.
+
 No file stands behind `cloud:<pipeline>:<stage>:<attempt>`, so the phone never
 puts it in the address or asks the file list for it. Its screen is an entry of
 the phone's own history: over the Overview the lane names the project, so a

@@ -2011,7 +2011,11 @@ const CLOUD_PAIR = SCENARIO === "cloud-pair";
 const PAIR = new URLSearchParams(location.search);
 const PAIR_RUNTIME = PAIR.get("runtime") === "codex-cloud" ? "codex-cloud" : "claude-cloud";
 const PAIR_STATE = PAIR.get("state") ?? "running";
-const PAIR_TASK = L("Export finished lanes", "Експорт завершених смуг");
+/* `&long=1`: a title and a model name far wider than a phone's header. */
+const PAIR_LONG = PAIR.has("long");
+const PAIR_TASK = PAIR_LONG
+  ? L("Export finished lanes with every column in the old order and a row for each empty lane", "Експорт завершених смуг з усіма стовпцями в старому порядку та рядком для кожної порожньої")
+  : L("Export finished lanes", "Експорт завершених смуг");
 const cloudPairPipelines: Pipeline[] = CLOUD_PAIR ? (() => {
   const engine = PAIR_RUNTIME === "codex-cloud" ? "codex" : "claude";
   const running = PAIR_STATE === "running";
@@ -2019,7 +2023,7 @@ const cloudPairPipelines: Pipeline[] = CLOUD_PAIR ? (() => {
      `saving`: the turn completed and the lane is still saving it, so the attempt has no end yet. */
   const unresolved = PAIR_STATE === "unresolved", saving = PAIR_STATE === "saving";
   const state = running ? "running" : PAIR_STATE === "failed" || unresolved ? "failed" : saving ? "committing" : "passed";
-  const effectiveRole = { ...role("builder", engine), model: engine === "claude" ? "opus" : "gpt-5.6" };
+  const effectiveRole = { ...role("builder", engine), model: PAIR_LONG ? (engine === "claude" ? "claude-opus-5-5-extended-preview-20261224" : "gpt-5.6-codex-max-extended-preview") : engine === "claude" ? "opus" : "gpt-5.6" };
   const over = { effectiveRole, startedAt: iso(4 * MIN), completedAt: running || saving ? null : iso(Number(PAIR.get("last") ?? 60)), accountId: "default",
     ...(state === "passed" ? { verdict: { status: "pass", findings: [] } } : {}) };
   const file = PAIR.get("side") === "local" ? add(conversation("pair-build", `Implement · ${PAIR_TASK}`, {
