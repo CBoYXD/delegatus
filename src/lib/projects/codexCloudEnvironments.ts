@@ -12,7 +12,7 @@ import { initializeStateCollectionsAsync, readStateCollectionRevision, SqliteSta
 import { CloudEnvironmentError, CloudEnvironmentMutationRefused, configurationId, ENVIRONMENT_REASONS, openCloudEnvironmentBackend, type EnvironmentConfiguration } from "@/lib/pipelines/cloudEnvironmentClient";
 import type { HostedCloudDependencies } from "@/lib/pipelines/cloudHostedClient";
 import { readCloudRunSetup } from "./cloudRunSetupImport";
-import { deriveRepositorySetup, readRepositorySetup, generatedRepositorySetup, type RepositorySetupFiles } from "./cloudEnvironmentSetup";
+import { carriesRequiredSetup, deriveRepositorySetup, generatedRepositorySetup, missingExtras, readGeneratedSetup, readRepositorySetup, type RepositorySetup, type RepositorySetupFiles } from "./cloudEnvironmentSetup";
 
 export type CloudEnvironmentDependencies = HostedCloudDependencies & {
   repositorySetup?: (repository: string, ref: string, guard: () => void) => Promise<RepositorySetupFiles>;
@@ -32,6 +32,14 @@ const receiptSchema = z.object({ intent: id, configId: id.optional(), draftId: i
   approvedScriptHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   /** A ready version carried the generated script without a recorded run; readiness waits for an approval. */
   approvalRequired: z.boolean().optional(),
+  /** The script of the version in place, once an approval of it succeeded and another script's approval replaces
+   * that record. Evidence for this script on `configId` only, so that version stays publishable meanwhile. */
+  provenScriptHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  /** The full script a ready version goes without. With `postponed`, no verdict
+   * was reached: the receipt stays and the approval resumes at `resumeAt`, or
+   * once the operator's setup is out of the way when that is 0. Without it the
+   * approval failed, and the script is not approved again until it changes. */
+  leftOut: z.object({ script: z.string().max(65536), postponed: z.object({ cause: z.string().max(500), resumeAt: instant }).strict().optional() }).strict().optional(),
   approvalAttempt: z.number().int().nonnegative().optional(), failedOperationId: id.optional(),
   draftRevision: z.number().int().nonnegative().optional(), configurationRevision: z.number().int().nonnegative().optional(),
   createDispatched: z.boolean().optional(), draftDispatched: z.boolean().optional() }).strict();
@@ -108,10 +116,12 @@ async function update(value: CloudEnvironmentBinding, expected: number, assertCu
 async function releaseRefusedDispatch(dispatched: CloudEnvironmentBinding, marker: "createDispatched" | "draftDispatched"): Promise<CloudEnvironmentBinding> {
   const store = readStore();
   if (!store) throw new CloudEnvironmentError("preparation_superseded");
+  // A stored receipt has no key for a field that was cleared.
+  const setup = JSON.parse(JSON.stringify(dispatched.setup));
   try {
     return await store.mutate(async (rows, persist) => {
       const current = rows.find(row => row.key === dispatched.key);
-      if (!current || current.principal !== dispatched.principal || !isDeepStrictEqual(current.setup, dispatched.setup)
+      if (!current || current.principal !== dispatched.principal || !isDeepStrictEqual(current.setup, setup)
         || key(current.project, current.accountId, current.repository, current.ref, current.kind) !== current.key) {
         throw new CloudEnvironmentError("preparation_superseded");
       }
@@ -127,8 +137,11 @@ export function cloudEnvironmentSelection(project: string, accountId: string): {
   return { environmentId: legacy, source: legacy ? "project-override" : "automatic", revision: override?.revision ?? 0 };
 }
 export function cloudEnvironmentChoiceFingerprint(project: string, accountId: string): string { return JSON.stringify(cloudEnvironmentSelection(project, accountId)); }
-function setupFailureReason(binding: CloudEnvironmentBinding): string | undefined {
-  return binding.code === "setup_pin_missing" || binding.code === "setup_script_missing" ? binding.setupReason : undefined;
+/** Setup text fits its persisted field however many steps a repository declares. */
+const setupText = (text: string, limit = 1800) => text.length > limit ? `${text.slice(0, limit)}… (more omitted)` : text;
+/** Why setup refused readiness, or what a ready environment goes without. */
+function setupReasonOf(binding: CloudEnvironmentBinding): string | undefined {
+  return binding.state === "ready" || binding.code === "setup_pin_missing" || binding.code === "setup_script_missing" ? binding.setupReason : undefined;
 }
 /** Which part of the provider's reply was unreadable, in a fixed vocabulary. */
 const unreadableDetail = (binding: CloudEnvironmentBinding) => binding.code === "setup_script_unavailable" && binding.setupReason ? ` (${binding.setupReason})` : "";
@@ -146,7 +159,7 @@ function projection(binding: CloudEnvironmentBinding, now: number = Date.now()):
     state: stale ? "discovering" : overdue ? "unavailable" : binding.state, code: stale ? null : code, validatedAt: stale ? null : binding.validatedAt,
     retryAt: binding.retryAt, deadlineAt: binding.deadlineAt, retries: binding.retries,
     source: choice.source, overrideRevision: choice.revision,
-    reason: stale ? null : overdue ? ENVIRONMENT_REASONS.setup_deadline_exceeded : setupFailureReason(binding) ?? (code ? `${ENVIRONMENT_REASONS[code]}${unreadableDetail(binding)}` : null) };
+    reason: stale ? null : overdue ? ENVIRONMENT_REASONS.setup_deadline_exceeded : setupReasonOf(binding) ?? (code ? `${ENVIRONMENT_REASONS[code]}${unreadableDetail(binding)}` : null) };
 }
 /** Indexed project page. Reads neither initialize storage nor contact Cloud. */
 export function readCloudEnvironmentBindings(project: string, options: { accountId?: string; after?: string; limit?: number; now?: number } = {}) {
@@ -284,6 +297,27 @@ export async function recordCloudEnvironmentConnectFailure(input: PrepareCloudEn
 export type CloudEnvironmentPreparation = { state: "ready"; environmentId: string; selection: string; revision: number; principal: string }
   | { state: "pending"; retryAt: number; reason: string } | { state: "unavailable"; reason: string };
 
+/** Delegatus created this environment and no version of it was ever proven.
+ * `createDispatched` alone only says who created it, for as long as it lives. */
+const neverPublished = (binding: CloudEnvironmentBinding) => binding.setup.createDispatched === true && binding.setup.provenScriptHash === undefined;
+/** What a ready version goes without once a try to approve more ended in
+ * `error`. Only a failed setup, or an operation that outlived its window, is a
+ * verdict on the script. Anything else postpones it: at once for an operator's
+ * setup or a window that has passed, otherwise with the third failed try. */
+function leftOutAfter(saved: CloudEnvironmentBinding, error: CloudEnvironmentError, retries: number, now: number): CloudEnvironmentBinding["setup"]["leftOut"] {
+  const prior = saved.setup.leftOut;
+  // The root setup alone was under approval, or nothing was: the entry stands.
+  if (prior && (!prior.postponed || saved.state === "ready")) return prior;
+  const script = prior?.script ?? saved.template?.installScript, late = error.code === "setup_deadline_exceeded" || error.code === "setup_unverified";
+  if (!script) return undefined;
+  if (error.code === "approval_failed" || late && saved.setup.operationId) return { script };
+  // An environment still being created has no ready version to go without it.
+  if (neverPublished(saved)) return undefined;
+  if (error.code === "setup_script_missing") return { script, postponed: { resumeAt: 0,
+    cause: (saved.setupReason ?? "Operator draft installScript preserved").split(". Required setup:")[0]!.slice(0, 500) } };
+  return late || retries >= 3 ? { script, postponed: { resumeAt: now + 15 * 60_000, cause: `${ENVIRONMENT_REASONS[error.code]}, ${error.code}` } } : prior;
+}
+
 /** Copy what a preparation under a manual override learned onto the override
  * row, so the operator reads a validation or a concrete failure there and not
  * a discovering row nothing advances. The write keeps the row's revision: that
@@ -345,12 +379,16 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
   guard();
   let saved = read(key(project, input.account.accountId, repository, ref, "automatic"))
     ?? initial(project, input.account.accountId, repository, ref, "automatic", now(), dependencies?.uuid());
+  // Only a completed approval records the configuration's revision. A ready
+  // binding whose approval is postponed keeps the receipt, so it still counts.
+  const approving = () => !choice.environmentId && saved.setup.scriptHash !== undefined && saved.setup.configurationRevision === undefined;
   if (saved.selection !== selection || saved.accountVersion !== accountVersion) saved = { ...saved, state: "discovering", code: null,
     retryAt: 0, validatedAt: null, selection, accountVersion, deadlineAt: now() + 10 * 60_000, retries: 0 };
   if (saved.state === "unavailable" && now() >= saved.retryAt && (saved.deadlineAt <= now() || saved.retries >= 3)) {
     // A durable cooldown permits another bounded reconciliation window.
-    // Keep every remote-effect receipt and creation intent across windows.
-    saved = { ...saved, state: "discovering", code: null, retries: 0, deadlineAt: now() + 10 * 60_000 };
+    // Keep every remote-effect receipt and creation intent across windows. The
+    // tries of a repair count on, however far apart its visits are.
+    saved = { ...saved, state: "discovering", code: null, retries: approving() && !neverPublished(saved) && saved.retries < 3 ? saved.retries : 0, deadlineAt: now() + 10 * 60_000 };
   }
   const checkpoint = async (patch: Partial<CloudEnvironmentBinding>, receiptOnly = false) => {
     // A late response still records custody, but cannot publish readiness.
@@ -362,21 +400,46 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
     await checkpoint({ environmentId: null, setup: { intent: digest(JSON.stringify([saved.setup.intent, saved.revision, code])) }, state: "discovering",
       template: undefined, code: null, validatedAt: null, retryAt: 0, deadlineAt: now() + 10 * 60_000, retries: 0 });
   };
-  if (saved.state === "unavailable" && now() < saved.retryAt) return { state: "unavailable", reason: setupFailureReason(saved) ?? `Codex Cloud: ${ENVIRONMENT_REASONS[saved.code ?? "configuration_invalid"]} (${saved.code})${unreadableDetail(saved)}` };
+  if (saved.state === "unavailable" && now() < saved.retryAt) return { state: "unavailable", reason: setupReasonOf(saved) ?? `Codex Cloud: ${ENVIRONMENT_REASONS[saved.code ?? "configuration_invalid"]} (${saved.code})${unreadableDetail(saved)}` };
   if (saved.retryAt > now() && saved.state !== "ready") return { state: "pending", retryAt: saved.retryAt, reason: "Cloud environment approval is pending" };
   let backend: Awaited<ReturnType<typeof openCloudEnvironmentBackend>> | undefined;
   let setupSteps: string[] = [];
+  let keepReady: (() => Promise<CloudEnvironmentPreparation | null>) | undefined;
+  /** Whether the receipt's script is not the one to approve now. Set, like
+   * `keepReady`, once the declarations and the provider can both be read. */
+  let superseded: (() => boolean) | undefined;
+  let operationRead = false;
+  const windowEnded = () => new CloudEnvironmentError(saved.setup.approvalRequired ? "setup_unverified" : "setup_deadline_exceeded");
+  const expired = () => saved.state !== "ready" && (saved.deadlineAt <= now() || saved.retries >= 3);
   try {
-    if (saved.state !== "ready" && (saved.deadlineAt <= now() || saved.retries >= 3)) {
-      throw new CloudEnvironmentError(saved.setup.approvalRequired ? "setup_unverified" : "setup_deadline_exceeded");
-    }
+    // The late repair of an existing environment still has that environment to
+    // publish, and its operation may have ended while nobody looked.
+    if (expired() && (!approving() || neverPublished(saved))) throw windowEnded();
     let files: RepositorySetupFiles;
     try { files = await (dependencies?.repositorySetup ?? readRepositorySetup)(repository, ref, guard); }
     catch { guard(); throw new CloudEnvironmentError("repository_setup_unavailable"); }
     guard();
-    const derived = deriveRepositorySetup(files);
-    setupSteps = derived.steps;
-    if (derived.reason) {
+    /** The script left out, while the repository still asks for it. A kind that
+     * could not be read is assumed unchanged, so only what was read can end it. */
+    const leftOut = () => {
+      const left = choice.environmentId ? undefined : saved.setup.leftOut;
+      if (!left) return undefined;
+      const setup = deriveRepositorySetup(files, left.script);
+      return setup.installScript === left.script ? { ...left, setup } : undefined;
+    };
+    let derived!: RepositorySetup;
+    // The first readable script in `inPlace` stands in for a declaration that
+    // could not be read. Once the full script failed its approval, the root
+    // setup alone is the one to put in place.
+    const adopt = (...inPlace: (string | undefined)[]) => {
+      derived = deriveRepositorySetup(files, ...inPlace); setupSteps = derived.steps;
+      const left = leftOut();
+      if (left && !left.postponed && derived.rootSetup) derived = { ...derived, installScript: derived.rootSetup };
+    };
+    adopt(saved.template?.installScript);
+    // Nothing to set up is no verdict while a declaration is unread.
+    const determined = () => { if (derived.undetermined) throw new CloudEnvironmentError("repository_setup_unavailable"); };
+    if (derived.reason && !derived.undetermined) {
       await checkpoint({ setupReason: derived.reason });
       throw new CloudEnvironmentError("setup_pin_missing");
     }
@@ -391,17 +454,22 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
     }
     if (!saved.principal) await checkpoint({ principal: backend.principal });
     const matches = async (config: EnvironmentConfiguration) => config.ref === ref && (await backend!.repository(config.repositoryId)).name === repository;
-    const scriptHash = digest(derived.installScript);
+    // `consider` can derive another script, so its hash is taken when it is used.
+    const scriptHash = () => digest(derived.installScript);
     // The provider's ready flag only says that a version exists. For a
-    // configuration Delegatus created, the approval operation that ran this
-    // exact script is the only evidence that the setup ran; an explicit
+    // configuration Delegatus created, the approval operation that ran the
+    // script it holds is the only evidence that the setup ran; an explicit
     // selection or an adopted configuration has only the provider's word.
     const ownConfiguration = () => !choice.environmentId && saved.setup.createDispatched === true;
-    const evidenced = (config: EnvironmentConfiguration) => saved.setup.approval?.succeeded === true
-      && saved.setup.approval.scriptHash === scriptHash && saved.setup.configId === config.id;
+    const requestProves = (config: EnvironmentConfiguration) => saved.setup.approval?.succeeded === true
+      && saved.setup.approval.scriptHash === digest(config.installScript ?? "") && saved.setup.configId === config.id;
+    const evidenced = (config: EnvironmentConfiguration) => requestProves(config)
+      || saved.setup.provenScriptHash === digest(config.installScript ?? "") && saved.setup.configId === config.id;
+    /** That evidence, for a receipt that no longer holds the request. */
+    const provenBy = (config: EnvironmentConfiguration) => evidenced(config) ? { provenScriptHash: digest(config.installScript ?? "") } : {};
     /** The recorded operation answers the recorded request; an older release's operation answers none. */
     const requested = () => saved.setup.operationId !== undefined && saved.setup.approval?.operationId === saved.setup.operationId ? saved.setup.approval : null;
-    const obsoleteOperation = () => { const request = requested(); return request !== null && request.scriptHash !== scriptHash; };
+    const obsoleteOperation = () => { const request = requested(); return request !== null && request.scriptHash !== scriptHash(); };
     // The retry count and the deadline are one window, and it belongs to the
     // row. Publication closes it, so only a row that leaves `ready` opens a
     // new one here. No draft, script or readiness change may move it.
@@ -415,28 +483,102 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
     const ready = async (config: EnvironmentConfiguration): Promise<CloudEnvironmentPreparation> => {
       guard();
       if (ownConfiguration() && !evidenced(config)) throw new CloudEnvironmentError("setup_unverified");
-      await checkpoint({ environmentId: config.id, state: "ready", code: null, validatedAt: now(), retryAt: now() + 24 * 60 * 60_000,
+      const inPlace = readGeneratedSetup(config.installScript)?.setup, found = leftOut();
+      const left = found && found.script !== config.installScript ? found : undefined;
+      const notes: string[] = [];
+      const note = (label: string, steps: string[]) => { if (steps.length) notes.push(setupText(`${label}: ${steps.join("; ")}`, 600)); };
+      if (choice.environmentId) note("Recommended setup missing from the selected environment", missingExtras(inPlace, derived));
+      // Published although another script is due: the approval of an earlier one ended first.
+      const due = left?.setup ?? (!choice.environmentId && config.installScript !== derived.installScript ? derived : undefined);
+      if (due) {
+        const cause = left ? left.postponed?.cause : "the repository's declarations changed during an earlier approval";
+        note(`Additional setup ${cause ? `postponed (${cause})` : "left out after its approval failed"}`, missingExtras(inPlace, due));
+        note(`Older setup stays in place ${cause ? `until its replacement is approved (${cause})` : "after the approval of its replacement failed"}`, inPlace ? missingExtras(due, inPlace) : []);
+      }
+      note("Skipped setup", derived.skipped);
+      const kept = left && { script: left.script, ...(left.postponed ? { postponed: left.postponed } : {}) };
+      const completed = { configId: config.id, configurationRevision: config.revision, scriptHash: digest(config.installScript ?? ""), leftOut: kept,
+        provenScriptHash: undefined };
+      // Who created the environment, and what proved the version published here,
+      // outlive a receipt that ends.
+      const origin = saved.setup.createDispatched ? { createDispatched: true, ...provenBy(config) } : {};
+      // A postponed approval keeps its receipt. That of a failed one, or of one
+      // the operator's selection ended, belongs to no later approval.
+      const setup = left?.postponed && approving() && saved.setup.configId === config.id ? { ...saved.setup, leftOut: kept }
+        : { ...(due || choice.environmentId && saved.setup.scriptHash && saved.setup.configurationRevision === undefined ? { intent: saved.setup.intent, ...completed, ...origin } : { ...saved.setup, ...completed, ...(requestProves(config) ? {} : origin) }) };
+      await checkpoint({ environmentId: config.id, state: "ready", setupReason: notes.join("; ") || undefined, code: null, validatedAt: now(), retryAt: now() + 24 * 60 * 60_000,
         template: templateSchema.parse({ ...(config.installScript ? { installScript: config.installScript } : {}), ...(config.startSkill ? { startSkill: config.startSkill } : {}),
-          ...(config.networkPolicy ? { networkPolicy: config.networkPolicy } : {}) }),
-        setup: { ...saved.setup, configId: config.id, configurationRevision: config.revision, scriptHash: digest(derived.installScript) } });
+          ...(config.networkPolicy ? { networkPolicy: config.networkPolicy } : {}) }), setup });
       return { state: "ready", environmentId: config.id, selection, revision: saved.revision, principal: saved.principal! };
+    };
+    // The script under approval is the one in place from here on, so a read
+    // that fails before the approval ends cannot change it.
+    const pendingTemplate = () => ({ ...saved.template, installScript: derived.installScript });
+    /** Whether the version the provider runs now is ready with everything required
+     * of it, which for a configuration Delegatus created includes its evidence. */
+    const carriesRequired = (config: EnvironmentConfiguration) => {
+      const inPlace = readGeneratedSetup(config.installScript);
+      return config.ready && (!ownConfiguration() || evidenced(config)) && inPlace !== null && carriesRequiredSetup(inPlace.setup, derived);
+    };
+    superseded = () => {
+      const left = leftOut();
+      const due = left?.postponed ? left.script : left && derived.rootSetup || derived.installScript;
+      return !derived.undetermined && saved.setup.scriptHash !== digest(due);
+    };
+    keepReady = async () => {
+      const config = saved.setup.configId && (leftOut() || superseded!()) && !derived.undetermined ? await backend!.detail(saved.setup.configId) : null;
+      return config && carriesRequired(config) && await matches(config) ? ready(config) : null;
+    };
+    const handwritten = (script: string) => script.trim() !== "" && !generatedRepositorySetup(script);
+    /** Whether an operator's draft still blocks an approval. One that cannot be
+     * read is left to the approval itself, which reports why. */
+    const draftBlocks = async (config: EnvironmentConfiguration) => {
+      const blocks = config.draft ? await backend!.inspectDraft(config.id, config.draft.draftId, config.draft.environmentId).then(draft => handwritten(draft.installScript), () => false) : false;
+      guard(); return blocks;
     };
     const consider = async (config: EnvironmentConfiguration): Promise<CloudEnvironmentPreparation | null> => {
       guard();
+      // During an approval the script under approval speaks for an unread
+      // declaration; after it, the script the provider runs now does.
+      const underApproval = saved.setup.leftOut?.postponed ? saved.setup.leftOut.script : saved.template?.installScript;
+      adopt(...approving() ? [underApproval, config.installScript] : [config.installScript, saved.template?.installScript]);
+      determined();
+      // An operator's selection needs the root setup; the rest is a recommendation.
+      if (choice.environmentId && carriesRequired(config)) return ready(config);
+      // The same is enough for an automatic environment while the full script is
+      // left out. A postponed approval resumes only from a published version.
+      const left = leftOut(), postponed = left?.postponed;
+      if (left && config.installScript !== derived.installScript && carriesRequired(config) && !(postponed && saved.state === "approving")) {
+        const due = postponed && saved.state === "ready" && postponed.resumeAt <= now() && !(postponed.resumeAt === 0 && await draftBlocks(config));
+        if (!due) return ready(config);
+        if (approving()) {
+          // One try, so its failure publishes this version again at once. A
+          // draft that is gone never comes back; another takes its place.
+          const gone = saved.setup.draftId && !saved.setup.operationId && config.draft?.draftId !== saved.setup.draftId;
+          await checkpoint({ state: "approving", validatedAt: null, retryAt: 0, deadlineAt: now() + 10 * 60_000, retries: 2, code: null, template: pendingTemplate(),
+            ...(gone ? { setup: { ...saved.setup, draftId: undefined, environmentId: undefined, draftRevision: undefined, draftDispatched: undefined, approvalAttempt: (saved.setup.approvalAttempt ?? 0) + 1 } } : {}) });
+          return null;
+        }
+      }
       if (config.installScript !== derived.installScript) {
         if (config.installScript?.trim() && !generatedRepositorySetup(config.installScript)) {
-          await checkpoint({ setupReason: `Operator installScript preserved. Required setup: ${derived.steps.join("; ")}` });
+          await checkpoint({ setupReason: setupText(`Operator installScript preserved. Required setup: ${derived.steps.join("; ")}`) });
           throw new CloudEnvironmentError("setup_script_missing");
         }
         if (choice.environmentId) {
-          await checkpoint({ setupReason: `Selected environment requires setup: ${derived.steps.join("; ")}` });
+          await checkpoint({ setupReason: setupText(`Selected environment requires setup: ${derived.steps.join("; ")}`) });
           throw new CloudEnvironmentError("setup_script_missing");
         }
-        // A ready version's completed receipt cannot approve the new setup.
-        if (config.ready && (saved.state === "ready" || !saved.setup.operationId && saved.setup.scriptHash !== digest(derived.installScript))) {
-          await checkpoint({ environmentId: config.id, state: "approving", validatedAt: null, retryAt: 0, code: null, ...windowForUnpublished(),
+        // A completed receipt cannot approve the new setup, whether or not the
+        // version it made is published. A running operation is waited for.
+        if (config.ready && (saved.state === "ready" || saved.setup.configurationRevision !== undefined || !saved.setup.operationId && saved.setup.scriptHash !== scriptHash())) {
+          // The root setup alone, after the full script failed, and a repair
+          // whose window has passed get a window. Any other script continues it.
+          const window = expired() || left && !postponed ? { retries: 0, deadlineAt: now() + 10 * 60_000 } : windowForUnpublished();
+          await checkpoint({ environmentId: config.id, state: "approving", validatedAt: null, retryAt: 0, code: null, ...window, ...(postponed ? { retries: 2 } : {}), template: pendingTemplate(),
             setup: { intent: digest(JSON.stringify([saved.setup.intent, config.id, config.revision, derived.installScript])), configId: config.id,
-              scriptHash: digest(derived.installScript), ...(saved.setup.createDispatched ? { createDispatched: true } : {}) } });
+              scriptHash: scriptHash(), leftOut: left ? saved.setup.leftOut : undefined,
+              ...(saved.setup.createDispatched ? { createDispatched: true, ...provenBy(config) } : {}) } });
         }
         return null;
       }
@@ -449,7 +591,7 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
       // is recorded. An operation already running, its key and the window stay.
       if (saved.state === "ready" || !saved.setup.approvalRequired) {
         await checkpoint({ environmentId: config.id, state: "approving", validatedAt: null, retryAt: 0, code: null, ...windowForUnpublished(),
-          setup: { ...saved.setup, configId: config.id, approvalRequired: true } });
+          setup: { ...saved.setup, configId: config.id, approvalRequired: true, configurationRevision: undefined } });
       }
       return null;
     };
@@ -471,6 +613,8 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
         await retireAutomatic("environment_missing");
       }
     }
+    // Past its window an approval is read, never started.
+    if (expired() && !saved.setup.operationId) throw windowEnded();
     const catalog = await backend.catalog(); guard();
     // One entry whose script cannot be read must not hide a later entry that is
     // Delegatus's own. It still stops creation: a second environment beside an
@@ -510,10 +654,14 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
       finally { store?.close(); }
       // A copied hand-written script remains authoritative and is never replaced.
       if (template?.installScript?.trim() && !generatedRepositorySetup(template.installScript)) {
-        await checkpoint({ setupReason: `Operator installScript preserved. Required setup: ${derived.steps.join("; ")}` });
+        await checkpoint({ setupReason: setupText(`Operator installScript preserved. Required setup: ${derived.steps.join("; ")}`) });
         throw new CloudEnvironmentError("setup_script_missing");
       }
-      await checkpoint({ state: "creating", setup: { ...saved.setup, createDispatched: true, scriptHash: digest(derived.installScript) } });
+      // Forget what the candidates above had in place; this one starts from the
+      // script pending here, or the one being copied.
+      adopt(saved.template?.installScript, template?.installScript);
+      determined();
+      await checkpoint({ state: "creating", template: pendingTemplate(), setup: { ...saved.setup, createDispatched: true, scriptHash: scriptHash() } });
       const configId = await backend.create(`delegatus-${saved.setup.intent}`, target.id, ref, { ...template, installScript: derived.installScript }).catch(async error => {
         // Only this mutation's confirmed refusal releases its dispatch marker.
         // Record it even if authority changed while the provider was replying.
@@ -549,8 +697,8 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
     if (!saved.setup.draftId && config.draft) {
       // The configuration can still name a draft that no longer exists.
       const existingDraft = await orMissing(backend.inspectDraft(configId, config.draft.draftId, config.draft.environmentId));
-      if (existingDraft?.installScript.trim() && !generatedRepositorySetup(existingDraft.installScript)) {
-        await checkpoint({ setupReason: `Operator draft installScript preserved. Required setup: ${derived.steps.join("; ")}` });
+      if (existingDraft && handwritten(existingDraft.installScript)) {
+        await checkpoint({ setupReason: setupText(`Operator draft installScript preserved. Required setup: ${derived.steps.join("; ")}`) });
         throw new CloudEnvironmentError("setup_script_missing");
       }
       if (existingDraft) await checkpoint({ state: "approving", setup: { ...saved.setup, draftId: config.draft.draftId,
@@ -573,13 +721,14 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
       // older release sent: its key can already name an earlier script.
       const sent = saved.setup.approval;
       const same = sent !== undefined && sent.operationId === undefined
-        && sent.scriptHash === scriptHash && sent.draftId === draftId && sent.draftRevision === revision;
-      await checkpoint({ setup: { ...saved.setup, draftRevision: revision, scriptHash,
-        ...(same ? {} : { intent: nextIntent("approve", draftId, revision, scriptHash), approval: { scriptHash, draftId, draftRevision: revision, succeeded: false } }) } });
+        && sent.scriptHash === scriptHash() && sent.draftId === draftId && sent.draftRevision === revision;
+      await checkpoint({ template: pendingTemplate(), setup: { ...saved.setup, draftRevision: revision, scriptHash: scriptHash(), leftOut: leftOut() ? saved.setup.leftOut : undefined,
+        ...(same ? {} : { intent: nextIntent("approve", draftId, revision, scriptHash()), approval: { scriptHash: scriptHash(), draftId, draftRevision: revision, succeeded: false } }) } });
       const approvalKey = saved.setup.approvalAttempt ? digest(JSON.stringify([saved.setup.intent, saved.setup.approvalAttempt])) : saved.setup.intent;
       const operationId = await backend.begin(configId, draftId, revision, approvalKey);
       await checkpoint({ setup: { ...saved.setup, operationId, approval: { ...saved.setup.approval!, operationId, succeeded: false } } }, true); guard();
     }
+    operationRead = true;
     if (await backend.operation(saved.setup.operationId!, saved.setup.environmentId!)) {
       try {
         await backend.complete(configId, draftId, saved.setup.operationId!);
@@ -601,11 +750,14 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
       guard();
       const approved = await backend.detail(configId);
       if (approved.ready && await matches(approved)) {
-        if (approved.installScript !== derived.installScript || obsoleteOperation()) await checkpoint({ setup: { ...saved.setup, operationId: undefined } });
-        else await recordApproval();
+        const current = approved.installScript === derived.installScript && !obsoleteOperation();
+        // An earlier script's operation proves the version it made, and only that.
+        if (current || requested()?.scriptHash === digest(approved.installScript ?? "")) await recordApproval();
+        if (!current) await checkpoint({ setup: { ...saved.setup, operationId: undefined } });
         const result = await consider(approved); if (result) return result;
       }
     }
+    if (expired()) throw windowEnded();
     await checkpoint({ state: "approving", retryAt: now() + 2000 });
     return { state: "pending", retryAt: saved.retryAt, reason: "Cloud environment approval is pending" };
   } catch (error) {
@@ -618,17 +770,37 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
       return { state: "pending", retryAt: now() + 2000, reason: "Cloud environment preparation is being reconciled" };
     }
     guard();
-    const retries = Math.min(3, saved.retries + 1);
-    // Only the provider's terminal FAILED state retires an operation. Runtime
-    // observations and uncertain replies keep the same resumable receipt.
-    const setup = safe.terminalOperationId && safe.terminalOperationId === saved.setup.operationId
-      ? { ...saved.setup, operationId: undefined, failedOperationId: safe.terminalOperationId, approvalAttempt: (saved.setup.approvalAttempt ?? 0) + 1 }
-      : saved.setup;
+    // A failure before the provider could be read says nothing about a repair, so
+    // it never spends the last try of one. The approval waits until the ready
+    // version is published again, and reading has tries of its own.
+    const script = saved.template?.installScript, cause = saved.code ?? safe.code;
+    // Publication closed the window of a ready row, so its tries count no longer.
+    const tried = saved.state === "ready" ? 0 : saved.retries;
+    const waits = !keepReady && approving() && !neverPublished(saved) && tried >= 2 && script !== undefined
+      && (saved.state === "approving" || !saved.setup.leftOut);
+    const retries = waits ? 1 : Math.min(3, tried + 1);
+    let leftOut = saved.setup.leftOut;
+    if (waits) leftOut ??= { script, postponed: { resumeAt: now(), cause: `${ENVIRONMENT_REASONS[cause]}, ${cause}` } };
+    // A failure is recorded for its own script, while that one is still due.
+    else if (approving() && superseded?.() === false) leftOut = leftOutAfter(saved, safe, retries, now());
+    saved = { ...saved, setup: { ...saved.setup, leftOut } };
+    // The provider's terminal FAILED state retires an operation. So does any
+    // failure of one whose script is no longer due, because the declarations
+    // changed or the root setup is approved alone next. Every other observation
+    // or uncertain reply keeps the same resumable receipt.
+    const terminal = safe.terminalOperationId !== undefined && safe.terminalOperationId === saved.setup.operationId;
+    const retired = terminal || operationRead && approving() && superseded?.() === true;
+    const setup = { ...saved.setup, ...(retired ? { operationId: undefined, approvalAttempt: (saved.setup.approvalAttempt ?? 0) + 1 } : {}),
+      ...(terminal ? { failedOperationId: safe.terminalOperationId } : {}) };
     await checkpoint({ setup, state: "unavailable", code: safe.code, retries,
       ...(safe.code === "setup_script_unavailable" ? { setupReason: safe.detail }
         : safe.code !== "setup_pin_missing" && safe.code !== "setup_script_missing" ? { setupReason: undefined } : {}),
-      ...(safe.code === "setup_script_missing" && !saved.setupReason ? { setupReason: `Operator draft installScript preserved. Required setup: ${setupSteps.join("; ")}` } : {}),
+      ...(safe.code === "setup_script_missing" && !saved.setupReason ? { setupReason: setupText(`Operator draft installScript preserved. Required setup: ${setupSteps.join("; ")}`) } : {}),
       retryAt: now() + (retries >= 3 || safe.code === "setup_deadline_exceeded" || safe.code === "setup_unverified" ? 15 * 60_000 : 2000 * 2 ** (retries - 1)) });
-    return { state: "unavailable", reason: setupFailureReason(saved) ?? `${safe.message}${unreadableDetail(saved)}` };
+    // What an approval was to add never takes away a version that is still ready.
+    // One that could not be read back is looked for again before any cooldown.
+    const kept = approving() ? await keepReady?.().catch(async () => { await checkpoint({ retryAt: Math.min(saved.retryAt, now() + 2000) }); return null; }) : null;
+    guard();
+    return kept ?? { state: "unavailable", reason: setupReasonOf(saved) ?? `${safe.message}${unreadableDetail(saved)}` };
   } finally { backend?.close(); }
 }
