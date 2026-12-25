@@ -125,7 +125,7 @@ test("a running stage draws the provider's steps as a read-only conversation and
   expect([...new Set(all("[data-feed-kind='prose'] a").map((node) => node.getAttribute("href")))]).toEqual(["https://example.com/docs"]);
   // No log, authorship, runtime session or file of this machine is looked up.
   expect(requests.filter((url) => !["/api/runtime/snapshot?view=summary", "/api/tts/backend", "/api/orchestrator/seat?scope=all"].includes(url)))
-    .toEqual(["/api/pipelines/lane-1/transcript?stageId=build&attempt=1&limit=100"]);
+    .toEqual(["/api/pipelines/lane-1/transcript?stageId=build&attempt=1&limit=100&first=1"]);
 });
 
 const states: [string, "claude-cloud" | "codex-cloud", string, () => Response, string | null, string | null][] = [
@@ -436,4 +436,47 @@ test("what the record says of an attempt is what the header's facts are filled f
   const died = conversation(lane("claude-cloud", "failed", [{ cloud: { phase: "failed", failureConfirmed: true, taskId: "cse_1", taskUrl: "https://claude.ai/code/session_1", thread: { threadId: "cse_1", turnId: "t" }, model: null } }]));
   expect([died.proc, died.lastTurn?.endedAt]).toEqual(["killed", null]);
   expect(running.path).toBe("cloud:lane-1:build:1");
+});
+
+/* ── Steps kept on this machine: one line in every state ── */
+
+const EARLIER = Date.parse(AT) - 26 * 3_600_000;
+const stored = (over: Record<string, unknown> = {}) => Response.json({ steps: [input, prose("2", "Reading the brief.")], before: null, live: true, stored: { at: EARLIER, ...over } });
+const refusedWith = (code: string, status = 503) => Response.json({ code }, { status });
+for (const lang of ["en", "uk"] as const) for (const runtime of ["claude-cloud", "codex-cloud"] as const) test(`what the line says of kept steps, and that they are not drawn as live (${lang}, ${runtime})`, async () => {
+  const provider = cloudName(lang, runtime), cases: [string, string, () => Response, (() => Response | Promise<Response>) | null, string, string[]][] = [
+    ["whole", "passed", () => stored({ whole: true }), null, "stored", [lang === "en" ? `Kept on this machine. Read from ${provider}:` : `Збережено на цій машині. ${provider} востаннє віддала кроки:`]],
+    ["cut", "passed", () => stored({ whole: true, cut: true }), null, "stored", [lang === "en" ? "without the earliest steps" : "без найперших кроків"]],
+    ["asking", "running", () => stored(), () => new Promise<Response>(() => {}), "asking", [lang === "en" ? `Asking ${provider} for newer ones.` : `${provider} ще не відповіла на запит про новіші.`]],
+    ["silent", "running", () => stored(), () => refusedWith("unavailable"), "late", [lang === "en" ? "did not answer" : "не відповідає"]],
+    ["slow", "running", () => stored(), () => refusedWith("rate_limited", 429), "rate_limited", [lang === "en" ? "slow down" : "зачекати"]],
+    ["signed out", "running", () => stored(), () => refusedWith("account_unavailable"), "account", [lang === "en" ? "signed out or cannot be used here now. The last steps are from" : "вийшов або зараз недоступний. Останні кроки станом на"]],
+    ["signed out, nothing kept", "running", () => refusedWith("account_unavailable"), null, "account", [lang === "en" ? "Sign it in to read the steps." : "Увійдіть у нього, щоб прочитати кроки."]],
+    ["gone", "passed", () => stored(), () => refusedWith("session_gone", 410), "session_gone", [lang === "en" ? `${provider} no longer has this session. The last steps are from` : `${provider} більше не має цієї сесії. Останні кроки станом на`]],
+    ["gone, nothing kept", "passed", () => refusedWith("session_gone", 410), null, "session_gone", [lang === "en" ? "none of its steps were kept here" : "її кроків тут не збережено"]],
+    ["no proof", "running", () => refusedWith("submitter_unknown", 409), null, "submitter_unknown", [lang === "en" ? "open the cloud task from the “…” menu" : "відкрийте хмарну задачу з меню «…»"]],
+  ];
+  setLocale(lang);
+  for (const [name, state, first, then, kind, words] of cases) {
+    answer = url => url.includes("first=1") || !then ? first() : then();
+    const root = await mount(<Placed pipeline={lane(runtime, state)} />);
+    // A moment passes before anything is said of a provider that has not answered yet.
+    if (name === "asking") { expect(notice()).toBeNull(); await pass(1_500, 100); }
+    expect([name, all("[data-feed-notice]").length, notice()?.dataset.feedNotice]).toEqual([name, 1, kind]);
+    for (const part of words) expect(notice()!.textContent).toContain(part);
+    // Not today's, so the day is said too.
+    if (first().ok) { expect([name, notice()!.textContent!.includes(lang === "en" ? "31 Oct" : "31 жовт")]).toEqual([name, true]); expect(feed().textContent).toContain("Reading the brief."); }
+    // Kept steps of a stage that runs say nothing of what it does now: no pill and no activity strip.
+    if (state === "running") expect([name, all("[data-live-tail-pill]").length, all("[data-turn-status]").length]).toEqual([name, 0, 0]);
+    act(() => root.unmount()); mounted.splice(mounted.indexOf(root), 1); dom.document.body.replaceChildren();
+  }
+});
+
+test("a provider that answers takes the line about kept steps away", async () => {
+  answer = url => url.includes("first=1") ? stored() : Response.json({ steps: [prose("2", "Reading the brief."), prose("3", "Now the test.")], before: null, live: true });
+  await mount(<Placed pipeline={lane()} />);
+  expect(notice()).toBeNull();
+  expect(feed().textContent!.split("Reading the brief.")).toHaveLength(2);
+  expect(feed().textContent).toContain("Now the test.");
+  expect(all("[data-live-tail-pill]")).toHaveLength(1);
 });

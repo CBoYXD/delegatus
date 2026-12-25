@@ -23,8 +23,8 @@ const line = (id: string, words = id) => JSON.stringify({ type: "assistant", uui
 const step = (id: string, words?: string): CloudTranscriptStep => ({ id, kind: "step", lines: [line(id, words)] });
 const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, index) => step(String(from + index)));
 
-type Read = { at: number; before: string | null; limit: number; signal: AbortSignal };
-let session: CloudTranscriptStep[], live: boolean, reads: Read[], answer: ((read: Read) => Response | Promise<Response> | null) | null;
+type Read = { at: number; before: string | null; limit: number; first: boolean; signal: AbortSignal };
+let session: CloudTranscriptStep[], live: boolean, reads: Read[], answer: ((read: Read) => Response | Promise<Response | null> | null) | null;
 let root: Root | null = null, state: CloudTailState;
 /** Looks at every state the feed is ever given, not only the one a wait ends on. */
 let watch: ((tail: CloudTailState) => void) | null = null;
@@ -61,7 +61,7 @@ beforeEach(() => {
   hidden = false; session = range(1, 3); live = true; reads = []; answer = null; watch = null;
   globalThis.fetch = (async (target: string, init: RequestInit) => {
     const query = new URL(target, "http://localhost").searchParams;
-    const read = { at: Date.now(), before: query.get("before"), limit: Number(query.get("limit")), signal: init.signal! };
+    const read = { at: Date.now(), before: query.get("before"), limit: Number(query.get("limit")), first: query.get("first") === "1", signal: init.signal! };
     reads.push(read);
     const scripted = await answer?.(read);
     if (scripted) return scripted;
@@ -169,14 +169,14 @@ test("steps missed beyond five pages leave one marker, in the reader's language,
   session = range(1, 1_000);
   await pass(5_000); setHidden(false); await pass(250);
   expect(reads).toHaveLength(6);
-  const at = state.lines.indexOf(gapLine("claude-cloud", "en"));
+  const at = state.lines.indexOf(gapLine("en"));
   expect(at).toBe(3);
   expect(state.lines.slice(0, 3)).toEqual(range(1, 3).flatMap(entry => entry.lines));
   expect(state.lines.slice(4)).toEqual(range(1_000 - 420 + 1, 1_000).flatMap(entry => entry.lines));
   act(() => setLocale("uk"));
-  expect(state.lines[at]).toBe(gapLine("claude-cloud", "uk"));
+  expect(state.lines[at]).toBe(gapLine("uk"));
   await pass(5_000);
-  expect(state.lines.filter(entry => entry === gapLine("claude-cloud", "uk"))).toHaveLength(1);
+  expect(state.lines.filter(entry => entry === gapLine("uk"))).toHaveLength(1);
 });
 
 test("a 429 is waited out for exactly as long as the provider asked", async () => {
@@ -285,9 +285,9 @@ test("a command that ends far back is settled while the stage still runs, and on
   await open(codex);
   setHidden(true); session = [command("completed"), ...range(1, 700)]; setHidden(false);
   await pass(15_250);
-  const marks = () => state.lines.filter(entry => entry === gapLine("codex-cloud", "en", "unsettled")).length;
-  expect([marks(), state.lines.filter(entry => entry === gapLine("codex-cloud", "en", "missed")).length]).toEqual([1, 1]);
-  expect(state.lines[1]).toBe(gapLine("codex-cloud", "en", "unsettled"));
+  const marks = () => state.lines.filter(entry => entry === gapLine("en", "unsettled")).length;
+  expect([marks(), state.lines.filter(entry => entry === gapLine("en", "missed")).length]).toEqual([1, 1]);
+  expect(state.lines[1]).toBe(gapLine("en", "unsettled"));
   const before = reads.length;
   await pass(15_000);
   // What cannot be reached is not looked for again.
@@ -384,7 +384,7 @@ test("a position the Viewer no longer knows says so and leaves the rest readable
   await open(claude, false);
   answer = () => Response.json({ code: "position_lost" }, { status: 410 });
   expect(await older()).toBe(1); await settle();
-  expect([state.lines[0], state.linesStart, state.hasMore, state.refused]).toEqual([gapLine("claude-cloud", "en", "older"), -1, false, null]);
+  expect([state.lines[0], state.linesStart, state.hasMore, state.refused]).toEqual([gapLine("en", "older"), -1, false, null]);
   expect(state.lines).toHaveLength(101);
 });
 
@@ -408,7 +408,7 @@ test("sustained refresh and paging stay within the retained window, and what it 
   const seen = new Set(state.lines);
   while (state.hasMore) { await older(); await settle(); for (const entry of state.lines) seen.add(entry); expect(state.lines.length).toBeLessThanOrEqual(most + 1); }
   expect(state.lines[0]).toBe(drawn[0]!);
-  expect(state.lines.at(-1)).toBe(gapLine("claude-cloud", "en", "newer"));
+  expect(state.lines.at(-1)).toBe(gapLine("en", "newer"));
   expect(seen.size - 1).toBe(drawn.length);
   // A reader who is far back is left alone, and the end is read afresh on return.
   const before = reads.length; await pass(60_000);
@@ -439,7 +439,7 @@ test("a reader far back in a full window keeps what is on screen while the stage
   await pass(5_250);
   expect(state.lines[0]).toBe(first!);
   expect(state.lines).toHaveLength(TRANSCRIPT_RETAINED.steps + 1);
-  expect(state.lines.at(-1)).toBe(gapLine("claude-cloud", "en", "newer"));
+  expect(state.lines.at(-1)).toBe(gapLine("en", "newer"));
   await open(claude, true); await pass(250);
   expect(state.lines.at(-1)).toBe(session.at(-1)!.lines[0]!);
   session = range(1, 1_411); await pass(5_250);
@@ -458,7 +458,7 @@ test.each([true, false])("detached return backs off after 503 (stage running: %p
   while (state.lines.length < 1_000) { await older(); await settle(); }
   session = range(1, 1_410);
   await pass(5_250);
-  expect(state.lines.at(-1)).toBe(gapLine("claude-cloud", "en", "newer"));
+  expect(state.lines.at(-1)).toBe(gapLine("en", "newer"));
   live = running;
   answer = () => Response.json({ code: "unavailable" }, { status: 503 });
   const from = reads.length;
@@ -517,9 +517,9 @@ test("one step heavier than a page is named in its place, and the steps around i
   session = [step("1"), huge, ...range(3, 120)];
   await open(codex, false);
   expect(await older()).toBeGreaterThan(0); await settle();
-  expect([state.lines[0], state.lines[1], state.lines[2]]).toEqual([step("1").lines[0]!, gapLine("codex-cloud", "en", "large"), step("3").lines[0]!]);
+  expect([state.lines[0], state.lines[1], state.lines[2]]).toEqual([step("1").lines[0]!, gapLine("en", "large"), step("3").lines[0]!]);
   act(() => setLocale("uk"));
-  expect(state.lines[1]).toBe(gapLine("codex-cloud", "uk", "large"));
+  expect(state.lines[1]).toBe(gapLine("uk", "large"));
   // It ends, and nothing looks for its end any longer.
   session = [step("1"), { ...huge, open: undefined }, ...range(3, 120)];
   await pass(15_250);
@@ -571,4 +571,99 @@ test("the merge keeps identity when nothing changed and follows the provider's o
   expect(gapped.map(entry => entry.kind)).toEqual(["step", "step", "step", "step", "step", "gap", "step", "step"]);
   // A later stretch that covers both sides of a marker closes it.
   expect(mergeNewest(gapped, range(4, 10), false).map(entry => entry.id)).toEqual(range(1, 10).map(entry => entry.id));
+});
+
+/* ── Steps kept on this machine ── */
+
+const KEPT_AT = Date.UTC(2026, 9, 31, 9);
+const kept_ = (from: number, to: number, over: Record<string, unknown> = {}) => Response.json({ steps: range(from, to), before: from > 1 ? String(from - 1) : null, live, stored: { at: KEPT_AT }, ...over });
+const shown = () => state.lines.map(text => (JSON.parse(text) as { uuid?: string }).uuid ?? "gap");
+const span = (from: number, to: number) => range(from, to).map(({ id }) => id);
+
+test("kept steps are on screen before the provider answers, and what it answers joins them without doubles", async () => {
+  session = range(1, 12);
+  let release!: () => void;
+  const answered = new Promise<void>(resolve => { release = resolve; });
+  answer = async read => { if (read.first) return kept_(5, 10); await answered; return null; };
+  await open(claude);
+  expect(reads.map(({ first, before, limit }) => ({ first, before, limit }))).toEqual([{ first: true, before: null, limit: 100 }, { first: false, before: null, limit: 20 }]);
+  // Whether more may come is the provider's to say; until then the steps are as old as their line says.
+  expect({ shown: shown(), live: state.live, loading: state.loading, readAt: state.readAt, stored: state.stored, asking: state.asking }).toEqual({ shown: span(5, 10), live: null, loading: false, readAt: KEPT_AT, stored: { at: KEPT_AT }, asking: false });
+  await pass(1_250);
+  expect(state.asking).toBe(false);
+  await pass(500);
+  expect(state.asking).toBe(true);
+  release(); await settle();
+  expect({ shown: shown(), live: state.live, stored: state.stored, asking: state.asking, readAt: state.readAt === Date.now() }).toEqual({ shown: span(1, 12), live: true, stored: null, asking: false, readAt: true });
+  await pass(5_000);
+  expect(reads.map(({ first }) => first)).toEqual([true, false, false]);
+});
+
+test("a stage kept whole is read once and never asked about again, its earlier steps included", async () => {
+  live = false;
+  answer = read => read.before === null ? kept_(101, 200, { before: "100", stored: { at: KEPT_AT, whole: true, cut: true } }) : kept_(1, 100);
+  await open(claude);
+  await pass(120_000);
+  expect(reads).toHaveLength(1);
+  expect({ live: state.live, stored: state.stored, readAt: state.readAt }).toEqual({ live: false, stored: { at: KEPT_AT, whole: true, cut: true }, readAt: KEPT_AT });
+  expect(await older()).toBe(100);
+  expect([shown(), state.hasMore, reads.length]).toEqual([span(1, 200), false, 2]);
+});
+
+test("without the provider the kept steps stay with the time they are from, and it is asked again until it answers", async () => {
+  let down: Response | (() => Response) = () => Response.json({ code: "unavailable" }, { status: 503 });
+  answer = read => read.first ? kept_(1, 3) : (down as () => Response)();
+  await open(claude);
+  expect({ shown: shown(), late: state.late?.reason, readAt: state.readAt }).toEqual({ shown: span(1, 3), late: "unavailable", readAt: KEPT_AT });
+  down = () => Response.json({ code: "account_unavailable" }, { status: 503 });
+  await pass(10_000);
+  expect(state.late?.reason).toBe("account");
+  session = range(1, 4);
+  answer = null;
+  await pass(20_000);
+  expect({ shown: shown(), late: state.late, stored: state.stored }).toEqual({ shown: span(1, 4), late: null, stored: null });
+});
+
+test("a stretch nobody read is marked where it is when the way back steps over it", async () => {
+  answer = read => read.first ? kept_(81, 90, { before: "80" }) : read.before === "80" ? kept_(11, 20, { gap: true, before: "10" }) : read.before === "10" ? kept_(1, 10) : Response.json({ code: "unavailable" }, { status: 503 });
+  await open(claude);
+  expect(await older()).toBe(11);
+  expect(shown()).toEqual([...span(11, 20), "gap", ...span(81, 90)]);
+  expect(state.lines[10]).toBe(gapLine("en", "stored"));
+  expect(await older()).toBe(10);
+  expect(shown()).toEqual([...span(1, 20), "gap", ...span(81, 90)]);
+});
+
+test("a session that is gone ends the asking and leaves what is kept to be read back", async () => {
+  live = false;
+  answer = read => read.first ? kept_(11, 20) : read.before === "10" ? kept_(6, 10) : Response.json({ code: "session_gone" }, { status: 410 });
+  await open(claude);
+  expect({ refused: state.refused, shown: shown(), hasMore: state.hasMore }).toEqual({ refused: "session_gone", shown: span(11, 20), hasMore: true });
+  const asked = reads.length;
+  await pass(60_000);
+  expect(reads).toHaveLength(asked);
+  await older();
+  expect([shown(), state.hasMore]).toEqual([span(6, 20), true]);
+  // Before that nothing is kept and nobody is left to ask.
+  expect(await older()).toBe(0);
+  expect([shown(), state.hasMore]).toEqual([span(6, 20), false]);
+});
+
+test("a reader who returns to the end is shown what is kept of it first", async () => {
+  session = Array.from({ length: 1_400 }, (_, index) => step(String(index + 1)));
+  await open(claude, false);
+  for (let page = 0; page < 11; page++) await older();
+  expect(state.lines.at(-1)).toBe(gapLine("en", "newer"));
+  reads = [];
+  await open(claude, true);
+  await settle();
+  expect(reads[0]).toMatchObject({ first: true, before: null });
+  expect(shown().at(-1)).toBe("1400");
+});
+
+test("a marker's words stand in the feed for both providers, and not folded into a system row", () => {
+  for (const engine of ["claude", "codex"] as const) for (const what of ["missed", "newer", "older", "unsettled", "large", "stored"] as const) {
+    const items = buildFeed({ engine, fmt: engine, path: "cloud", activity: "idle" } as FileEntry, [gapLine("en", what)], false, "").items;
+    expect(items).toEqual([expect.objectContaining({ kind: "note", text: (JSON.parse(gapLine("en", what)) as { text: string }).text })]);
+  }
 });

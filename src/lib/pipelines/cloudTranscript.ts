@@ -1,17 +1,23 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { claudeAccountListed, listClaudeAccountsAsync } from "@/lib/accounts/claude";
+import { codexAccountListed, listCodexAccounts } from "@/lib/accounts/codex";
 import { accountManager } from "@/lib/accounts/manager";
+import { accountProjectBindings, allowedAccountIdsForProject } from "@/lib/accounts/projectBindings";
+import { installationKey } from "@/lib/agent/operatorSession";
+import { statePath } from "@/lib/configDir";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { hardenedRedact } from "@/lib/view/compactText";
-import { HostedCloudError, HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, HostedSubmitterUnknown, withoutCredentials } from "./cloudHostedErrors";
+import { HostedCloudError, HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, HostedSessionGone, HostedSubmitterUnknown, withoutCredentials } from "./cloudHostedErrors";
 import { cloudEngine, cloudTurnRunning, isCloudRuntime, stageExecution, type CloudRuntime, type CloudStageAttempt, type CloudStageClient, type CloudTranscriptEntry, type CloudTranscriptPage } from "./cloudStage";
 import { TRANSCRIPT_BACKOFF_MAX_MS, TRANSCRIPT_REFUSALS, type CloudTranscriptRefusalCode, type CloudTranscriptReply, type CloudTranscriptStep } from "./cloudTranscriptContract";
+import { cloudTranscriptStore, createCloudTranscriptStore, keptStep, keptStretch, type CloudAttemptKey, type CloudKeepOutcome, type CloudTranscriptStore, type KeptConversation, type KeptStep } from "./cloudTranscriptStore";
 import { cleanStructuredText } from "./cloudStructuredText";
 import type { Pipeline, PipelineStage, PipelineStageAttempt } from "./types";
 
-/* A cloud stage's steps, read from its provider while somebody has the window
- * open, and turned into the records the feed already parses for a local
- * conversation. Nothing here is written: no transcript, no index, no pipeline
- * record. Every string is redacted before a line is built from it. */
+/* A cloud stage's steps, read from its provider and turned into the records the
+ * feed already parses for a local conversation. Every string is redacted before
+ * a line is built from it, and those lines are what `cloudTranscriptStore.ts`
+ * keeps on this machine: no search index, no Activity, no pipeline record. */
 
 type Row = Record<string, unknown>;
 const record = (value: unknown): Row => value && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
@@ -204,29 +210,47 @@ export async function transcriptSteps(runtime: CloudRuntime, page: CloudTranscri
 
 /* ── Continuations ──────────────────────────────────────────────────────── */
 
-/** A provider's continuation is its own text: nobody here knows what it encodes,
- * and the browser sends it back in an address. It leaves sealed, for its task
- * only. The key lives as long as the process, so a restart ends the pages a
- * window held; the window says so and is opened again. */
+/** A place in a conversation: the step a page further back ends at, and the
+ * provider's own continuation from there. That continuation is its own text:
+ * nobody here knows what it encodes, and the browser sends it back in an address.
+ * It leaves sealed, and is written sealed, for its task only. */
 export type TranscriptPositions = { seal: (value: string, task: string) => string; open: (sealed: string, task: string) => string | null };
-const POSITION_LIMIT = 4_096;
-export function sealedPositions(key = randomBytes(32)): TranscriptPositions {
+const CURSOR_LIMIT = 4_096;
+export function sealedPositions(key: Buffer | (() => Buffer) = randomBytes(32)): TranscriptPositions {
+  const secret = typeof key === "function" ? key : () => key;
   return {
     seal: (value, task) => {
-      if (value.length > POSITION_LIMIT) throw new HostedCloudError("Cloud transcript continuation is too long", "invalid");
-      const iv = randomBytes(12), cipher = createCipheriv("aes-256-gcm", key, iv, { authTagLength: 16 }).setAAD(Buffer.from(task));
+      const iv = randomBytes(12), cipher = createCipheriv("aes-256-gcm", secret(), iv, { authTagLength: 16 }).setAAD(Buffer.from(task));
       const body = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
       return Buffer.concat([iv, cipher.getAuthTag(), body]).toString("base64url");
     },
     open: (sealed, task) => {
       try {
         const bytes = Buffer.from(sealed, "base64url");
-        const cipher = createDecipheriv("aes-256-gcm", key, bytes.subarray(0, 12), { authTagLength: 16 }).setAAD(Buffer.from(task)).setAuthTag(bytes.subarray(12, 28));
+        const cipher = createDecipheriv("aes-256-gcm", secret(), bytes.subarray(0, 12), { authTagLength: 16 }).setAAD(Buffer.from(task)).setAuthTag(bytes.subarray(12, 28));
         return Buffer.concat([cipher.update(bytes.subarray(28)), cipher.final()]).toString("utf8");
       } catch { return null; }
     },
   };
 }
+
+/** The installation's own key, so a position outlives a restart and an update.
+ * Without its file, positions last as long as the process, as they once did. */
+function installationPositions(): TranscriptPositions {
+  let known: { file: string; key: Buffer } | null = null;
+  return sealedPositions(() => {
+    const file = statePath("operator-session-key");
+    if (known?.file === file) return known.key;
+    let key: Buffer;
+    try { key = installationKey("cloud-transcript-position:v1"); }
+    catch (error) { console.error("[cloud conversations] positions will not outlive this process:", (error as NodeJS.ErrnoException).code ?? "key unavailable"); key = randomBytes(32); }
+    known = { file, key };
+    return key;
+  });
+}
+
+export type TranscriptPosition = { step: string | null; cursor: string | null };
+type Position = TranscriptPosition;
 
 /* ── The read ───────────────────────────────────────────────────────────── */
 
@@ -234,49 +258,80 @@ export class CloudTranscriptRefusal extends Error {
   constructor(readonly code: CloudTranscriptRefusalCode, readonly retryAfterMs?: number) { super(TRANSCRIPT_REFUSALS[code].error); }
 }
 
-export type CloudTranscriptRequest = { pipelineId: string; stageId: string; attempt: number; before: string | null; limit: number; signal: AbortSignal };
+export type CloudTranscriptRequest = { pipelineId: string; stageId: string; attempt: number; before: string | null; limit: number; signal: AbortSignal;
+  /** The conversation is being opened: what this machine keeps is answered at once, however old. */
+  first?: boolean };
+/** Whether the account may be read for this project at all, asked before kept steps are shown. */
+export type AccountStanding = { kind: "forbidden" } | { kind: "removed" } | { kind: "present"; account: AccountContext };
+type AccountQuestion<T> = (pipeline: Pipeline, runtime: CloudRuntime, attempt: PipelineStageAttempt, cloud: CloudStageAttempt) => T;
 export type CloudTranscriptPorts = {
   pipeline: (id: string) => Pipeline | null | Promise<Pipeline | null>;
   client: (runtime: CloudRuntime) => CloudStageClient | Promise<CloudStageClient>;
-  account: (pipeline: Pipeline, runtime: CloudRuntime, attempt: PipelineStageAttempt, cloud: CloudStageAttempt) => AccountContext | null;
+  account: AccountQuestion<AccountContext | null>;
+  standing: AccountQuestion<AccountStanding | Promise<AccountStanding>>;
   now: () => number;
   positions: TranscriptPositions;
+  store: CloudTranscriptStore;
 };
 
 /** The subscription that submitted the task, while this project may still use it. */
 function submittingAccount(pipeline: Pipeline, runtime: CloudRuntime, attempt: PipelineStageAttempt, cloud: CloudStageAttempt): AccountContext | null {
   const requestedId = cloud.accountId ?? attempt.accountId;
   if (!requestedId) return null;
-  const resolution = accountManager.resolveProjectSpawn(cloudEngine(runtime), { project: pipeline.project, requestedId, model: attempt.effectiveRole.model, requireCapacity: false });
-  return resolution.kind === "available" && resolution.account.accountId === requestedId ? resolution.account : null;
+  // A signed-out or removed account has no context to spawn with; that is an answer here, not a failure.
+  try {
+    const resolution = accountManager.resolveProjectSpawn(cloudEngine(runtime), { project: pipeline.project, requestedId, model: attempt.effectiveRole.model, requireCapacity: false });
+    return resolution.kind === "available" && resolution.account.accountId === requestedId ? resolution.account : null;
+  } catch { return null; }
 }
 
-const productionPorts: Omit<CloudTranscriptPorts, "positions"> = {
+/** The same project rule without the sign-in: kept steps are shown while the account rests, is hidden or is signed out. */
+async function accountStanding(pipeline: Pipeline, runtime: CloudRuntime, attempt: PipelineStageAttempt, cloud: CloudStageAttempt): Promise<AccountStanding> {
+  const id = cloud.accountId ?? attempt.accountId, engine = cloudEngine(runtime);
+  if (!id) return { kind: "forbidden" };
+  if (!(engine === "claude" ? claudeAccountListed(id) : codexAccountListed(id))) return { kind: "removed" };
+  const allowed = allowedAccountIdsForProject(pipeline.project, engine, accountProjectBindings());
+  if (allowed !== null && !allowed.includes(id)) return { kind: "forbidden" };
+  if (engine === "claude") {
+    const found = (await listClaudeAccountsAsync(new Set([id])))[0];
+    return found ? { kind: "present", account: { engine, accountId: id, kind: found.kind, home: found.home, transcriptRoot: found.projectsDir, env: { NODE_ENV: process.env.NODE_ENV }, ...(found.provider ? { claudeProvider: found.provider } : {}) } } : { kind: "removed" };
+  }
+  const found = listCodexAccounts(new Set([id]))[0];
+  return found ? { kind: "present", account: { engine, accountId: id, kind: found.kind, home: found.home, transcriptRoot: found.sessionsDir, env: { NODE_ENV: process.env.NODE_ENV } } } : { kind: "removed" };
+}
+
+const productionPorts: Omit<CloudTranscriptPorts, "positions" | "store" | "standing"> = {
   pipeline: async id => (await import("./store")).findPipelineRecord(id),
   client: async runtime => runtime === "claude-cloud" ? (await import("./cloudClaudeClient")).claudeCloudStageClient : (await import("./cloudHostedClient")).hostedCloudStageClient,
   account: submittingAccount,
   now: () => Date.now(),
 };
 
-function findAttempt(pipeline: Pipeline | null, stageId: string, n: number): { stage: PipelineStage; attempt: PipelineStageAttempt; cloud: CloudStageAttempt; runtime: CloudRuntime } {
+type FoundAttempt = { stage: PipelineStage; attempt: PipelineStageAttempt; cloud: CloudStageAttempt; runtime: CloudRuntime };
+export function cloudAttemptOf(pipeline: Pipeline | null, stageId: string, n: number): FoundAttempt | null {
   const stage = pipeline?.stages.find(candidate => candidate.id === stageId);
   const attempt = pipeline?.runs.find(run => run.stageId === stageId)?.attempts.find(candidate => candidate.n === n);
   const cloud = attempt?.cloud;
-  if (!stage || !attempt || !cloud?.taskId || !cloud.thread || stageExecution(stage, attempt).executionRuntime !== "cloud") throw new CloudTranscriptRefusal("not_found");
+  if (!stage || !attempt || !cloud?.taskId || !cloud.thread || stageExecution(stage, attempt).executionRuntime !== "cloud") return null;
   const declared = attempt.definition?.runtime ?? stage.runtime;
   return { stage, attempt, cloud, runtime: isCloudRuntime(declared) ? declared : "codex-cloud" };
 }
+export const cloudAttemptKey = (pipeline: Pipeline, { stage, attempt, cloud }: Pick<FoundAttempt, "stage" | "attempt" | "cloud">): CloudAttemptKey =>
+  ({ pipeline: pipeline.id, stage: stage.id, attempt: attempt.n, task: cloud.taskId!, thread: cloud.thread!.threadId, turn: cloud.thread!.turnId });
 
-type SharedRead = { result: Promise<Omit<CloudTranscriptReply, "live">>; abort: AbortController; readers: number };
+/** `start`: the provider said nothing stands before this page. */
+type ReadPage = { steps: CloudTranscriptStep[]; position: Position | null; start: boolean; kept: CloudKeepOutcome };
+type SharedRead = { result: Promise<ReadPage>; abort: AbortController; readers: number };
+/** What belongs to the accounts, whoever reads: the slots, the 429 waits, and which reads windows are waiting for. */
+type Shared = { shared: Map<string, SharedRead>; resting: Map<string, number>; waiting: (() => void)[]; active: number; windows: number };
+const freshShared = (): Shared => ({ shared: new Map(), resting: new Map(), waiting: [], active: 0, windows: 0 });
 
 /** One reader per process: its two slots and its 429 waits belong to the accounts, whoever has a window open. */
-export function createCloudTranscriptReader(overrides: Partial<CloudTranscriptPorts> = {}) {
-  const ports: CloudTranscriptPorts = { positions: sealedPositions(), ...productionPorts, ...overrides };
-  const shared = new Map<string, SharedRead>();
-  /** Account to the time its 429 allows the next read. Entries leave when they expire. */
-  const resting = new Map<string, number>();
-  const waiting: (() => void)[] = [];
-  let active = 0;
+export function createCloudTranscriptAccess(overrides: Partial<CloudTranscriptPorts> = {}, common: Shared = freshShared()) {
+  const { account: accountOf } = overrides;
+  const ports: CloudTranscriptPorts = { positions: sealedPositions(), store: overrides.store ?? createCloudTranscriptStore(), standing: accountOf
+    ? (...asked) => { const account = accountOf(...asked); return account ? { kind: "present", account } : { kind: "forbidden" }; } : accountStanding, ...productionPorts, ...overrides };
+  const { shared, resting, waiting } = common;
 
   const rest = (account: string) => {
     for (const [key, until] of resting) if (until <= ports.now()) resting.delete(key);
@@ -284,7 +339,7 @@ export function createCloudTranscriptReader(overrides: Partial<CloudTranscriptPo
     if (until !== undefined) throw new CloudTranscriptRefusal("rate_limited", until - ports.now());
   };
   async function slot<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
-    if (active >= PARALLEL_READS) {
+    if (common.active >= PARALLEL_READS) {
       if (waiting.length >= WAITING_READS) throw new CloudTranscriptRefusal("unavailable");
       await new Promise<void>((resolve, reject) => {
         const go = () => { signal.removeEventListener("abort", stop); resolve(); };
@@ -293,77 +348,164 @@ export function createCloudTranscriptReader(overrides: Partial<CloudTranscriptPo
         signal.addEventListener("abort", stop, { once: true });
         if (signal.aborted) stop();
       });
-    } else active++;
+    } else common.active++;
     // A finished read hands its slot straight to the next one waiting.
-    try { return await run(); } finally { const next = waiting.shift(); if (next) next(); else active--; }
+    try { return await run(); } finally { const next = waiting.shift(); if (next) next(); else common.active--; }
   }
 
-  async function fetchPage(request: CloudTranscriptRequest, account: AccountContext, runtime: CloudRuntime, cloud: CloudStageAttempt, assertCurrent: () => void, signal: AbortSignal): Promise<CloudTranscriptPage> {
+  type Asked = FoundAttempt & { pipeline: Pipeline; key: CloudAttemptKey; live: boolean };
+
+  /** One page from the provider, kept before it is answered. `end`: nothing newer than the page is known to exist. */
+  async function fetchPage(asked: Asked, position: Position | null, end: boolean, wanted: number, signal: AbortSignal): Promise<ReadPage> {
+    const { pipeline, runtime, attempt, cloud, key } = asked;
+    const account = ports.account(pipeline, runtime, attempt, cloud);
+    if (!account) throw new CloudTranscriptRefusal("account_unavailable");
+    const assertCurrent = () => {
+      const current = ports.account(pipeline, runtime, attempt, cloud);
+      if (current?.accountId !== account.accountId || current.home !== account.home) throw new CloudTranscriptRefusal("account_unavailable");
+    };
     const client = await ports.client(runtime);
     if (!client.readTranscript) throw new CloudTranscriptRefusal("not_found");
-    const key = `${account.engine}:${account.accountId}`;
-    return slot(signal, async () => {
-      for (let limit = request.limit; ; limit = Math.max(1, Math.floor(limit / 4))) {
-        rest(key);
+    const owner = `${account.engine}:${account.accountId}`, before = position?.cursor ?? null;
+    const provenBy = runtime === "claude-cloud" && !cloud.claudeSubmission?.login ? (await ports.store.load(key))?.who : undefined;
+    const [page, turn] = await slot(signal, async (): Promise<[CloudTranscriptPage, number]> => {
+      for (let limit = wanted; ; limit = Math.max(1, Math.floor(limit / 4))) {
+        rest(owner);
+        const turn = ports.store.begin();
         try {
-          return await client.readTranscript!({ taskId: cloud.taskId!, thread: structuredClone(cloud.thread!), environmentId: cloud.environmentId, branch: cloud.branch, headSha: cloud.headSha,
-            ...(cloud.environmentPrincipal ? { environmentPrincipal: cloud.environmentPrincipal } : {}),
+          return [await client.readTranscript!({ taskId: cloud.taskId!, thread: structuredClone(cloud.thread!), environmentId: cloud.environmentId, branch: cloud.branch, headSha: cloud.headSha,
+            ...(cloud.environmentPrincipal ? { environmentPrincipal: cloud.environmentPrincipal } : {}), ...(provenBy ? { provenBy } : {}),
             ...(cloud.claudeSubmission ? { claudeSubmission: { nonce: cloud.claudeSubmission.nonce, login: cloud.claudeSubmission.login } } : {}), account, assertCurrent,
-            signal: AbortSignal.any([signal, AbortSignal.timeout(READ_DEADLINE_MS)]), before: request.before, limit });
+            signal: AbortSignal.any([signal, AbortSignal.timeout(READ_DEADLINE_MS)]), before, limit }), turn];
         } catch (error) {
           if (error instanceof HostedRateLimit) {
             // Two reads may be refused at once; the later of their deadlines holds for both.
-            const now = ports.now(), until = Math.max(resting.get(key) ?? 0, now + (error.retryAfterMs ?? TRANSCRIPT_BACKOFF_MAX_MS));
-            resting.set(key, until);
+            const now = ports.now(), until = Math.max(resting.get(owner) ?? 0, now + (error.retryAfterMs ?? TRANSCRIPT_BACKOFF_MAX_MS));
+            resting.set(owner, until);
             throw new CloudTranscriptRefusal("rate_limited", until - now);
           }
-          if (error instanceof HostedLoginChanged) throw new CloudTranscriptRefusal("login_changed");
+          if (error instanceof HostedLoginChanged) {
+            // The provider named somebody else as this attempt's sender: what was kept under the present sign-in is not theirs to see.
+            if (error.sender) await ports.store.claim(key, error.sender);
+            throw new CloudTranscriptRefusal("login_changed");
+          }
           if (error instanceof HostedSubmitterUnknown) throw new CloudTranscriptRefusal("submitter_unknown");
+          // A session that still runs is there, whatever one answer says.
+          if (error instanceof HostedSessionGone && !asked.live) throw new CloudTranscriptRefusal("session_gone");
+          if (error instanceof HostedCloudError && error.category === "account-limit") throw new CloudTranscriptRefusal("account_unavailable");
           // Embedded pictures can push a page past the byte limit; fewer steps then fit.
           if (error instanceof HostedReplyTooLarge && limit > 1 && !signal.aborted) continue;
           throw error;
         }
       }
     });
+    const steps = await transcriptSteps(runtime, page), repeated = page.before !== null && page.before === before;
+    // A provider that repeats itself ends the way back, and says nothing of where the session starts.
+    const cursor = repeated ? null : page.before;
+    if (cursor !== null && cursor.length > CURSOR_LIMIT) throw new HostedCloudError("Cloud transcript continuation is too long", "invalid");
+    // Every newer page was empty and nothing is kept: these are the newest steps there are.
+    const newest = end || position?.step === null && !(await ports.store.load(key))?.steps.length;
+    const kept = page.who ? await ports.store.keep(key, { who: page.who, turn, after: newest ? null : position?.step ?? "", steps, start: page.before === null, at: ports.now(),
+      ...(cursor === null ? {} : { before: ports.positions.seal(cursor, cloud.taskId!) }) }) : "off";
+    return { steps, kept, start: page.before === null, position: cursor === null ? null : { step: steps[0]?.id ?? position?.step ?? null, cursor } };
   }
 
-  return async function readCloudTranscript(asked: CloudTranscriptRequest): Promise<CloudTranscriptReply> {
-    const pipeline = await ports.pipeline(asked.pipelineId);
-    const { attempt, cloud, runtime } = findAttempt(pipeline, asked.stageId, asked.attempt);
-    const before = asked.before === null ? null : ports.positions.open(asked.before, cloud.taskId!);
-    if (asked.before !== null && before === null) throw new CloudTranscriptRefusal("position_lost");
-    const request = { ...asked, before };
-    // Judged before the read: a turn that had ended by now has no step this page can miss.
-    const live = cloudTurnRunning(pipeline!, attempt);
-    const account = ports.account(pipeline!, runtime, attempt, cloud);
-    if (!account) throw new CloudTranscriptRefusal("account_unavailable");
-    const assertCurrent = () => {
-      const current = ports.account(pipeline!, runtime, attempt, cloud);
-      if (current?.accountId !== account.accountId || current.home !== account.home) throw new CloudTranscriptRefusal("account_unavailable");
-    };
+  /** Identical reads share one request, which stops when the last window that asked for it is gone. */
+  async function providerPage(asked: Asked, position: Position | null, limit: number, signal: AbortSignal): Promise<ReadPage> {
     // The last read of an ended stage never joins one that started while it ran: that page can miss the end.
-    const key = JSON.stringify([pipeline!.id, request.stageId, attempt.n, cloud.taskId, request.before, request.limit, live]);
-    let read = shared.get(key);
+    const name = JSON.stringify([asked.key, position, limit, asked.live]);
+    let read = shared.get(name);
     if (!read) {
       const abort = new AbortController();
-      const started: SharedRead = { abort, readers: 0, result: fetchPage(request, account, runtime, cloud, assertCurrent, abort.signal)
-        .then(async page => ({ steps: await transcriptSteps(runtime, page), before: page.before === null || page.before === request.before ? null : ports.positions.seal(page.before, cloud.taskId!) }))
-        .finally(() => { if (shared.get(key) === started) shared.delete(key); }) };
+      const started: SharedRead = { abort, readers: 0, result: fetchPage(asked, position, position === null, limit, abort.signal).finally(() => { if (shared.get(name) === started) shared.delete(name); }) };
       started.result.catch(() => { /* Every reader below handles it; none may be left. */ });
-      shared.set(key, read = started);
+      shared.set(name, read = started);
     }
     const joined = read;
-    joined.readers++;
-    // The provider read stops when the last window that asked for it is gone.
-    const leave = () => { if (--joined.readers === 0) { joined.abort.abort(); if (shared.get(key) === joined) shared.delete(key); } };
-    request.signal.addEventListener("abort", leave, { once: true });
-    if (request.signal.aborted) leave();
+    joined.readers++; common.windows++;
+    const leave = () => { if (--joined.readers === 0) { joined.abort.abort(); if (shared.get(name) === joined) shared.delete(name); } };
+    signal.addEventListener("abort", leave, { once: true });
+    if (signal.aborted) leave();
+    try { return await joined.result; }
+    catch (error) { throw error instanceof CloudTranscriptRefusal ? error : new CloudTranscriptRefusal("unavailable"); }
+    finally { common.windows--; signal.removeEventListener("abort", leave); }
+  }
+
+  const askedFor = async (pipelineId: string, stageId: string, n: number): Promise<Asked | null> => {
+    const pipeline = await ports.pipeline(pipelineId), found = cloudAttemptOf(pipeline, stageId, n);
+    // Judged before the read: a turn that had ended by now has no step this page can miss.
+    return found && { ...found, pipeline: pipeline!, key: cloudAttemptKey(pipeline!, found), live: cloudTurnRunning(pipeline!, found.attempt) };
+  };
+
+  /** Kept steps pass the check a live read does, with what this machine knows. Null while it cannot say who is signed in. */
+  async function mayShow({ pipeline, runtime, attempt, cloud }: Asked, kept: KeptConversation, signal: AbortSignal): Promise<true | null> {
+    const standing = await ports.standing(pipeline, runtime, attempt, cloud);
+    if (standing.kind === "forbidden") throw new CloudTranscriptRefusal("account_unavailable");
+    if (standing.kind === "removed") return true;
+    const present = await (await ports.client(runtime)).signedIn?.({ account: standing.account, signal }) ?? { state: "unknown" as const };
+    if (present.state === "unknown") return null;
+    if (present.state === "somebody" && present.who !== kept.who) throw new CloudTranscriptRefusal("login_changed");
+    return true;
+  }
+
+  async function read(request: CloudTranscriptRequest): Promise<CloudTranscriptReply> {
+    const asked = await askedFor(request.pipelineId, request.stageId, request.attempt);
+    if (!asked) throw new CloudTranscriptRefusal("not_found");
+    const { cloud, key, live } = asked, task = cloud.taskId!, { limit, signal } = request;
+    const position = request.before === null ? null : openPosition(request.before, task);
+    if (request.before !== null && !position) throw new CloudTranscriptRefusal("position_lost");
+    const seal = (at: Position | null) => at && ports.positions.seal(JSON.stringify([at.step !== null && at.step.length > 1_000 ? null : at.step, at.cursor]), task);
+    const fromProvider = async (at: Position | null): Promise<CloudTranscriptReply> => { const page = await providerPage(asked, at, limit, signal); return { steps: page.steps, before: seal(page.position), live }; };
+
+    // An ordinary refresh of a running stage shows nothing kept, so nothing is looked up for it.
+    if (position === null && live && !request.first) return fromProvider(null);
+    const kept = await ports.store.load(key), whole = !live && kept?.collected?.end === "known" && kept.collected.polls === cloud.polls;
+    const from = kept && position?.step != null ? keptStep(kept, position.step) : null;
+    const wanted = position === null ? !!kept?.steps.length && (request.first || whole) : from !== null;
+    if (!kept || !wanted || !await mayShow(asked, kept, signal)) {
+      if (position !== null && position.cursor === null) throw new CloudTranscriptRefusal(from ? "unavailable" : "position_lost");
+      return fromProvider(position);
+    }
+    const answer = (steps: KeptStep[], gap = false): CloudTranscriptReply => {
+      const first = steps[0], cursor = first?.before === undefined ? null : ports.positions.open(first.before, task);
+      return { steps: steps.map(({ step }) => step), before: !first || first.edge === "start" ? null : seal({ step: first.step.id, cursor }), live,
+        stored: { at: kept.at, ...(whole ? { whole } : {}), ...(whole && kept.collected!.cut ? { cut: true as const } : {}) }, ...(gap ? { gap: true as const } : {}) };
+    };
+    if (!from) return answer(keptStretch(kept, null, limit));
+    if (from.edge === "start") return answer([]);
+    const further = keptStretch(kept, from.step.id, limit), gap = from.edge === "unread";
+    // A command kept as running may have ended since, and only the provider can say.
+    if (!gap && (whole || !further.some(({ step }) => step.open))) return answer(further);
+    const cursor = position!.cursor ?? (from.before === undefined ? null : ports.positions.open(from.before, task));
     try {
-      return { ...await joined.result, live };
+      if (cursor === null) throw new CloudTranscriptRefusal("position_lost");
+      return await fromProvider({ step: from.step.id, cursor });
     } catch (error) {
-      throw error instanceof CloudTranscriptRefusal ? error : new CloudTranscriptRefusal("unavailable");
-    } finally { request.signal.removeEventListener("abort", leave); }
+      if (signal.aborted || !further.length || error instanceof CloudTranscriptRefusal && ["login_changed", "submitter_unknown"].includes(error.code)) throw error;
+      return answer(further, gap);
+    }
+  }
+
+  function openPosition(sealed: string, task: string): Position | null {
+    try {
+      const value: unknown = JSON.parse(ports.positions.open(sealed, task) ?? "null");
+      return Array.isArray(value) && value.length === 2 && value.every(part => part === null || typeof part === "string") ? { step: value[0] as string | null, cursor: value[1] as string | null } : null;
+    } catch { return null; }
+  }
+
+  return {
+    read,
+    /** For the collector: one page back through a session whose turn has ended. `end` while every newer page was empty. */
+    page: (asked: Asked, position: Position | null, end: boolean, limit: number, signal: AbortSignal) => fetchPage(asked, position, end, limit, signal),
+    askedFor,
+    windowsReading: () => common.windows > 0,
+    store: ports.store,
   };
 }
+export type CloudTranscriptAccess = ReturnType<typeof createCloudTranscriptAccess>;
+export const createCloudTranscriptReader = (overrides: Partial<CloudTranscriptPorts> = {}) => createCloudTranscriptAccess(overrides).read;
 
-export const readCloudTranscript = createCloudTranscriptReader();
+/** The route and the pipeline controller are separate bundles of one process; the accounts they read under are the same. */
+const processWide = globalThis as typeof globalThis & { __llvCloudTranscriptReads?: Shared };
+export const cloudTranscriptAccess = createCloudTranscriptAccess({ positions: installationPositions(), store: cloudTranscriptStore }, processWide.__llvCloudTranscriptReads ??= freshShared());
+export const readCloudTranscript = cloudTranscriptAccess.read;

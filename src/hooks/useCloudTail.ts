@@ -6,7 +6,7 @@ import { useLocale, type Locale, translate } from "@/lib/i18n";
 import type { CloudRuntime } from "@/lib/pipelines/cloudStage";
 import {
   TRANSCRIPT_BACKOFF_MAX_MS, TRANSCRIPT_CATCH_UP_PAGES, TRANSCRIPT_FINAL_REFUSALS, TRANSCRIPT_OPEN_STEPS, TRANSCRIPT_PAGE_CHARS, TRANSCRIPT_REFRESH, TRANSCRIPT_REFUSALS, TRANSCRIPT_RETAINED,
-  type CloudTranscriptRefusalCode, type CloudTranscriptReply, type CloudTranscriptStep,
+  type CloudTranscriptRefusalCode, type CloudTranscriptReply, type CloudTranscriptStep, type CloudTranscriptStored,
 } from "@/lib/pipelines/cloudTranscriptContract";
 
 import type { LogTailState } from "./useLogTail";
@@ -21,14 +21,16 @@ export interface CloudTailSource {
 
 /** Why steps are absent at a marker: they went by unread, the window let the
  * newest go while the reader is far back, the way further back is gone, a
- * running command's end was never read, or a step alone outweighs a page. */
-export type CloudGap = "missed" | "newer" | "older" | "unsettled" | "large";
+ * running command's end was never read, a step alone outweighs a page, or this
+ * machine keeps steps from before and after them and the provider is silent. */
+export type CloudGap = "missed" | "newer" | "older" | "unsettled" | "large" | "stored";
 /** A step whose place and state are kept and whose text is not: one line stands for it. */
 type HeldStep = CloudTranscriptStep & { large?: true };
 /** A step, or a marker where steps are absent. */
 export type CloudTailStep = HeldStep | { id: string; kind: "gap"; what: CloudGap };
 
-type Late = { reason: "rate_limited" | "unavailable"; retryAt: number };
+/** `account`: nobody is signed in to the account that ran the stage, or it cannot be used now. */
+type Late = { reason: "rate_limited" | "unavailable" | "account"; retryAt: number };
 export interface CloudTailState extends LogTailState {
   /** Null until the first answer; false once the last read of an ended stage landed. */
   live: boolean | null;
@@ -40,6 +42,10 @@ export interface CloudTailState extends LogTailState {
   refused: CloudTranscriptRefusalCode | null;
   /** When the provider last answered (epoch ms). */
   readAt: number | null;
+  /** The steps come from this machine and the provider has not answered since; null once it has. */
+  stored: CloudTranscriptStored | null;
+  /** It has been asked for newer ones for longer than a moment. */
+  asking: boolean;
   /** The provider listed something besides the stage's own input. */
   hasSteps: boolean;
   /** When the newest step read happened (epoch ms); null while none is known. */
@@ -56,6 +62,10 @@ const LONGEST_TIMER_MS = 2 ** 31 - 1;
 /** How often a conversation that is off screen is looked at again, when nothing said it came back. */
 const OFF_SCREEN_LOOK_MS = 1_000;
 const ALWAYS_ON_SCREEN = () => true;
+/** The provider usually answers sooner than this; until then nothing is said about it. */
+const ASKING_AFTER_MS = 1_500;
+/** Refusals that leave what is kept here to be read. */
+const readsOn = (refused: CloudTranscriptRefusalCode | null) => refused === null || refused === "session_gone";
 
 const isOpen = (step: CloudTailStep): boolean => step.kind !== "gap" && step.open === true;
 const lineCount = (step: CloudTailStep): number => (step.kind === "gap" ? 1 : step.lines.length);
@@ -76,11 +86,11 @@ const stepsToRefresh = (steps: readonly CloudTailStep[], usual: number): number 
  * may have moved on between the two reads, so they can overlap: each step stays
  * once, where the newer stretch has it, and as it ended if either says it has.
  */
-function joinPages<Newer extends CloudTailStep>(older: readonly HeldStep[], newer: readonly Newer[]): readonly (HeldStep | Newer)[] {
+function joinPages<Older extends CloudTailStep, Newer extends CloudTailStep>(older: readonly Older[], newer: readonly Newer[]): readonly (Older | Newer)[] {
   const newerIds = new Set(newer.map((step) => step.id)), again = new Map(older.map((step) => [step.id, step] as const));
   return [
     ...older.filter((step) => !newerIds.has(step.id)),
-    ...newer.map((step) => { const other = again.get(step.id); return isOpen(step) && other && !other.open ? other : step; }),
+    ...newer.map((step) => { const other = again.get(step.id); return isOpen(step) && other && !isOpen(other) ? other : step; }),
   ];
 }
 
@@ -176,13 +186,8 @@ export function lastStepTime(steps: readonly CloudTailStep[]): number | null {
   return null;
 }
 
-/** A marker in the feed's own format, drawn as a system row in the reader's language. */
-export function gapLine(runtime: CloudRuntime, locale: Locale, what: CloudGap = "missed"): string {
-  const words = translate(locale, `cloudConversation.gap.${what}`);
-  return runtime === "claude-cloud"
-    ? JSON.stringify({ type: "user", isMeta: true, message: { role: "user", content: words } })
-    : JSON.stringify({ type: "response_item", payload: { type: "message", role: "system", content: [{ type: "input_text", text: words }] } });
-}
+/** A marker as a line of the feed, in the reader's language and in plain sight. */
+export const gapLine = (locale: Locale, what: CloudGap = "missed"): string => JSON.stringify({ type: "cloud_gap", text: translate(locale, `cloudConversation.gap.${what}`) });
 
 class ReadRefused extends Error {
   constructor(readonly code: CloudTranscriptRefusalCode, readonly retryAfterMs: number | null) { super(code); }
@@ -194,9 +199,9 @@ const withinPage = (step: CloudTranscriptStep): HeldStep => (weight(step) > TRAN
 interface PageFit { steps: number }
 
 /** A page the window can hold. The provider continues only from where a page ends, so a heavy one is read again shorter, never cut here. */
-async function readPage(source: CloudTailSource, before: string | null, wanted: number, signal: AbortSignal, fit: PageFit): Promise<CloudTranscriptReply> {
+async function readPage(source: CloudTailSource, before: string | null, wanted: number, signal: AbortSignal, fit: PageFit, first = false): Promise<CloudTranscriptReply> {
   for (let limit = Math.min(wanted, fit.steps); ;) {
-    const page = await requestPage(source, before, limit, signal), chars = weightOf(page.steps);
+    const page = await requestPage(source, before, limit, signal, first), chars = weightOf(page.steps);
     if (chars > TRANSCRIPT_PAGE_CHARS && page.steps.length > 1) {
       // A little below the average, because the steps left may be the heavier ones.
       limit = fit.steps = Math.max(1, Math.min(limit - 1, Math.floor(page.steps.length * 0.9 * TRANSCRIPT_PAGE_CHARS / chars)));
@@ -207,11 +212,12 @@ async function readPage(source: CloudTailSource, before: string | null, wanted: 
   }
 }
 
-async function requestPage(source: CloudTailSource, before: string | null, limit: number, signal: AbortSignal): Promise<CloudTranscriptReply> {
-  const query = new URLSearchParams({ stageId: source.stageId, attempt: String(source.attempt), limit: String(limit), ...(before === null ? {} : { before }) });
+async function requestPage(source: CloudTailSource, before: string | null, limit: number, signal: AbortSignal, first: boolean): Promise<CloudTranscriptReply> {
+  const query = new URLSearchParams({ stageId: source.stageId, attempt: String(source.attempt), limit: String(limit), ...(before === null ? {} : { before }), ...(first ? { first: "1" } : {}) });
   const response = await fetch(`/api/pipelines/${encodeURIComponent(source.pipelineId)}/transcript?${query}`, { cache: "no-store", signal });
   const body = await response.json().catch(() => null) as (Partial<CloudTranscriptReply> & { code?: unknown; retryAfterMs?: unknown }) | null;
-  if (response.ok && body && Array.isArray(body.steps)) return { steps: [...new Map(body.steps.map((step) => [step.id, withinPage(step)])).values()], before: body.before ?? null, live: body.live === true };
+  if (response.ok && body && Array.isArray(body.steps)) return { steps: [...new Map(body.steps.map((step) => [step.id, withinPage(step)])).values()], before: body.before ?? null, live: body.live === true,
+    ...(typeof body.stored?.at === "number" ? { stored: body.stored } : {}), ...(body.gap ? { gap: true as const } : {}) };
   const code = typeof body?.code === "string" && Object.hasOwn(TRANSCRIPT_REFUSALS, body.code) ? body.code as CloudTranscriptRefusalCode
     // No sign-in and no access answer in the gate's own words; reading again changes neither.
     : response.status === 401 || response.status === 403 ? "not_found" : "unavailable";
@@ -230,11 +236,13 @@ interface CloudView extends HeldSteps {
   olderLate: Late | null;
   refused: CloudTranscriptRefusalCode | null;
   readAt: number | null;
+  stored: CloudTranscriptStored | null;
+  asking: boolean;
   changedAt: number | null;
   prependGen: number;
 }
 
-const emptyView = (key: string): CloudView => ({ key, steps: [], start: 0, before: null, cursors: new Map(), detached: false, epoch: 0, seen: 0, loading: true, live: null, late: null, olderLate: null, refused: null, readAt: null, changedAt: null, prependGen: 0 });
+const emptyView = (key: string): CloudView => ({ key, steps: [], start: 0, before: null, cursors: new Map(), detached: false, epoch: 0, seen: 0, loading: true, live: null, late: null, olderLate: null, refused: null, readAt: null, stored: null, asking: false, changedAt: null, prependGen: 0 });
 
 /** When reads may go on after a refusal: a slow-down rests the account, any other failure only its own kind of read. */
 const noRest = () => ({ account: 0, newest: 0, newestFailures: 0, older: 0, olderFailures: 0 });
@@ -249,7 +257,8 @@ const noRest = () => ({ account: 0, newest: 0, newestFailures: 0, older: 0, olde
  * and hidden, parked or scrolled away reads nothing. `running` is the record's
  * word that the attempt runs: a retry resumes the same attempt, so while it
  * says so an earlier last page does not end the reading. A final refusal ends
- * it until the conversation is put away and opened again.
+ * it until the conversation is put away and opened again. What this machine keeps
+ * of it is shown first, and the provider is asked unless that is all there is.
  */
 export function useCloudTail(source: CloudTailSource, following = true, onScreen: () => boolean = ALWAYS_ON_SCREEN, running = false): CloudTailState {
   const { locale } = useLocale();
@@ -289,18 +298,20 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
     const code = error instanceof ReadRefused ? error.code : "unavailable", now = Date.now(), limits = rest.current;
     if (TRANSCRIPT_FINAL_REFUSALS.includes(code)) {
       away.current = false;
-      update({ refused: code, loading: false, late: null, olderLate: null });
+      // Nothing further back is kept, and nobody is left to ask for it.
+      const ended = kind === "older" && code === "session_gone";
+      update({ refused: code, loading: false, late: null, olderLate: null, asking: false, ...(ended ? { before: null } : {}) });
       // A refused older page arrives with no next read due, so the watch for a reopening starts here.
       wake.current();
       return true;
     }
     const failures = kind === "newest" ? limits.newestFailures += 1 : limits.olderFailures += 1;
     const retryAt = now + (error instanceof ReadRefused && error.retryAfterMs !== null ? error.retryAfterMs : Math.min(TRANSCRIPT_BACKOFF_MAX_MS, everyMs * 2 ** Math.min(failures, 6)));
-    const late: Late = { reason: code === "rate_limited" ? code : "unavailable", retryAt };
+    const late: Late = { reason: code === "rate_limited" ? code : code === "account_unavailable" ? "account" : "unavailable", retryAt };
     if (code === "rate_limited") limits.account = Math.max(limits.account, retryAt);
     else limits[kind] = retryAt;
     // An outage met on asking a refused conversation again is read on as any late read is.
-    if (kind === "newest") update({ loading: false, late, ...(askAgain.current ? { refused: null } : {}) });
+    if (kind === "newest") update({ loading: false, late, asking: false, ...(askAgain.current ? { refused: null } : {}) });
     else {
       // A slow-down holds back the newest steps too, while there are any to come.
       update({ olderLate: late, ...(code === "rate_limited" && (viewRef.current.live !== false || runningRef.current) && !viewRef.current.detached ? { late } : {}) });
@@ -334,21 +345,21 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
     let closed = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
-    const refresh = async (signal: AbortSignal) => {
-      const { steps: held, detached, readAt } = viewRef.current;
-      const opening = readAt === null || detached;
+    const refresh = async (signal: AbortSignal): Promise<void> => {
+      const { steps: held, detached } = viewRef.current;
+      const opening = viewRef.current.readAt === null || detached;
       const known = new Set(opening ? [] : held.map((step) => step.id));
       /** Commands this window shows as running, until a page of this read says how they are. */
       const open = new Set(opening ? [] : held.filter((step) => isOpen(step) && !known.has(`gap:end:${step.id}`)).map((step) => step.id));
       const cursors = new Map<string, string>();
-      const read = async (before: string | null, limit: number) => {
-        const page = await readPage(target, before, limit, signal, fit.current);
+      const read = async (before: string | null, limit: number, first = false) => {
+        const page = await readPage(target, before, limit, signal, fit.current, first);
         if (page.steps.length && page.before !== null) cursors.set(page.steps[0]!.id, page.before);
         for (const step of page.steps) open.delete(step.id);
         return page;
       };
-      let page = await read(null, opening ? TRANSCRIPT_OPEN_STEPS : stepsToRefresh(held.filter((step) => !isOpen(step) || open.has(step.id)), refreshSteps));
-      const { live } = page;
+      let page = await read(null, opening ? TRANSCRIPT_OPEN_STEPS : stepsToRefresh(held.filter((step) => !isOpen(step) || open.has(step.id)), refreshSteps), opening);
+      const { live } = page, stored = page.stored ?? null;
       let fresh: readonly HeldStep[] = page.steps;
       const joins = () => !known.size || page.before === null || page.steps.some((step) => known.has(step.id));
       let met = joins();
@@ -360,12 +371,19 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
       if (signal.aborted) return;
       /* Only the question put to a refused conversation lifts its refusal: one that began before the refusal does not. */
       const lifted = askAgain.current ? { refused: null } : {};
-      const current = viewRef.current, answered = { live, loading: false, late: null, ...lifted, readAt: Date.now() };
+      const readAt = stored?.at ?? Date.now();
+      /** Steps kept here from an unfinished read say nothing of the newest ones: whether more may come is known once the provider answers. */
+      const waits = stored !== null && !stored.whole;
+      const current = viewRef.current, answered = { live: waits ? null : live, loading: false, late: null, ...lifted, readAt, stored, asking: false };
       if (opening) {
         // The reader went back again before the end arrived: what is on screen stays.
-        if (current.detached && !followingRef.current) return update({ live, late: null, ...lifted, readAt: Date.now() });
+        if (current.detached && !followingRef.current) return update({ live, late: null, ...lifted, readAt });
         const start = current.seen ? current.seen - linesOf(fresh) : 0;
-        return update({ ...answered, ...retained({ steps: fresh, start, before: page.before, cursors, detached: false }, followingRef.current), epoch: current.epoch + 1, changedAt: Date.now() });
+        update({ ...answered, ...(waits ? { late: current.late } : {}), ...retained({ steps: fresh, start, before: page.before, cursors, detached: false }, followingRef.current), epoch: current.epoch + 1, changedAt: readAt });
+        if (!waits) return;
+        // They stand as steps already held, and the provider is asked at once for what came after them.
+        const asking = setTimeout(() => { if (!signal.aborted && viewRef.current.stored === stored) update({ asking: true }); }, ASKING_AFTER_MS);
+        try { return await refresh(signal); } finally { clearTimeout(asking); }
       }
       // A scroll back let the end go while this was read; the next return to it reads afresh.
       if (current.detached) return update({ ...answered });
@@ -437,7 +455,7 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
 
   const loadOlder = useCallback(async (): Promise<number> => {
     const opened = viewRef.current;
-    if (olderBusy.current || opened.key !== key || opened.before === null || opened.refused || document.visibilityState === "hidden" || !shown.current()
+    if (olderBusy.current || opened.key !== key || opened.before === null || !readsOn(opened.refused) || document.visibilityState === "hidden" || !shown.current()
       || Date.now() < Math.max(rest.current.account, rest.current.older)
       // At the end, a full window would let these very steps go again.
       || followingRef.current && (opened.steps.length + TRANSCRIPT_OPEN_STEPS > TRANSCRIPT_RETAINED.steps || weightOf(opened.steps) + TRANSCRIPT_PAGE_CHARS > TRANSCRIPT_RETAINED.chars)) return 0;
@@ -448,13 +466,14 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
     /** The window let its oldest steps go meanwhile, so what comes back no longer ends where it begins. The way back it has now is the one to ask. */
     const moved = () => viewRef.current.before !== opened.before;
     try {
-      let before: string | null = opened.before, older: readonly HeldStep[] = [], added = 0;
+      let before: string | null = opened.before, older: readonly CloudTailStep[] = [], added = 0;
       const cursors = new Map<string, string>();
       for (let pages = 0; pages < OLDER_EMPTY_PAGES && before !== null && !added; pages += 1) {
         const page: CloudTranscriptReply = await readPage({ pipelineId, stageId, attempt, runtime }, before, TRANSCRIPT_OPEN_STEPS, controller.signal, fit.current);
         if (stale() || moved()) return 0;
         if (page.steps.length && page.before !== null) cursors.set(page.steps[0]!.id, page.before);
-        older = joinPages(page.steps, older) as readonly HeldStep[];
+        const next = older[0] ?? viewRef.current.steps[0];
+        older = joinPages(page.steps, page.gap && next ? [{ id: `gap:stored:${next.id}`, kind: "gap" as const, what: "stored" as const }, ...older] : older);
         const held = new Set(viewRef.current.steps.map((step) => step.id));
         added = linesOf(older.filter((step) => !held.has(step.id)));
         before = page.before;
@@ -482,7 +501,7 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
     }
   }, [key, pipelineId, stageId, attempt, runtime, update, failed]);
 
-  const lines = useMemo(() => view.steps.flatMap((step) => (step.kind === "gap" ? [gapLine(runtime, locale, step.what)] : step.large ? [gapLine(runtime, locale, "large")] : step.lines)), [view.steps, runtime, locale]);
+  const lines = useMemo(() => view.steps.flatMap((step) => (step.kind === "gap" ? [gapLine(locale, step.what)] : step.large ? [gapLine(locale, "large")] : step.lines)), [view.steps, locale]);
   const tickTime = useMemo(() => (view.changedAt === null ? null : new Date(view.changedAt)), [view.changedAt]);
   const lastStepAt = useMemo(() => lastStepTime(view.steps), [view.steps]);
   const look = useCallback(() => {
@@ -505,7 +524,7 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
     paused,
     setPaused,
     clear,
-    hasMore: view.before !== null && !view.refused,
+    hasMore: view.before !== null && readsOn(view.refused),
     loadingOlder,
     loadOlder,
     prependGen: view.prependGen,
@@ -514,6 +533,8 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
     olderLate: view.olderLate,
     refused: view.refused,
     readAt: view.readAt,
+    stored: view.stored,
+    asking: view.asking,
     hasSteps: view.steps.some((step) => step.kind === "step" && step.lines.length > 0),
     lastStepAt,
     look,
