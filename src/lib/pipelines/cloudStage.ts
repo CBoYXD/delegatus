@@ -68,13 +68,19 @@ export function cloudTurnEnd(cloud: CloudStageAttempt): "completed" | "failed" |
   if (cloud.observed?.state === "completed" || cloud.phase === "completed" || cloud.result || cloud.patch || cloud.save?.completed) return "completed";
   return cloud.failureConfirmed || cloud.observed?.state === "failed" ? "failed" : "unknown";
 }
+
+/** A submission with no receipt whose outcome is unknown: the provider may be running it. */
+export function cloudSubmissionUnknown(cloud: CloudStageAttempt): boolean {
+  return !cloud.taskId && (cloud.submissionUnresolved === true || cloud.phase === "submitting"
+    || cloud.phase === "failed" && cloud.submissionUnresolved !== false);
+}
+
 /** Shared result projection, including durable records written before fallback was refused. */
 export function stageExecution(stage: Pick<PipelineStage, "runtime">, attempt: PipelineStageAttempt | null | undefined) {
   const requestedRuntime = attempt?.definition ? attempt.definition.runtime ?? "local"
     : attempt?.cloud ? "codex-cloud" : attempt ? "local" : stage.runtime ?? "local";
   const movedLocal = attempt?.executionRuntime === "cloud-then-local" || !!attempt?.cloud?.fallback;
-  const unresolved = !attempt?.cloud?.taskId && (attempt?.cloud?.submissionUnresolved === true || attempt?.cloud?.phase === "submitting"
-    || attempt?.cloud?.phase === "failed" && attempt.cloud.submissionUnresolved !== false);
+  const unresolved = !!attempt?.cloud && cloudSubmissionUnknown(attempt.cloud);
   const executionRuntime = movedLocal ? "local-after-cloud-failure" as const
     : attempt?.cloud?.taskId ? "cloud" as const
     : unresolved ? "unknown" as const
