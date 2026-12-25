@@ -662,8 +662,8 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
       try {
         const elsewhere = signInElsewhere(account.home), file = elsewhere ? null : signInVersion(account.home);
         if (file === null && !elsewhere) return { state: "nobody" };
-        const known = signIns.get(account.home);
-        if (file !== null && known?.version === file) return { state: "somebody", who: known.who };
+        const known = file === null ? undefined : signIns.get(account.home, file);
+        if (known) return { state: "somebody", who: known.who };
         return { state: "somebody", who: hostedCloudPrincipal(await authenticateNow(account, AbortSignal.any([signal, AbortSignal.timeout(SIGN_IN_DEADLINE_MS)]))) };
       } catch (error) {
         return error instanceof CodexSignedOutError ? { state: "nobody" } : error instanceof CodexSignInUnnamedError ? { state: "unknown" }

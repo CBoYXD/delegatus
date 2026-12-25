@@ -1,6 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { claudeAccountListed, listClaudeAccountsAsync } from "@/lib/accounts/claude";
-import { codexAccountListed, listCodexAccounts } from "@/lib/accounts/codex";
+import { claudeAccountListed, claudeHomeLeftBy, listClaudeAccountsAsync } from "@/lib/accounts/claude";
+import { codexAccountListed, codexHomeLeftBy, listCodexAccounts } from "@/lib/accounts/codex";
 import { accountManager } from "@/lib/accounts/manager";
 import { accountProjectBindings, allowedAccountIdsForProject } from "@/lib/accounts/projectBindings";
 import { installationKey } from "@/lib/agent/operatorSession";
@@ -31,6 +31,8 @@ const PARALLEL_READS = 2;
 const WAITING_READS = 32;
 /** The way back walked again after a refused position: as large and as long as the collector's. */
 const WALK_STEPS = 500, WALK_READS = 40;
+/** How long the provider may take before what is kept of a finished stage is shown instead: on opening, where the window asks again at once, and further back. */
+const OPENING_WAIT_MS = 3_000, OLDER_WAIT_MS = 10_000;
 
 /* ── Redaction ──────────────────────────────────────────────────────────── */
 
@@ -266,7 +268,9 @@ export type CloudTranscriptRequest = { pipelineId: string; stageId: string; atte
   /** The conversation is being opened: what this machine keeps is answered at once, however old. */
   first?: boolean };
 /** Whether the account may be read for this project at all, asked before kept steps are shown. */
-export type AccountStanding = { kind: "forbidden" } | { kind: "removed" } | { kind: "present"; account: AccountContext };
+export type AccountStanding = { kind: "forbidden" } | { kind: "removed";
+  /** Its home is still on this machine, so somebody may be signed in there. */
+  account?: AccountContext } | { kind: "present"; account: AccountContext };
 type AccountQuestion<T> = (pipeline: Pipeline, runtime: CloudRuntime, attempt: PipelineStageAttempt, cloud: CloudStageAttempt) => T;
 export type CloudTranscriptPorts = {
   pipeline: (id: string) => Pipeline | null | Promise<Pipeline | null>;
@@ -293,7 +297,11 @@ function submittingAccount(pipeline: Pipeline, runtime: CloudRuntime, attempt: P
 async function accountStanding(pipeline: Pipeline, runtime: CloudRuntime, attempt: PipelineStageAttempt, cloud: CloudStageAttempt): Promise<AccountStanding> {
   const id = cloud.accountId ?? attempt.accountId, engine = cloudEngine(runtime);
   if (!id) return { kind: "forbidden" };
-  if (!(engine === "claude" ? claudeAccountListed(id) : codexAccountListed(id))) return { kind: "removed" };
+  if (!(engine === "claude" ? claudeAccountListed(id) : codexAccountListed(id))) {
+    // Hiding the main account leaves its home and its sign-in as they were.
+    const left = engine === "claude" ? claudeHomeLeftBy(id) : codexHomeLeftBy(id);
+    return { kind: "removed", ...(left ? { account: { engine, accountId: id, ...left, env: { NODE_ENV: process.env.NODE_ENV } } } : {}) };
+  }
   const allowed = allowedAccountIdsForProject(pipeline.project, engine, accountProjectBindings());
   if (allowed !== null && !allowed.includes(id)) return { kind: "forbidden" };
   if (engine === "claude") {
@@ -445,26 +453,34 @@ export function createCloudTranscriptAccess(overrides: Partial<CloudTranscriptPo
     return found && { ...found, pipeline: pipeline!, key: cloudAttemptKey(pipeline!, found), live: cloudTurnRunning(pipeline!, found.attempt) };
   };
 
-  /** Reads from the newest step back until the kept step `id` has what stands before it, for a position the provider no longer takes. Null when that did not come of it. */
-  async function walkBack(asked: Asked, id: string, signal: AbortSignal): Promise<KeptConversation | null> {
-    let position: Position | null = null, empty = true;
+  /** What the provider lists before the step `id`, looked for from the newest step back: for a position it no longer takes, or none at all. Null when it was not found. */
+  async function listedBefore(asked: Asked, id: string, limit: number, signal: AbortSignal): Promise<ReadPage | null> {
+    let position: Position | null = null, empty = true, met = false;
     for (let reads = 0; reads < WALK_READS; reads++) {
       const page = await providerPage(asked, position, WALK_STEPS, signal, empty);
-      if (page.kept !== "stored" && page.kept !== "stale") return null;
-      const kept = await ports.store.load(asked.key), step = kept && keptStep(kept, id);
-      if (!step || step.edge !== "unread") return step ? kept : null;
-      if (page.position === null) return null;
+      const at: number = met ? page.steps.length : page.steps.findIndex(step => step.id === id), from = Math.max(0, at - limit);
+      met ||= at >= 0;
+      if (at > 0) return { ...page, steps: page.steps.slice(from, at), position: from ? { step: page.steps[from]!.id, cursor: null } : page.position };
+      if (page.position === null) return met && page.start ? { ...page, steps: [] } : null;
       empty &&= !page.steps.length;
       position = page.position;
     }
     return null;
   }
 
+  /** `run`, given up as an outage after `ms`: what is kept is shown instead. */
+  async function within<T>(ms: number, signal: AbortSignal, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const stop = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_resolve, reject) => { timer = setTimeout(() => { reject(new CloudTranscriptRefusal("unavailable")); stop.abort(); }, ms); });
+    try { return await Promise.race([run(AbortSignal.any([signal, stop.signal])), late]); } finally { clearTimeout(timer); }
+  }
+
   /** Kept steps pass the check a live read does, with what this machine knows. Null while it cannot say who is signed in. */
   async function mayShow({ pipeline, runtime, attempt, cloud }: Asked, kept: KeptConversation, signal: AbortSignal): Promise<true | null> {
     const standing = await ports.standing(pipeline, runtime, attempt, cloud);
     if (standing.kind === "forbidden") throw new CloudTranscriptRefusal("account_unavailable");
-    if (standing.kind === "removed") return true;
+    if (!standing.account) return true;
     const present = await (await ports.client(runtime)).signedIn?.({ account: standing.account, signal }) ?? { state: "unknown" as const };
     if (present.state === "unknown") return null;
     if (present.state === "somebody" && present.who !== kept.who) throw new CloudTranscriptRefusal("login_changed");
@@ -478,38 +494,53 @@ export function createCloudTranscriptAccess(overrides: Partial<CloudTranscriptPo
     const position = request.before === null ? null : openPosition(request.before, task);
     if (request.before !== null && !position) throw new CloudTranscriptRefusal("position_lost");
     const seal = (at: Position | null) => at && ports.positions.seal(JSON.stringify([at.step !== null && at.step.length > 1_000 ? null : at.step, at.cursor]), task);
-    const fromProvider = async (at: Position | null): Promise<CloudTranscriptReply> => { const page = await providerPage(asked, at, limit, signal); return { steps: page.steps, before: seal(page.position), live }; };
+    const replyOf = (page: ReadPage): CloudTranscriptReply => ({ steps: page.steps, before: seal(page.position), live });
+    const fromProvider = async (at: Position | null, until = signal) => replyOf(await providerPage(asked, at, limit, until));
 
     // An ordinary refresh of a running stage shows nothing kept, so nothing is looked up for it.
     if (position === null && live && !request.first) return fromProvider(null);
     const kept = await ports.store.load(key), whole = !live && kept?.collected?.end === "known" && kept.collected.polls === cloud.polls;
+    /* Codex lists some steps only once the turn has ended, so what was kept while it ran can
+     * lack them between two steps that stood side by side. Until the ended turn is collected
+     * its provider is asked first, and the kept steps stand in when it does not answer. */
+    const lacking = asked.runtime === "codex-cloud" && !live && !whole;
+    /** Whether an answer about the sign-in, or a reader who has gone, leaves nothing to show. */
+    const final = (error: unknown) => signal.aborted || error instanceof CloudTranscriptRefusal && ["login_changed", "submitter_unknown"].includes(error.code);
     const from = kept && position?.step != null ? keptStep(kept, position.step) : null;
     const wanted = position === null ? !!kept?.steps.length && (request.first || whole) : from !== null;
+    let silent: unknown;
+    if (wanted && position === null && lacking) try { return await within(OPENING_WAIT_MS, signal, until => fromProvider(null, until)); }
+    catch (error) { if (final(error)) throw error; silent = error; }
     if (!kept || !wanted || !await mayShow(asked, kept, signal)) {
+      if (silent) throw silent;
       if (position !== null && position.cursor === null) throw new CloudTranscriptRefusal(from ? "unavailable" : "position_lost");
       return fromProvider(position);
     }
-    const answer = (steps: KeptStep[], gap = false, { at, collected }: KeptConversation = kept): CloudTranscriptReply => {
-      const first = steps[0], cursor = first?.before === undefined ? null : ports.positions.open(first.before, task);
+    const answer = (steps: KeptStep[], gap = false): CloudTranscriptReply => {
+      const { at, collected } = kept, first = steps[0], cursor = first?.before === undefined ? null : ports.positions.open(first.before, task);
       return { steps: steps.map(({ step }) => step), before: !first || first.edge === "start" ? null : seal({ step: first.step.id, cursor }), live,
         stored: { at, ...(whole ? { whole } : {}), ...(whole && collected?.cut ? { cut: true as const } : {}) }, ...(gap ? { gap: true as const } : {}) };
     };
     if (!from) return answer(keptStretch(kept, null, limit));
-    if (from.edge === "start") return answer([]);
+    if (from.edge === "start" && !lacking) return answer([]);
     const further = keptStretch(kept, from.step.id, limit), gap = from.edge === "unread";
     // A command kept as running may have ended since, and only the provider can say.
-    if (!gap && (whole || !further.some(({ step }) => step.open))) return answer(further);
+    if (!gap && !lacking && (whole || !further.some(({ step }) => step.open))) return answer(further);
     const cursor = position!.cursor ?? (from.before === undefined ? null : ports.positions.open(from.before, task));
-    try {
-      if (cursor === null) throw new CloudTranscriptRefusal("position_lost");
-      return await fromProvider({ step: from.step.id, cursor });
-    } catch (refused) {
-      let error = refused;
-      if (!signal.aborted && gap && refused instanceof CloudTranscriptRefusal && (refused.position || refused.code === "position_lost")) try {
-        const walked = await walkBack(asked, from.step.id, signal);
-        if (walked) return answer(keptStep(walked, from.step.id)!.edge === "start" ? [] : keptStretch(walked, from.step.id, limit), false, walked);
-      } catch (failure) { error = failure; }
-      if (signal.aborted || !further.length || error instanceof CloudTranscriptRefusal && ["login_changed", "submitter_unknown"].includes(error.code)) throw error;
+    const ask = async (until: AbortSignal): Promise<CloudTranscriptReply> => {
+      try {
+        if (cursor === null) throw new CloudTranscriptRefusal("position_lost");
+        return await fromProvider({ step: from.step.id, cursor }, until);
+      } catch (error) {
+        if (until.aborted || !(gap || lacking) || !(error instanceof CloudTranscriptRefusal) || !error.position && error.code !== "position_lost") throw error;
+        const found = await listedBefore(asked, from.step.id, limit, until);
+        if (!found) throw error;
+        return replyOf(found);
+      }
+    };
+    try { return await (lacking && further.length ? within(OLDER_WAIT_MS, signal, ask) : ask(signal)); }
+    catch (error) {
+      if (final(error) || !further.length) throw error;
       return answer(further, gap);
     }
   }

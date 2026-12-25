@@ -56,6 +56,36 @@ test("an open window goes on by itself when the Viewer is killed and started aga
   }
 }, 60_000);
 
+test("a finished Codex stage opened before it is collected reaches every step, those listed only at its end included", async () => {
+  const i = installation();
+  let state: CloudTailState | null = null;
+  function Probe() {
+    const tail = useCloudTail({ pipelineId: "lane", stageId: "review", attempt: 1, runtime: "codex-cloud" });
+    useLayoutEffect(() => { state = tail; });
+    return null;
+  }
+  const root = createRoot(dom.document.body.appendChild(dom.document.createElement("div")) as unknown as HTMLElement);
+  try {
+    await i.viewer.start();
+    const items = Array.from({ length: 400 }, (_, index) => ({ type: "agentMessage", id: `item-${index + 1}`, text: `step ${index + 1}` }));
+    const turn = { id: "turn-1", status: "completed", items: items.filter((_, index) => index % 2 === 1) };
+    i.provider.turns.push(turn);
+    await i.lanes([i.lane(base, "lane", "codex-cloud", "running")]);
+    expect((await i.read("lane")).steps).toHaveLength(200);
+    turn.items = items;
+    await i.lanes([i.lane(base, "lane", "codex-cloud", "finished")]);
+    globalThis.fetch = ((target: string, init?: RequestInit) => { const relayed = globalThis.fetch; globalThis.fetch = network; try { return i.viewer.fetch(target, init); } finally { globalThis.fetch = relayed; } }) as typeof fetch;
+    await act(async () => { root.render(<Probe />); });
+    for (const end = Date.now() + 25_000; (state as CloudTailState | null)?.live !== false;) { if (Date.now() > end) throw new Error("the provider's answer did not arrive"); await act(() => Bun.sleep(50)); }
+    for (let pages = 0; state!.hasMore && pages < 10; pages++) await act(async () => { await state!.loadOlder(); });
+    expect(state!.lines.map(line => /step (\d+)/.exec(line)?.[1] ?? "gap")).toEqual(items.map((_, index) => String(index + 1)));
+  } finally {
+    await act(async () => { root.unmount(); });
+    globalThis.fetch = network;
+    await i.close();
+  }
+}, 60_000);
+
 test("a running stage opened again after 800 unwatched steps reaches every step in that one opening", async () => {
   const i = installation();
   let state: CloudTailState | null = null;

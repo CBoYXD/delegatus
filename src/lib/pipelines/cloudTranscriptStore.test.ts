@@ -53,6 +53,17 @@ test("a command that ended is not put back to running, a step that came late fin
   expect((await store().load(KEY))!.at).toBeGreaterThan(clock - 60_000);
 });
 
+test("several steps that came late are never half there without a mark, wherever the write was cut off", async () => {
+  const s = store();
+  await put(s, { steps: [step(1), step(5)], start: true });
+  const before = fs.statSync(file()).size;
+  await put(s, { steps: steps(1, 5), start: true });
+  const whole = fs.readFileSync(file()), seen = new Set<string>();
+  expect(shape(await store().load(KEY))).toBe("^1 2 3 4 5");
+  for (let at = before; at < whole.length; at++) { fs.writeFileSync(file(), whole.subarray(0, at)); seen.add(shape(await store().load(KEY))!); }
+  expect([...seen]).toEqual(["^1 5", "^1 ?5", "^1 2 ?5", "^1 2 3 ?5", "^1 2 3 4 ?5", "^1 2 3 4 5"]);
+});
+
 test("a newest page asked for before one that is stored is not stored, and neither is a page whose end is not here", async () => {
   const s = store(), early = s.begin(), late = s.begin();
   expect(await put(s, { turn: late, steps: steps(1, 9), start: true })).toBe("stored");

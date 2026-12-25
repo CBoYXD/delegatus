@@ -14,8 +14,9 @@ export function transcriptProvider() {
     const thread = { id: THREAD, ephemeral: false, environments: [{ environmentId: "ccarenv_fixture", environmentConfigId: "asenvcfg_fixture", cwd: "/workspace/project" }] };
     const list = () => {
       counts.items++;
-      const all = [...turns.find(turn => turn.id === params.turnId)?.items ?? []].reverse(), from = Number(params.cursor ?? 0), limit = Number(params.limit);
-      return { data: all.slice(from, from + limit).map(item => ({ turnId: params.turnId, startedAtMs: 1_760_000_000_000, completedAtMs: 1_760_000_001_000, item })), nextCursor: from + limit < all.length ? String(from + limit) : null };
+      const all = [...turns.find(turn => turn.id === params.turnId)?.items ?? []].reverse(), from = params.cursor == null ? 0 : all.findIndex(item => item.id === params.cursor) + 1, limit = Number(params.limit);
+      // As with events, a cursor names the item it continues from: items listed later do not move it.
+      return { data: all.slice(from, from + limit).map(item => ({ turnId: params.turnId, startedAtMs: 1_760_000_000_000, completedAtMs: 1_760_000_001_000, item })), nextCursor: from + limit < all.length ? all[from + limit - 1]!.id : null };
     };
     const result = method === "thread/read" ? { model: MODEL, thread } : method === "thread/items/list" ? list()
       : method === "thread/turns/list" ? { data: [...turns].reverse().map(({ id: turn, status }) => ({ id: turn, model: MODEL, status })), nextCursor: null } : {};

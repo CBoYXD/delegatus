@@ -185,9 +185,57 @@ test("kept steps follow the project's own account rule after a restart, and outl
   await i.accounts({ pool: { schemaVersion: 1, bindings: [{ project: lane.project }] } });
   expect((await i.page("running", { first: "1" })).status).toBe(503);
   await i.accounts({ pool: { schemaVersion: 1, bindings: [] }, removed: { version: 1, active: "other", accounts: [], retired: [], removals: [], legacyHidden: true } });
-  i.signIn("user-b");
   await i.viewer.restart();
   expect(said((await i.read("running")).steps)).toEqual(["1", "2", "3"]);
+}, 60_000);
+
+test.each(["claude-cloud", "codex-cloud"] as const)("%s: a hidden main account shows its kept steps to the same person and to nobody else", async runtime => {
+  session(runtime, 1, 3);
+  await i.lanes([i.lane(base, "finished", runtime, "finished")]);
+  await i.read("finished");
+  await i.accounts({ [runtime === "claude-cloud" ? "removed" : "removedCodex"]: { version: 1, active: "other", accounts: [], retired: [], removals: [], legacyHidden: true } });
+  await i.viewer.restart();
+  // A live read of a hidden account is refused, so what is shown is what was kept.
+  expect((await i.page("finished")).body).toMatchObject({ code: "account_unavailable" });
+  expect(said((await i.read("finished")).steps)).toEqual(["1", "2", "3"]);
+  i.signIn("user-b");
+  for (const restarted of [false, true]) {
+    if (restarted) await i.viewer.restart();
+    const refused = await i.page("finished", { first: "1" });
+    expect([refused.status, refused.body.code, refused.body.steps]).toEqual([409, "login_changed", undefined]);
+  }
+  i.signIn(null);
+  expect(said((await i.read("finished")).steps)).toEqual(["1", "2", "3"]);
+  // The home itself is gone: there is nobody to ask about.
+  i.signIn("user-b");
+  fs.rmSync(path.join(i.root, "home"), { recursive: true });
+  expect(said((await i.read("finished")).steps)).toEqual(["1", "2", "3"]);
+}, 60_000);
+
+test("a finished Codex stage opened before it is collected shows the steps listed only at its end, and still opens offline", async () => {
+  session("codex-cloud", 1, 400);
+  const turn = i.provider.turns[0]!, all = turn.items;
+  turn.items = all.filter((_, index) => index % 2 === 1);
+  await i.lanes([i.lane(base, "lane", "codex-cloud", "running")]);
+  expect(said((await i.read("lane")).steps)).toHaveLength(200);
+  turn.items = all;
+  await i.lanes([i.lane(base, "lane", "codex-cloud", "finished")]);
+  await i.provider.stop();
+  await i.viewer.restart();
+  // Nobody answers: what was kept while it ran, and the reply does not call it whole.
+  const offline = await i.read("lane");
+  expect([said(offline.steps).length, offline.opened.body.live, offline.opened.body.stored?.whole]).toEqual([200, false, undefined]);
+  await i.provider.resume();
+  // The way back a window took from the kept steps leads through all of them too.
+  const back = await i.page("lane", { before: offline.opened.body.before! });
+  const first = Number(said(offline.opened.body.steps)[0]);
+  expect([said(back.body.steps), back.body.stored]).toEqual([numbers(first - 100, first - 1), undefined]);
+  const read = await i.read("lane");
+  expect([said(read.steps), read.gaps]).toEqual([numbers(1, 400), 0]);
+  // Collected, it is whole without the provider.
+  await i.collect();
+  await i.provider.stop();
+  expect(said((await i.read("lane")).steps)).toEqual(numbers(1, 400));
 }, 60_000);
 
 test("after a restart an unchanged Codex sign-in shows the kept steps at once while native auth waits for a silent network", async () => {

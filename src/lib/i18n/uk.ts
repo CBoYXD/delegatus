@@ -3939,6 +3939,7 @@ export const uk: Record<keyof typeof en, Message> = {
   "cloudConversation.gone": "{provider} більше не має цієї сесії. Останні кроки станом на {time} збережено на цій машині.",
   "cloudConversation.goneEmpty": "{provider} більше не має цієї сесії, і її кроків тут не збережено.",
   "cloudConversation.gap.stored": "Тут бракує кроків: їх не було прочитано. Відкрийте цього агента знову, коли хмара відповідатиме.",
+  "cloudConversation.gap.partial": "Кроки вище збережено, поки етап працював, і деяких може бракувати. Відкрийте цього агента знову, коли хмара відповідатиме.",
   "cloudConversation.unreadableHere": "Цю сесію тут не прочитати.",
   "cloudConversation.codexSilent": "{provider} ще не показала кроків цього ходу. Кроки, яких вона не показує під час роботи, з’являться, коли хід завершиться.",
   "cloudConversation.olderLate": "{provider} не повернула попередні кроки. Прочитати їх можна буде після {next}.",

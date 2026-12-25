@@ -101,7 +101,8 @@ before one that is kept is shown and not kept, and so is a page further back
 whose end is not in the file.
 
 **Opening** is answered from here at once, with the newest unbroken stretch, and
-the provider is asked right after it. Its answer joins the kept steps as it
+the provider is asked right after it. A finished Codex stage that is not
+collected yet is the exception, below. The provider's answer joins the kept steps as it
 joins those of an open window. Scrolling back is served from here until an
 `unread` place; there the provider is asked, and the gap closes. If it does not
 answer, the stretch beyond is shown with a marker between the two. When the
@@ -110,10 +111,23 @@ whose way back leads through the gap into the kept steps, so one opening reaches
 every step; a reader who has already scrolled back stays there and finds them at
 the end. A kept position the provider answers and does not take (their lifetime
 is not known) is walked around: from the newest step back, 500 steps a page and
-at most 40 pages, until the place is joined. An outage starts no such walk, and a
+at most 40 pages, until the place is found. An outage starts no such walk, and a
 page that brings something new also brings a newer position. A page that
 holds a command still shown as running is asked for again unless the turn was
 collected.
+
+**A finished Codex stage before it is collected.** Codex lists some steps only
+when the turn ends, so steps kept side by side while it ran may lack others
+between them. Until the ended turn is collected the provider is asked first, on
+opening and on every page back, and the kept steps are shown when it does not
+answer: after 3 seconds on opening, where the window goes on asking, and after 10
+further back. A window that was open when the turn ended, or that opened on kept
+steps, takes the last read as the whole list: a reader at the end gets the newest
+100 steps anew, with the provider's own way back, and for one further back up to
+five pages are read into the window's place, or the marker for newer steps
+stands at its end. If the provider falls silent after that last read, a marker
+stands below the kept steps, saying that some may be missing. Claude's events only ever
+come at the end, so its kept steps need none of this.
 
 **Collecting.** The pipeline controller starts it on its ordinary cycle, for an
 attempt the engine is done with (its phase is `completed` or `failed`, or the
@@ -152,7 +166,9 @@ never by the board, a lane or the start.
 **Who may see them.** The member gate first, then the project's own account
 rule, then the sign-in as this machine knows it, with no provider request: the
 same person sees them, and so does an installation where nobody is signed in to
-the account or it was removed. Somebody else, or a sign-in that names no user,
+the account, or where it was removed and its home is gone. Hiding the main
+account leaves its home and its sign-in, so they are still checked there, as they
+are at any home a removed account left behind. Somebody else, or a sign-in that names no user,
 is refused as for a live read. While it cannot be told, they are not shown.
 Claude's identity is read from its configuration file, Codex's from its native
 sign-in, asked again only when its file changes. The last confirmed answer is

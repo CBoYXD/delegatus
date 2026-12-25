@@ -3967,6 +3967,7 @@ export const en = {
   "cloudConversation.gone": "{provider} no longer has this session. The last steps are from {time} and are kept on this machine.",
   "cloudConversation.goneEmpty": "{provider} no longer has this session, and none of its steps were kept here.",
   "cloudConversation.gap.stored": "Steps are missing here: they were never read. Open this agent again when the cloud answers.",
+  "cloudConversation.gap.partial": "The steps above were kept while the stage ran, and some may be missing. Open this agent again when the cloud answers.",
   "cloudConversation.unreadableHere": "This session cannot be read here.",
   "cloudConversation.codexSilent": "{provider} has listed no steps for this turn yet. Steps it does not list while it works appear when the turn ends.",
   "cloudConversation.olderLate": "{provider} did not return the earlier steps. They can be read again after {next}.",

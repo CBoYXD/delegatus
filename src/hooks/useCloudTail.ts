@@ -21,9 +21,10 @@ export interface CloudTailSource {
 
 /** Why steps are absent at a marker: they went by unread, the window let the
  * newest go while the reader is far back, the way further back is gone, a
- * running command's end was never read, a step alone outweighs a page, or this
- * machine keeps steps from before and after them and the provider is silent. */
-export type CloudGap = "missed" | "newer" | "older" | "unsettled" | "large" | "stored";
+ * running command's end was never read, a step alone outweighs a page, this
+ * machine keeps steps from before and after them and the provider is silent, or
+ * the steps before it were kept while the stage ran and may lack some. */
+export type CloudGap = "missed" | "newer" | "older" | "unsettled" | "large" | "stored" | "partial";
 /** A step whose place and state are kept and whose text is not: one line stands for it. */
 type HeldStep = CloudTranscriptStep & { large?: true };
 /** A step, or a marker where steps are absent. */
@@ -361,9 +362,15 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
       let page = await read(null, opening ? TRANSCRIPT_OPEN_STEPS : stepsToRefresh(held.filter((step) => !isOpen(step) || open.has(step.id)), refreshSteps), opening);
       const { live } = page, stored = page.stored ?? null;
       let fresh: readonly HeldStep[] = page.steps;
+      /* Codex lists some steps only when the turn ends, between steps this window has. So the last read
+       * reaches back to the window's first step for a reader who is further back; at the end the window
+       * is filled anew instead, and its way back leads through the whole list. */
+      const relists = runtime === "codex-cloud" && !live && !opening;
+      const firstOf = (steps: readonly CloudTailStep[]) => { const oldest = steps.find((step) => step.kind !== "gap"); return oldest ? fresh.findIndex((step) => step.id === oldest.id) : 0; };
+      const wants = () => relists && firstOf(held) < 0 && (!followingRef.current || fresh.length < TRANSCRIPT_OPEN_STEPS);
       const joins = () => !known.size || page.before === null || page.steps.some((step) => known.has(step.id));
       let met = joins();
-      for (let pages = 1; !opening && (!met || open.size) && page.before !== null && pages < TRANSCRIPT_CATCH_UP_PAGES && !signal.aborted; pages += 1) {
+      for (let pages = 1; !opening && (!met || open.size || wants()) && page.before !== null && pages < TRANSCRIPT_CATCH_UP_PAGES && !signal.aborted; pages += 1) {
         page = await read(page.before, TRANSCRIPT_OPEN_STEPS);
         fresh = joinPages(page.steps, fresh);
         met ||= joins();
@@ -387,11 +394,15 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
       }
       // A scroll back let the end go while this was read; the next return to it reads afresh.
       if (current.detached) return update({ ...answered });
-      if (!met && current.stored) {
-        /* The window stands on steps kept here from an earlier reading, and the provider's
-         * newest ones do not reach them. Side by side only one of the two ways back could
-         * be followed, so the window goes to the newest stretch, whose way back leads to the
-         * kept steps too. A reader who is further back stays, and is told where the newest are. */
+      // Asked of the window as it is now: a scroll back may have come in while this was read.
+      const reached = relists ? firstOf(current.steps) : 0, replaced = reached < 0;
+      if (reached > 0) fresh = fresh.slice(reached);
+      if (replaced || !met && current.stored) {
+        /* The window may lack steps the ended turn lists now, or it stands on steps kept here
+         * from an earlier reading and the provider's newest ones do not reach them. Side by side
+         * only one of the two ways back could be followed, so the window goes to the newest
+         * stretch, whose way back leads through all of them. A reader who is further back stays,
+         * and is told where the newest are. */
         if (!followingRef.current) return update({ ...answered, steps: [...current.steps.filter((step) => step.id !== "gap:newer"), { id: "gap:newer", kind: "gap", what: "newer" }], detached: true });
         return update({ ...answered, ...retained({ steps: fresh, start: current.seen - linesOf(fresh), before: page.before, cursors, detached: false }, true), epoch: current.epoch + 1, changedAt: Date.now() });
       }
@@ -481,7 +492,10 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
         if (stale() || moved()) return 0;
         if (page.steps.length && page.before !== null) cursors.set(page.steps[0]!.id, page.before);
         const next = older[0] ?? viewRef.current.steps[0];
-        older = joinPages(page.steps, page.gap && next ? [{ id: `gap:stored:${next.id}`, kind: "gap" as const, what: "stored" as const }, ...older] : older);
+        // The reading has ended, so nothing would come back later for what these kept steps lack.
+        const lacking = runtime === "codex-cloud" && viewRef.current.live === false && page.steps.length > 0 && page.stored && !page.stored.whole && ![...older, ...viewRef.current.steps].some((step) => step.id === "gap:partial");
+        const marker: CloudTailStep | null = page.gap && next ? { id: `gap:stored:${next.id}`, kind: "gap", what: "stored" } : lacking ? { id: "gap:partial", kind: "gap", what: "partial" } : null;
+        older = joinPages(page.steps, marker ? [marker, ...older] : older);
         const held = new Set(viewRef.current.steps.map((step) => step.id));
         added = linesOf(older.filter((step) => !held.has(step.id)));
         before = page.before;

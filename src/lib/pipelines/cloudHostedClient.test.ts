@@ -1180,6 +1180,12 @@ test("the last confirmed sign-in outlives the client for its unchanged file, whi
     expect(await next().client.signedIn!(here)).toEqual({ state: "unknown" });
     silent = false; await next().client.signedIn!(here); silent = true;
     expect(await next().client.signedIn!(here)).toEqual(known);
+    // A client that remembers an older file takes the newer answer another one wrote.
+    const older = next();
+    await older.client.signedIn!(here);
+    fs.writeFileSync(auth, "renewed-elsewhere");
+    silent = false; await next().client.signedIn!(here); silent = true;
+    expect(await older.client.signedIn!(here)).toEqual(known);
     for (const damaged of ["{", "null", '{"v":2,"homes":{}}', JSON.stringify({ v: 1, homes: { x: { version: 1, who: "y" } } })]) {
       fs.writeFileSync(memory, damaged);
       expect(await next().client.signedIn!(here)).toEqual({ state: "unknown" });

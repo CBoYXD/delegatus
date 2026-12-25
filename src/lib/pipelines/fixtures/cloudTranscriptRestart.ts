@@ -35,10 +35,11 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 60, asyn
   }
   if (url.pathname === "/accounts") {
     // The registries as an operator's change of the project's pool, or a removed account, leaves them.
-    const { seedAccountSource } = await import("@/lib/accounts/accountsStoreFixture"), { BINDINGS_SOURCE, CLAUDE_ACCOUNTS_SOURCE } = await import("@/lib/accounts/accountsStore");
-    const { pool, removed } = await request.json() as { pool?: unknown; removed?: unknown };
+    const { seedAccountSource } = await import("@/lib/accounts/accountsStoreFixture"), { BINDINGS_SOURCE, CLAUDE_ACCOUNTS_SOURCE, CODEX_ACCOUNTS_SOURCE } = await import("@/lib/accounts/accountsStore");
+    const { pool, removed, removedCodex } = await request.json() as { pool?: unknown; removed?: unknown; removedCodex?: unknown };
     if (pool) seedAccountSource(BINDINGS_SOURCE, pool as never);
     if (removed) seedAccountSource(CLAUDE_ACCOUNTS_SOURCE, removed as never);
+    if (removedCodex) seedAccountSource(CODEX_ACCOUNTS_SOURCE, removedCodex as never);
     return Response.json({});
   }
   if (url.pathname === "/lane") return Response.json(findPipelineRecord(url.searchParams.get("id")!));

@@ -11,7 +11,9 @@ import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 
 /** `version` is the file's metadata, `who` the digest of the sign-in it held. */
 export type ConfirmedSignIn = { version: string; who: string };
-export type SignInMemory = { get: (home: string) => ConfirmedSignIn | undefined; set: (home: string, confirmed: ConfirmedSignIn) => void };
+export type SignInMemory = {
+  /** What was confirmed for this version of the home's sign-in file. */
+  get: (home: string, version: string) => ConfirmedSignIn | undefined; set: (home: string, confirmed: ConfirmedSignIn) => void };
 
 const REMEMBERED = 200;
 const LARGEST_FILE = 256 * 1024;
@@ -47,14 +49,18 @@ export function signInMemory(file?: () => string, owns: () => boolean = viewerRe
     }
   };
   return {
-    get(home) {
-      const name = nameOf(home), found = known.get(name) ?? (file ? stored().get(name) : undefined);
-      if (found) known.set(name, found);
+    get(home, version) {
+      const name = nameOf(home), held = known.get(name);
+      if (held?.version === version) return held;
+      // The other bundle, or the Viewer before this one, may have confirmed a newer file.
+      const found = file ? stored().get(name) : undefined;
+      if (found?.version !== version) return undefined;
+      known.set(name, found);
       return found;
     },
     set(home, confirmed) {
-      const name = nameOf(home), before = this.get(home);
-      if (before?.version === confirmed.version && before.who === confirmed.who) return;
+      const name = nameOf(home);
+      if (this.get(home, confirmed.version)?.who === confirmed.who) return;
       known.set(name, confirmed);
       if (!file || !owns()) return;
       // Read again first: the pipeline controller and the route each keep what they know.

@@ -674,6 +674,49 @@ test("a session that is gone ends the asking and leaves what is kept to be read 
   expect([shown(), state.hasMore]).toEqual([span(6, 20), false]);
 });
 
+/** Codex lists every other step while the turn runs and all of them once it has ended. */
+const ended = (last: number) => { live = false; session = range(1, last); };
+const running = (last: number) => { session = range(1, last).filter((_, index) => index % 2 === 1); };
+
+test.each([["open when the turn ended", false], ["opened on kept steps", true]] as const)("a Codex window %s takes in the steps listed only then, back to the start", async (_name, stored) => {
+  running(400);
+  if (stored) { ended(400); answer = read => read.first ? kept_(301, 400, { before: "300", steps: range(201, 400).filter((_, index) => index % 2 === 1) }) : null; }
+  await open(codex);
+  if (!stored) { await older(); expect(state.lines).toHaveLength(200); ended(400); await pass(15_000); }
+  expect({ live: state.live, newest: shown().slice(-100), stored: state.stored }).toEqual({ live: false, newest: span(301, 400), stored: null });
+  for (let page = 0; state.hasMore && page < 9; page++) await older();
+  expect(shown()).toEqual(span(1, 400));
+  const asked = reads.length;
+  await pass(60_000);
+  expect(reads).toHaveLength(asked);
+});
+
+test("a Codex reader who is further back when the turn ends gets the late steps in place, or is told where they are", async () => {
+  running(400);
+  await open(codex, false);
+  ended(400);
+  await pass(15_000);
+  expect([shown(), state.hasMore]).toEqual([span(202, 400), true]);
+  close();
+  live = true; running(2_000);
+  await open(codex, false);
+  for (let page = 0; page < 5; page++) await older();
+  ended(2_000);
+  await pass(15_000);
+  expect(state.lines.at(-1)).toBe(gapLine("en", "newer"));
+  await open(codex, true); await settle();
+  expect(shown().slice(-100)).toEqual(span(1_901, 2_000));
+});
+
+test("kept steps that stand in for a finished Codex stage's earlier ones are marked once", async () => {
+  ended(400);
+  await open(codex);
+  answer = read => read.before === "300" ? kept_(201, 300, { before: "200" }) : kept_(101, 200, { before: null });
+  await older(); await older();
+  expect(shown()).toEqual([...span(101, 300), "gap", ...span(301, 400)]);
+  expect(state.lines[200]).toBe(gapLine("en", "partial"));
+});
+
 test("a reader who returns to the end is shown what is kept of it first", async () => {
   session = Array.from({ length: 1_400 }, (_, index) => step(String(index + 1)));
   await open(claude, false);
@@ -687,7 +730,7 @@ test("a reader who returns to the end is shown what is kept of it first", async 
 });
 
 test("a marker's words stand in the feed for both providers, and not folded into a system row", () => {
-  for (const engine of ["claude", "codex"] as const) for (const what of ["missed", "newer", "older", "unsettled", "large", "stored"] as const) {
+  for (const engine of ["claude", "codex"] as const) for (const what of ["missed", "newer", "older", "unsettled", "large", "stored", "partial"] as const) {
     const items = buildFeed({ engine, fmt: engine, path: "cloud", activity: "idle" } as FileEntry, [gapLine("en", what)], false, "").items;
     expect(items).toEqual([expect.objectContaining({ kind: "note", text: (JSON.parse(gapLine("en", what)) as { text: string }).text })]);
   }
