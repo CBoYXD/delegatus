@@ -215,3 +215,37 @@ test("an attempt left alone is asked about again once its own record changes", a
   c.rows = [lane("one", { polls: 4 })]; await c.cycle();
   expect((await c.whole("one"))!.collected).toMatchObject({ polls: 4, end: "known" });
 });
+
+test("a collection cut short vouches only for what it read again: older kept steps of a Codex turn are asked for once more", async () => {
+  const codex: AccountContext = { ...account, engine: "codex" }, runtime = "codex-cloud";
+  const f = { rows: [lane("one", { phase: "polling" }, { state: "running", completedAt: null, definition: { runtime } })], omitted: [15], down: false };
+  /** A Viewer of its own over the same files: nothing in memory is handed on. */
+  const viewer = () => {
+    const store = createCloudTranscriptStore({ directory: () => path.join(root, "cloud-conversations"), owns: () => true, now: () => NOW, limits: { attemptBytes: 60_000, trimTo: 0.8, totalBytes: 1e9, maxAgeMs: 1e12, memoryBytes: 1e8 } });
+    const access = createCloudTranscriptAccess({ pipeline: () => f.rows[0]!, account: () => codex, now: () => NOW, store, client: () => ({ signedIn: async () => ({ state: "somebody", who: "a".repeat(64) }), readTranscript: async (input: CloudTranscriptInput) => {
+      if (f.down) throw new HostedCloudError("x", "unavailable");
+      const listed = Array.from({ length: 60 }, (_, index) => index + 1).filter(n => !f.omitted.includes(n)), end = input.before === null ? listed.length : Number(input.before), page = listed.slice(Math.max(0, end - 20), end);
+      // Listed only at the end, and too large for what is left of the attempt's limit.
+      return { entries: page.reverse().map(n => ({ id: String(n), at: null, payload: { type: "agentMessage", id: String(n), text: n === 15 ? "late ".repeat(12_000) : `step ${n}` } })), before: end > 20 ? String(end - 20) : null, scrub: (value: string) => value, who: "a".repeat(64) };
+    } }) as unknown as CloudStageClient });
+    const page = (before: string | null) => access.read({ pipelineId: "one", stageId: "build", attempt: 1, before, limit: 100, signal: new AbortController().signal, ...(before === null ? { first: true } : {}) });
+    return { access, store, page };
+  };
+  const ids = (steps: { id: string }[]) => steps.map(({ id }) => Number(id)), upTo = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, index) => from + index);
+  const first = viewer();
+  for (let before: string | null = null; ;) { const page = await first.page(before); before = page.before; if (before === null) break; }
+  f.rows = [lane("one", {}, { definition: { runtime } })]; f.omitted = [];
+  const state = freshCollectorState();
+  scheduleCloudTranscriptCollection({ loadPipelines: () => f.rows, access: first.access, owns: () => true, now: () => NOW, sleep: async () => {} }, state);
+  await cloudTranscriptCollectionSettled(state);
+  for (const down of [true, false]) {
+    f.down = down;
+    const second = viewer(), opened = await second.page(null);
+    expect([ids(opened.steps), opened.stored]).toEqual([upTo(16, 60).filter(n => n >= ids(opened.steps)[0]!), { at: NOW, whole: true }]);
+    expect(ids(opened.steps)[0]).toBeGreaterThan(15);
+    const back = await second.page(opened.before!);
+    // The provider gives the step that was missing; without it the page does not pass for whole.
+    if (down) expect([ids(back.steps).includes(15), ids(back.steps)[0], back.stored]).toEqual([false, 1, { at: NOW }]);
+    else expect([ids(back.steps).includes(15), back.stored]).toEqual([true, undefined]);
+  }
+});

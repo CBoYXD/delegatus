@@ -212,6 +212,32 @@ test.each(["claude-cloud", "codex-cloud"] as const)("%s: a hidden main account s
   expect(said((await i.read("finished")).steps)).toEqual(["1", "2", "3"]);
 }, 60_000);
 
+test.each(["claude-cloud", "codex-cloud"] as const)("%s: hiding the main account does not lift the project's restriction to another one", async runtime => {
+  session(runtime, 1, 230);
+  const lane = i.lane(base, "finished", runtime, "finished"), claude = runtime === "claude-cloud";
+  await i.lanes([lane]);
+  const opened = await i.page("finished", { first: "1" }), before = opened.body.before!;
+  expect((await i.page("finished", { before })).status).toBe(200);
+  const hidden = { [claude ? "removed" : "removedCodex"]: { version: 1, active: "other", accounts: [], retired: [], removals: [], legacyHidden: true } };
+  const pool = (bindings: Record<string, unknown>[]) => ({ pool: { schemaVersion: 1, bindings } });
+  await i.accounts({ ...hidden, ...pool([{ project: lane.project, engine: claude ? "claude" : "codex", accountId: "other", createdAt: "2026-11-01T00:00:00.000Z" }]) });
+  await i.viewer.restart();
+  const refused = async () => { for (const query of [{ first: "1" }, { before }] as Record<string, string>[]) {
+    const { status, body } = await i.page("finished", query);
+    expect([status, body.code, body.steps]).toEqual([503, "account_unavailable", undefined]);
+  } };
+  await refused();
+  // Nobody signed in, and no home at all, change nothing of the project's rule.
+  i.signIn(null);
+  await refused();
+  fs.rmSync(path.join(i.root, "home"), { recursive: true });
+  await refused();
+  // A project that names no account shows them again, signed out as it is.
+  await i.accounts(pool([]));
+  await i.provider.stop();
+  expect(said((await i.read("finished")).steps)).toEqual(numbers(1, 230).slice(30));
+}, 60_000);
+
 test("a finished Codex stage opened before it is collected shows the steps listed only at its end, and still opens offline", async () => {
   session("codex-cloud", 1, 400);
   const turn = i.provider.turns[0]!, all = turn.items;

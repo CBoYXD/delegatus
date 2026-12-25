@@ -44,7 +44,9 @@ type Edge = "joined" | "unread" | "start";
 export type KeptStep = { p: number; step: CloudTranscriptStep; edge: Edge;
   /** The provider's continuation further back from here, sealed. */
   before?: string; bytes: number };
-export type CloudCollected = { at: number; polls: number; end: "known" | "open"; steps: number; cut?: true };
+export type CloudCollected = { at: number; polls: number; end: "known" | "open"; steps: number; cut?: true;
+  /** The oldest step a cut walk read again. What is kept before it is as it was before the walk. */
+  from?: string };
 export type KeptConversation = {
   /** Digest of the sign-in the steps were read under. */
   who: string;
@@ -124,9 +126,9 @@ function apply(held: Held, value: unknown, bytes: number): void {
     known.edge = value.edge;
     if (value.before !== undefined) known.before = value.before as string;
   } else if ("end" in value) {
-    const { at, polls, end, steps, cut } = value;
-    if (!isTime(at) || !isTime(polls) || !isTime(steps) || end !== "known" && end !== "open" || cut !== undefined && cut !== true) throw new Damaged();
-    held.collected = { at, polls, end, steps, ...(cut ? { cut } : {}) }; held.at = Math.max(held.at, at);
+    const { at, polls, end, steps, cut, from } = value;
+    if (!isTime(at) || !isTime(polls) || !isTime(steps) || end !== "known" && end !== "open" || cut !== undefined && cut !== true || !optionalText(from)) throw new Damaged();
+    held.collected = { at, polls, end, steps, ...(cut ? { cut } : {}), ...(from === undefined ? {} : { from: from as string }) }; held.at = Math.max(held.at, at);
   } else {
     if (!isTime(value.at)) throw new Damaged();
     held.at = Math.max(held.at, value.at);
@@ -479,8 +481,8 @@ export function createCloudTranscriptStore(overrides: Partial<CloudTranscriptSto
 }
 export type CloudTranscriptStore = ReturnType<typeof createCloudTranscriptStore>;
 
-/** A stretch without a gap, at most `limit` steps and half of what a window holds, ending before `end` (or at the newest step). Oldest first. */
-export function keptStretch(kept: KeptConversation, end: string | null, limit: number): KeptStep[] {
+/** A stretch without a gap, at most `limit` steps and half of what a window holds, ending before `end` (or at the newest step) and beginning no further back than `floor`. Oldest first. */
+export function keptStretch(kept: KeptConversation, end: string | null, limit: number, floor: KeptStep | null = null): KeptStep[] {
   const held = kept as Held, last = end === null ? null : held.index.get(end), from = last === null ? held.steps.length : last ? placeOf(held, last) : 0;
   const found: KeptStep[] = [];
   let chars = 0;
@@ -489,7 +491,7 @@ export function keptStretch(kept: KeptConversation, end: string | null, limit: n
     chars += charsOf(step.step);
     if (found.length && chars > TRANSCRIPT_PAGE_CHARS) break;
     found.push(step);
-    if (step.edge !== "joined") break;
+    if (step.edge !== "joined" || step === floor) break;
   }
   return found.reverse();
 }

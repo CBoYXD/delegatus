@@ -354,7 +354,7 @@ test("finished history respects a throttle and a changed login", async () => {
   expect(reads.slice(1).map(read => read.before)).toEqual(["150", "150", "150"]);
   answer = () => Response.json({ code: "login_changed" }, { status: 409 });
   expect(await older()).toBe(0); await settle();
-  expect([state.refused, state.hasMore, state.lines.length]).toEqual(["login_changed", false, 200]);
+  expect([state.refused, state.hasMore, state.lines.length]).toEqual(["login_changed", false, 0]);
   const told = reads.length;
   expect(await older()).toBe(0); await pass(120_000);
   expect(reads).toHaveLength(told);
@@ -573,6 +573,14 @@ test("the merge keeps identity when nothing changed and follows the provider's o
   expect(mergeNewest(gapped, range(4, 10), false).map(entry => entry.id)).toEqual(range(1, 10).map(entry => entry.id));
 });
 
+test("a marker both stretches have stands once, where the fresh one has it", () => {
+  const marker = { id: "gap:partial", kind: "gap" as const, what: "partial" as const };
+  const window = [step("1"), marker, step("2"), step("3")];
+  expect(mergeNewest(window, [step("2"), marker, step("3")], false).map(({ id }) => id)).toEqual(["1", "2", "gap:partial", "3"]);
+  expect(mergeNewest(window, [step("1"), marker, step("2"), step("3")], false)).toBe(window);
+  expect(mergeNewest(window, [marker, step("8")], true).map(({ id }) => id)).toEqual(["1", "2", "3", "gap:gap:partial", "gap:partial", "8"]);
+});
+
 /* ── Steps kept on this machine ── */
 
 const KEPT_AT = Date.UTC(2026, 9, 31, 9);
@@ -674,6 +682,41 @@ test("a session that is gone ends the asking and leaves what is kept to be read 
   expect([shown(), state.hasMore]).toEqual([span(6, 20), false]);
 });
 
+test("a gap crossed after the session was found gone is marked without advice to open it again", async () => {
+  live = false;
+  answer = read => read.first ? kept_(81, 90, { before: "80" }) : read.before === "80" ? kept_(11, 20, { gap: true, before: null }) : Response.json({ code: "session_gone" }, { status: 410 });
+  await open(claude);
+  expect(state.refused).toBe("session_gone");
+  expect(await older()).toBe(11);
+  expect(shown()).toEqual([...span(11, 20), "gap", ...span(81, 90)]);
+  expect(state.lines[10]).toBe(gapLine("en", "stored", true));
+  expect(gapLine("en", "stored", true)).not.toBe(gapLine("en", "stored"));
+  // What can still be done keeps its words.
+  for (const what of ["newer", "older", "large"] as const) expect(gapLine("en", what, true)).toBe(gapLine("en", what));
+});
+
+test("a catch-up that ends in kept steps marks what lies between, until a provider's page closes it", async () => {
+  session = range(1, 100);
+  let silent = true;
+  answer = read => read.first ? kept_(1, 10) : silent && read.before !== null ? kept_(1, 10, { gap: true }) : null;
+  await open(claude);
+  expect(reads.map(({ before }) => before)).toEqual([null, null, "80"]);
+  expect([shown(), state.stored, state.live]).toEqual([[...span(1, 10), "gap", ...span(81, 100)], null, true]);
+  expect(state.lines[10]).toBe(gapLine("en", "stored"));
+  // An ordinary refresh meets the newest steps and says nothing of the gap; neither does the same stretch read again.
+  session = range(1, 102);
+  await pass(5_250);
+  expect(shown()).toEqual([...span(1, 10), "gap", ...span(81, 102)]);
+  session = range(1, 140);
+  answer = read => read.before === "120" ? kept_(1, 10, { gap: true, steps: [...range(81, 120)], before: "80" }) : null;
+  await pass(5_250);
+  expect(shown().filter(id => id === "gap")).toHaveLength(2);
+  silent = false; answer = null; session = range(1, 170);
+  answer = read => read.before === null ? null : Response.json({ steps: range(1, Number(read.before)), before: null, live: true });
+  await pass(5_250);
+  expect(shown()).toEqual(span(1, 170));
+});
+
 /** Codex lists every other step while the turn runs and all of them once it has ended. */
 const ended = (last: number) => { live = false; session = range(1, last); };
 const running = (last: number) => { session = range(1, last).filter((_, index) => index % 2 === 1); };
@@ -715,6 +758,21 @@ test("kept steps that stand in for a finished Codex stage's earlier ones are mar
   await older(); await older();
   expect(shown()).toEqual([...span(101, 300), "gap", ...span(301, 400)]);
   expect(state.lines[200]).toBe(gapLine("en", "partial"));
+});
+
+test.each([["at the end", true], ["further back", false]] as const)("the last read of a Codex stage keeps the warning when its second page is a kept one, for a reader %s", async (_name, following) => {
+  running(400);
+  await open(codex, following);
+  const evens = range(202, 370).filter((_, index) => index % 2 === 0);
+  ended(400);
+  answer = read => read.before === "370" ? kept_(202, 370, { steps: evens, before: "201" }) : null;
+  await pass(15_250);
+  expect([shown(), state.live, state.stored]).toEqual([[...evens.map(({ id }) => id), "gap", ...span(371, 400)], false, null]);
+  expect(state.lines[evens.length]).toBe(gapLine("en", "partial"));
+  // Further back it is said once.
+  answer = read => read.before === "201" ? kept_(102, 200, { before: null }) : null;
+  await older();
+  expect(shown().filter(id => id === "gap")).toHaveLength(1);
 });
 
 test("a reader who returns to the end is shown what is kept of it first", async () => {

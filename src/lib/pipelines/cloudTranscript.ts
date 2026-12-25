@@ -297,13 +297,14 @@ function submittingAccount(pipeline: Pipeline, runtime: CloudRuntime, attempt: P
 async function accountStanding(pipeline: Pipeline, runtime: CloudRuntime, attempt: PipelineStageAttempt, cloud: CloudStageAttempt): Promise<AccountStanding> {
   const id = cloud.accountId ?? attempt.accountId, engine = cloudEngine(runtime);
   if (!id) return { kind: "forbidden" };
+  // The project's rule holds for an account Delegatus no longer lists as well.
+  const allowed = allowedAccountIdsForProject(pipeline.project, engine, accountProjectBindings());
+  if (allowed !== null && !allowed.includes(id)) return { kind: "forbidden" };
   if (!(engine === "claude" ? claudeAccountListed(id) : codexAccountListed(id))) {
     // Hiding the main account leaves its home and its sign-in as they were.
     const left = engine === "claude" ? claudeHomeLeftBy(id) : codexHomeLeftBy(id);
     return { kind: "removed", ...(left ? { account: { engine, accountId: id, ...left, env: { NODE_ENV: process.env.NODE_ENV } } } : {}) };
   }
-  const allowed = allowedAccountIdsForProject(pipeline.project, engine, accountProjectBindings());
-  if (allowed !== null && !allowed.includes(id)) return { kind: "forbidden" };
   if (engine === "claude") {
     const found = (await listClaudeAccountsAsync(new Set([id])))[0];
     return found ? { kind: "present", account: { engine, accountId: id, kind: found.kind, home: found.home, transcriptRoot: found.projectsDir, env: { NODE_ENV: process.env.NODE_ENV }, ...(found.provider ? { claudeProvider: found.provider } : {}) } } : { kind: "removed" };
@@ -499,14 +500,17 @@ export function createCloudTranscriptAccess(overrides: Partial<CloudTranscriptPo
 
     // An ordinary refresh of a running stage shows nothing kept, so nothing is looked up for it.
     if (position === null && live && !request.first) return fromProvider(null);
-    const kept = await ports.store.load(key), whole = !live && kept?.collected?.end === "known" && kept.collected.polls === cloud.polls;
+    const kept = await ports.store.load(key), collected = !live && kept?.collected?.end === "known" && kept.collected.polls === cloud.polls;
     /* Codex lists some steps only once the turn has ended, so what was kept while it ran can
      * lack them between two steps that stood side by side. Until the ended turn is collected
      * its provider is asked first, and the kept steps stand in when it does not answer. */
+    const from = kept && position?.step != null ? keptStep(kept, position.step) : null;
+    /* A collection that was cut read the session again only so far back: what is kept from before that is as it was. */
+    const verified = asked.runtime === "codex-cloud" && collected && kept?.collected?.from ? keptStep(kept, kept.collected.from) : null;
+    const whole = collected && !(verified && from && from.p <= verified.p);
     const lacking = asked.runtime === "codex-cloud" && !live && !whole;
     /** Whether an answer about the sign-in, or a reader who has gone, leaves nothing to show. */
     const final = (error: unknown) => signal.aborted || error instanceof CloudTranscriptRefusal && ["login_changed", "submitter_unknown"].includes(error.code);
-    const from = kept && position?.step != null ? keptStep(kept, position.step) : null;
     const wanted = position === null ? !!kept?.steps.length && (request.first || whole) : from !== null;
     let silent: unknown;
     if (wanted && position === null && lacking) try { return await within(OPENING_WAIT_MS, signal, until => fromProvider(null, until)); }
@@ -517,13 +521,13 @@ export function createCloudTranscriptAccess(overrides: Partial<CloudTranscriptPo
       return fromProvider(position);
     }
     const answer = (steps: KeptStep[], gap = false): CloudTranscriptReply => {
-      const { at, collected } = kept, first = steps[0], cursor = first?.before === undefined ? null : ports.positions.open(first.before, task);
+      const { at } = kept, first = steps[0], cursor = first?.before === undefined ? null : ports.positions.open(first.before, task);
       return { steps: steps.map(({ step }) => step), before: !first || first.edge === "start" ? null : seal({ step: first.step.id, cursor }), live,
-        stored: { at, ...(whole ? { whole } : {}), ...(whole && collected?.cut ? { cut: true as const } : {}) }, ...(gap ? { gap: true as const } : {}) };
+        stored: { at, ...(whole ? { whole } : {}), ...(whole && kept.collected?.cut && kept.steps[0]?.edge !== "start" ? { cut: true as const } : {}) }, ...(gap ? { gap: true as const } : {}) };
     };
-    if (!from) return answer(keptStretch(kept, null, limit));
+    if (!from) return answer(keptStretch(kept, null, limit, verified));
     if (from.edge === "start" && !lacking) return answer([]);
-    const further = keptStretch(kept, from.step.id, limit), gap = from.edge === "unread";
+    const further = keptStretch(kept, from.step.id, limit, verified), gap = from.edge === "unread";
     // A command kept as running may have ended since, and only the provider can say.
     if (!gap && !lacking && (whole || !further.some(({ step }) => step.open))) return answer(further);
     const cursor = position!.cursor ?? (from.before === undefined ? null : ports.positions.open(from.before, task));

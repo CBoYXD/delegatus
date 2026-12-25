@@ -4096,12 +4096,22 @@ describe("a cloud agent beside a local one", () => {
   }, 1_800_000);
 
   /* Steps kept on this machine: one line in every state, no live mark on what is only as of an earlier read, and a
-     marker where steps are missing. Frames are `kept-<state>-<surface>-<width>-<lang>-<theme>.png`. */
-  browserTest("steps kept on this machine say how old they are, on the board and on the phone", async () => {
+     marker, whole inside its place, where steps are missing. One case per language and theme, each on every surface.
+     Frames are `kept-<state>-<surface>-<width>-<lang>-<theme>.png`. */
+  for (const [lang, theme] of [["en", "light"], ["en", "dark"], ["uk", "light"], ["uk", "dark"]] as const) browserTest(`steps kept on this machine say how old they are, on the board and on the phone (${lang}, ${theme})`, async () => {
     const { out, read, open, measure, readings, failures, finish } = await openPair();
     const AT = OPENED.getTime() - 26 * 3_600_000, refused = (code: string, status = 503) => Response.json({ code }, { status });
-    const kept = (over: Record<string, unknown> = {}, reply: Record<string, unknown> = {}) => (page: CloudTranscriptStep[]) => Response.json({ steps: page, before: null, live: true, stored: { at: AT, ...over }, ...reply });
-    const states: { name: string; state: string; words: string; first: (page: CloudTranscriptStep[]) => Response; then?: () => Response | Promise<Response> }[] = [
+    type Answer = (page: CloudTranscriptStep[]) => Response | Promise<Response>;
+    const kept = (over: Record<string, unknown> = {}, reply: Record<string, unknown> = {}): Answer => (page) => Response.json({ steps: page, before: null, live: true, stored: { at: AT, ...over }, ...reply });
+    /* Records the feed draws small and the window counts whole: two pages further back push the newest step out. */
+    const heavy = (page: CloudTranscriptStep[]) => page.map((step, index) => index ? step : { ...step, lines: step.lines.map((line) => JSON.stringify({ ...JSON.parse(line) as object, pad: "x".repeat(3 * 1024 * 1024) })) });
+    const letGo = { state: "finished", marker: "cloudConversation.gap.newer", back: 2,
+      first: ((page) => kept({}, { steps: heavy(page.slice(4)), before: "b2" })(page)) as Answer,
+      older: ((page, before) => kept({}, { steps: heavy(before === "b2" ? page.slice(2, 4) : page.slice(0, 2)), before: before === "b2" ? "b1" : null })(page)) as (page: CloudTranscriptStep[], before: string) => Response | Promise<Response> };
+    const gapBack = (over: Record<string, unknown>) => (page: CloudTranscriptStep[]) => Response.json({ steps: page.slice(0, 2), before: null, live: false, gap: true, stored: { at: AT, ...over } });
+    /** `words`: the one line, null when there is none. `marker`: the words where steps are absent, reached by `back` pages (one unless said). */
+    const states: { name: string; state: string; runtime?: "codex-cloud"; words: string | null; marker?: string; back?: number; first: Answer; then?: () => Response | Promise<Response>;
+      older?: (page: CloudTranscriptStep[], before: string) => Response | Promise<Response> }[] = [
       { name: "whole", state: "finished", words: "cloudConversation.stored", first: kept({ whole: true }) },
       { name: "cut", state: "finished", words: "cloudConversation.storedCut", first: kept({ whole: true, cut: true }) },
       { name: "asking", state: "running", words: "cloudConversation.asking", first: kept(), then: () => new Promise<Response>(() => {}) },
@@ -4111,40 +4121,81 @@ describe("a cloud agent beside a local one", () => {
       { name: "gone", state: "finished", words: "cloudConversation.gone", first: kept(), then: () => refused("session_gone", 410) },
       { name: "gone-empty", state: "finished", words: "cloudConversation.goneEmpty", first: () => refused("session_gone", 410) },
       { name: "no-proof", state: "running", words: "cloudConversation.submitterUnknown", first: () => refused("submitter_unknown", 409) },
-      { name: "gap", state: "finished", words: "cloudConversation.gap.stored", first: (page) => kept({ whole: true }, { steps: page.slice(4), before: "gap" })(page) },
+      { name: "login-changed", state: "running", words: "cloudConversation.loginChanged", first: kept(), then: () => refused("login_changed", 409) },
+      { name: "gap", state: "finished", words: "cloudConversation.stored", marker: "cloudConversation.gap.stored", first: (page) => kept({ whole: true }, { steps: page.slice(4), before: "gap" })(page), older: gapBack({ whole: true }) },
+      { name: "gone-gap", state: "finished", words: "cloudConversation.gone", marker: "cloudConversation.gapGone.stored", first: (page) => kept({}, { steps: page.slice(4), before: "gap" })(page), then: () => refused("session_gone", 410), older: gapBack({}) },
+      /* The provider gave the newest page of a finished Codex turn, and only kept steps further back. */
+      { name: "partial", state: "finished", runtime: "codex-cloud", words: null, marker: "cloudConversation.gap.partial", first: (page) => Response.json({ steps: page.slice(2), before: "older", live: false }),
+        older: (page) => Response.json({ steps: page.slice(0, 2), before: null, live: false, stored: { at: AT } }) },
+      { name: "let-go-offline", ...letGo, state: "running", words: "cloudConversation.late", then: () => refused("unavailable") },
+      { name: "let-go-gone", ...letGo, words: "cloudConversation.gone", then: () => refused("session_gone", 410) },
     ];
+    const partsOf = (words: string, runtime: "claude-cloud" | "codex-cloud") => translate(lang, words as Parameters<typeof translate>[1], { provider: translate(lang, runtime === "claude-cloud" ? "kanban.identity.claudeCloud" : "kanban.identity.codexCloud"), time: "\u0000", next: "\u0000" }).split("\u0000").map((part) => part.trim()).filter(Boolean);
     try {
-      read.runtime = "claude-cloud";
-      for (const { name, state, words, first, then } of states)
-        for (const [lang, theme] of [["en", "light"], ["en", "dark"], ["uk", "light"], ["uk", "dark"]] as const)
-          for (const [surface, width] of [["window", 1440], ["stages", 1440], ["phone", 390], ["phone-pipeline", 390]] as const) {
-            /* Both languages and themes where the words are read closest; the other two surfaces draw the same feed. */
-            if ((surface === "stages" || surface === "phone-pipeline") && (lang === "en") !== (theme === "light")) continue;
-            const key = `kept-${name}-${surface}-${width}-${lang}-${theme}`;
-            read.rows = claudeRows(state === "finished");
-            read.kept = (query, page) => query.get("before") ? Response.json({ steps: page.slice(0, 2), before: null, live: false, gap: true, stored: { at: AT, whole: true } })
-              : query.get("first") === "1" || !then ? first(page) : then();
-            const { context, page, pageErrors, root } = await open(surface, "cloud", state, lang, theme, width);
-            try {
-              const parts = translate(lang, words as Parameters<typeof translate>[1], { provider: translate(lang, "kanban.identity.claudeCloud"), time: "\u0000", next: "\u0000" }).split("\u0000").map((part) => part.trim()).filter(Boolean);
-              const said = name === "gap" ? page.locator(`${root} [data-log-feed-scroller]`, { hasText: parts[0]! }) : page.locator(`${root} [data-feed-notice]`, { hasText: parts[0]! });
-              if (name === "gap") await page.locator(`${root} [data-log-feed-scroller] button`, { hasText: translate(lang, "feed.showEarlier") }).click({ timeout: 10_000 });
-              await said.waitFor({ timeout: 20_000 });
-              await page.waitForTimeout(200);
-              const seen = await measure(page, surface);
-              readings[key] = seen;
-              await (surface === "phone" || surface === "phone-pipeline" ? page : page.locator(root)).screenshot({ path: path.join(out, `${key}.png`) });
-              const line = (name === "gap" ? seen.feed : seen.notice ?? "").replace(/\s+/g, " ");
-              for (const part of parts) if (!line.includes(part)) failures.push(`${key} says «${line}»`);
-              if (seen.running) failures.push(`${key} kept steps are drawn as live`);
-              if (await page.locator(`${root} [data-feed-notice]`).count() !== 1) failures.push(`${key} has more or less than one line`);
-              const overflow = await page.locator(`${root} [data-feed-notice]`).evaluate((element) => element.scrollWidth - element.clientWidth);
-              if (overflow > 1) failures.push(`${key} the line is ${overflow}px wider than its place`);
-              if (seen.composer || !seen.labelWhole) failures.push(`${key} composer ${seen.composer}, label whole ${seen.labelWhole}`);
-              if (pageErrors.length) failures.push(`${key} page errors: ${pageErrors.join("; ")}`);
-            } finally { await context.close(); }
-          }
-    } finally { await finish("kept-readings"); }
+      for (const { name, state, runtime = "claude-cloud", words, marker, back = 1, first, then, older } of states)
+        for (const [surface, width] of [["window", 1440], ["stages", 1440], ["phone", 390], ["phone-pipeline", 390]] as const) {
+          const key = `kept-${name}-${surface}-${width}-${lang}-${theme}`;
+          read.runtime = runtime;
+          read.rows = runtime === "codex-cloud" ? codexRows() : claudeRows(state === "finished");
+          let went = 0;
+          read.kept = (query, page) => {
+            const before = query.get("before");
+            if (before) { went += 1; return older!(page, before); }
+            return query.get("first") === "1" || !then ? first(page) : then();
+          };
+          const { context, page, pageErrors, root } = await open(surface, "cloud", state, lang, theme, width);
+          try {
+            const feed = page.locator(`${root} [data-log-feed-scroller]`), notice = page.locator(`${root} [data-feed-notice]`);
+            if (words) await notice.filter({ hasText: partsOf(words, runtime)[0]! }).waitFor({ timeout: 20_000 });
+            let text: unknown = null;
+            if (marker) {
+              await feed.dispatchEvent("wheel", { deltaY: -100 });
+              const button = feed.locator("button", { hasText: translate(lang, "feed.showEarlier") });
+              /* A feed shorter than its place may ask by itself. */
+              for (let page_ = 0; page_ < back; page_ += 1) if (went <= page_) {
+                await button.click({ timeout: 10_000 });
+                for (const end = Date.now() + 10_000; went <= page_ && Date.now() < end;) await page.waitForTimeout(50);
+                await page.waitForTimeout(300);
+              }
+              const note = page.locator(`${root} [data-notice="note"]`, { hasText: translate(lang, marker as Parameters<typeof translate>[1]) });
+              await note.waitFor({ timeout: 20_000 });
+              await note.scrollIntoViewIfNeeded();
+              const seen = await note.evaluate((element, words) => {
+                let clip = { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
+                for (let node: Element | null = element; node; node = node.parentElement) {
+                  const style = getComputedStyle(node);
+                  if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+                  const own = node.getBoundingClientRect();
+                  clip = { left: Math.max(clip.left, own.left), top: Math.max(clip.top, own.top), right: Math.min(clip.right, own.right), bottom: Math.min(clip.bottom, own.bottom) };
+                }
+                /* Every line of the marker's own text, as it is laid out. */
+                const lines: DOMRect[] = [];
+                const walk = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+                for (let node = walk.nextNode(); node; node = walk.nextNode()) { const range = document.createRange(); range.selectNodeContents(node); lines.push(...range.getClientRects()); }
+                return { count: 0, lines: lines.length, says: (element as HTMLElement).innerText.replace(/\s+/g, " ").trim() === words,
+                  whole: lines.length > 0 && lines.every((line) => line.width > 0 && line.left >= clip.left - 0.5 && line.right <= clip.right + 0.5 && line.top >= clip.top - 0.5 && line.bottom <= clip.bottom + 0.5) };
+              }, translate(lang, marker as Parameters<typeof translate>[1]));
+              seen.count = await page.locator(`${root} [data-notice="note"]`).count();
+              text = seen;
+              if (!seen.says || !seen.whole || seen.count !== 1) failures.push(`${key} marker ${JSON.stringify(seen)}`);
+            }
+            await page.waitForTimeout(200);
+            const seen = await measure(page, surface);
+            const lines = await notice.count(), live = await page.locator(`${root} [data-turn-status], ${root} [data-live-point], ${root} [data-log-feed-scroller] [data-tone="live"], ${root} [data-log-feed-scroller] [data-tone="running"]`).count();
+            const overflow = lines ? await notice.first().evaluate((element) => element.scrollWidth - element.clientWidth) : 0;
+            readings[key] = { ...seen, notices: lines, live, marker: text, overflow };
+            await (surface === "phone" || surface === "phone-pipeline" ? page : page.locator(root)).screenshot({ path: path.join(out, `${key}.png`) });
+            const line = (seen.notice ?? "").replace(/\s+/g, " ");
+            if (words) for (const part of partsOf(words, runtime)) if (!line.includes(part)) failures.push(`${key} says «${line}»`);
+            if (lines !== (words ? 1 : 0)) failures.push(`${key} has ${lines} lines`);
+            if (live) failures.push(`${key} kept steps are drawn as live`);
+            if (overflow > 1) failures.push(`${key} the line is ${overflow}px wider than its place`);
+            if (name === "login-changed" && await page.locator(`${root} [data-feed-key]`).count()) failures.push(`${key} still shows what somebody else read`);
+            if (seen.composer || !seen.labelWhole) failures.push(`${key} composer ${seen.composer}, label whole ${seen.labelWhole}`);
+            if (pageErrors.length) failures.push(`${key} page errors: ${pageErrors.join("; ")}`);
+          } catch (error) { failures.push(`${key} ${String(error).slice(0, 300)}`); } finally { await context.close(); }
+        }
+    } finally { await finish(`kept-readings-${lang}-${theme}`); }
     expect(failures).toEqual([]);
   }, 1_800_000);
 });

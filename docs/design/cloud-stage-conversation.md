@@ -89,7 +89,7 @@ the Viewer that owns traffic writes.
 | Step | `{"p","step","edge","before"?}`: its position, the redacted step exactly as shown, what stands before it (`joined`, `unread`, `start`) and the provider's continuation there, sealed |
 | Edge | `{"id","edge","before"?}`: what stands before a step already kept |
 | Read | `{"at"}`: when the provider answered for the newest steps; with nothing new, at most once a minute |
-| Collected | `{"at","polls","end","steps","cut"?}`: the turn was read back to its start |
+| Collected | `{"at","polls","end","steps","cut"?,"from"?}`: the turn was read back to its start, or, when the walk was cut, to the step `from` |
 
 **How pages join.** The last record of a step wins, and order is by position, so
 a step stands once. A known step keeps its position and new ones go beside their
@@ -125,8 +125,9 @@ further back. A window that was open when the turn ended, or that opened on kept
 steps, takes the last read as the whole list: a reader at the end gets the newest
 100 steps anew, with the provider's own way back, and for one further back up to
 five pages are read into the window's place, or the marker for newer steps
-stands at its end. If the provider falls silent after that last read, a marker
-stands below the kept steps, saying that some may be missing. Claude's events only ever
+stands at its end. If the provider falls silent after that last read, or in the middle of it, a marker
+stands below the kept steps, saying that some may be missing. It stays until
+the provider's own page covers the place. Claude's events only ever
 come at the end, so its kept steps need none of this.
 
 **Collecting.** The pipeline controller starts it on its ordinary cycle, for an
@@ -147,7 +148,10 @@ record is never written, and `engine.ts` knows nothing of it.
 | Claude | One per 500 events: 1,200 events are 3 |
 | Codex | One connection per 500 steps and one item page per 100: 300 steps are 1 connection and 3 item pages |
 
-A turn that was collected with its end known is never asked about again.
+A turn that was collected with its end known is never asked about again. A walk
+that was cut vouches only for what it read again: Codex steps kept from before
+`from` were kept while the turn ran, so they are treated as those of a turn that
+is not collected, and no page runs over that place.
 
 **Limits.** 32 MiB per attempt: a running stage lets its oldest steps go, down
 to 80%, and a collected one keeps its newest (`cut`). 2 GiB in all, the oldest
@@ -164,7 +168,7 @@ raise the version. A file is read only when its attempt is opened or collected,
 never by the board, a lane or the start.
 
 **Who may see them.** The member gate first, then the project's own account
-rule, then the sign-in as this machine knows it, with no provider request: the
+rule, which holds for a hidden or removed account too, then the sign-in as this machine knows it, with no provider request: the
 same person sees them, and so does an installation where nobody is signed in to
 the account, or where it was removed and its home is gone. Hiding the main
 account leaves its home and its sign-in, so they are still checked there, as they
@@ -195,6 +199,11 @@ every time.
   further back is marked.
 - **A history read is a read.** Hiding the page cancels it, a refusal is shown
   with the time it may be repeated, and a changed login ends the reading.
+- **Steps go with the right to see them.** A changed login, an unproven
+  submitter, or a reader without access empties the window, whichever read was
+  refused, and drops the reads under way. The steps come back only with the next
+  answer after the conversation was put away and opened again. A session that is
+  gone and an outage take nothing away.
 - **The last read follows the end.** The reply's `live` is judged from the
   attempt before the provider is asked, so a reply with `live: false` holds
   every step and is the last one asked for. It never shares a request that
@@ -226,7 +235,7 @@ every time.
   | State | The line |
   | --- | --- |
   | Live | None |
-  | Collected | Kept on this machine, and when it was read; without the earliest steps, if they passed the limit |
+  | Collected | Kept on this machine, and when it was read; without the earliest steps, if they passed the limit and are not here from before |
   | Kept, the provider asked for more than 1.5 seconds | From when they are, and that newer ones are asked for |
   | No answer, or a 429 | From when the steps are, and the next try |
   | The account is signed out or cannot be used | That, from when the steps are, and the next try; with nothing kept, to sign it in |
@@ -236,7 +245,10 @@ every time.
 - **One name per provider.** The line uses the name on the stage's card
   (`kanban.identity.claudeCloud`, `kanban.identity.codexCloud`).
 - **A gap is marked.** When the newest page does not meet the known steps, up to
-  five pages are read. If they still do not meet, a marker in plain words says so. Pages
+  five pages are read. If they still do not meet, a marker in plain words says so.
+  A page of kept steps among those five closes nothing by itself: a stretch it
+  names as unread is marked there. Once the session is gone, a marker says what is
+  missing without advising to open the agent again. Pages
   that overlap keep each step once, in its newest form.
 - **A conversation holds at most 1,000 steps and 8 million characters.** At the
   end of the feed the oldest steps go, back to a point the provider can continue

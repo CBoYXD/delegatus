@@ -67,7 +67,7 @@ const OFF_SCREEN_LOOK_MS = 1_000;
 const ALWAYS_ON_SCREEN = () => true;
 /** The provider usually answers sooner than this; until then nothing is said about it. */
 const ASKING_AFTER_MS = 1_500;
-/** Refusals that leave what is kept here to be read. */
+/** Refusals that leave what is kept here to be read. Any other says that the steps are not this reader's to see. */
 const readsOn = (refused: CloudTranscriptRefusalCode | null) => refused === null || refused === "session_gone";
 
 const isOpen = (step: CloudTailStep): boolean => step.kind !== "gap" && step.open === true;
@@ -99,24 +99,35 @@ function joinPages<Older extends CloudTailStep, Newer extends CloudTailStep>(old
 
 /**
  * The window with a newer stretch of the session merged in. `fresh` is
- * contiguous, oldest first. Where it meets the window, the provider's order
+ * contiguous but for its own markers, oldest first. Where it meets the window, the provider's order
  * wins and a step it reported again (a command that has now ended) replaces its
  * earlier form in place. With `gap`, nothing joins the two: a marker says so.
  */
-export function mergeNewest(window: readonly CloudTailStep[], fresh: readonly HeldStep[], gap: boolean): readonly CloudTailStep[] {
+export function mergeNewest(window: readonly CloudTailStep[], fresh: readonly CloudTailStep[], gap: boolean): readonly CloudTailStep[] {
   if (!fresh.length) return window;
   if (!window.length) return fresh;
   const freshIds = new Set(fresh.map((step) => step.id));
-  const meets = window.findIndex((step) => freshIds.has(step.id));
-  if (meets < 0) return [...window, ...(gap ? [{ id: `gap:${fresh[0]!.id}`, kind: "gap" as const, what: "missed" as const }] : []), ...fresh];
+  /** A marker the fresh stretch brings again stands where that stretch has it. */
+  const stays = (step: CloudTailStep) => step.kind !== "gap" || !freshIds.has(step.id);
+  const meets = window.findIndex((step) => step.kind !== "gap" && freshIds.has(step.id));
+  if (meets < 0) return [...window.filter(stays), ...(gap ? [{ id: `gap:${fresh[0]!.id}`, kind: "gap" as const, what: "missed" as const }] : []), ...fresh];
   const held = new Map(window.map((step) => [step.id, step] as const));
   const merged = [
-    ...window.slice(0, meets),
+    ...window.slice(0, meets).filter(stays),
     ...window.slice(meets).filter((step) => step.kind !== "gap" && !freshIds.has(step.id)),
-    ...fresh.map((step) => { const old = held.get(step.id); return old && sameStep(old, step) ? old : step; }),
+    ...fresh.map((step) => { const old = held.get(step.id); return old && (old.kind === "gap" || sameStep(old, step)) ? old : step; }),
   ];
   return merged.length === window.length && merged.every((step, index) => step === window[index]) ? window : merged;
 }
+
+/** What a page further back leaves unsaid about the place where it meets the newer steps: they were never read, or, for
+ * a Codex turn that has ended, the page was kept while it ran. The second is said once, at its newest place (`told`). */
+function markerAfter(page: CloudTranscriptReply, newer: CloudTailStep | undefined, codexEnded: boolean, told: boolean): CloudTailStep | null {
+  if (page.gap && newer) return { id: `gap:stored:${newer.id}`, kind: "gap", what: "stored" };
+  return codexEnded && !told && page.steps.length > 0 && page.stored && !page.stored.whole ? { id: PARTIAL, kind: "gap", what: "partial" } : null;
+}
+const PARTIAL = "gap:partial";
+const tellsPartial = (steps: readonly CloudTailStep[]) => steps.some((step) => step.id === PARTIAL);
 
 /** The part of a view its size limit cuts. `cursors` name the steps the provider can continue further back from. */
 interface HeldSteps { steps: readonly CloudTailStep[]; start: number; before: string | null; cursors: Map<string, string>; detached: boolean }
@@ -189,8 +200,13 @@ export function lastStepTime(steps: readonly CloudTailStep[]): number | null {
   return null;
 }
 
-/** A marker as a line of the feed, in the reader's language and in plain sight. */
-export const gapLine = (locale: Locale, what: CloudGap = "missed"): string => JSON.stringify({ type: "cloud_gap", text: translate(locale, `cloudConversation.gap.${what}`) });
+/** Markers whose advice is to open the agent again: once the provider has no such session, nothing would come of it. */
+const REOPENS = ["missed", "unsettled", "stored", "partial"] as const;
+/** A marker as a line of the feed, in the reader's language and in plain sight. `gone`: the provider no longer has the session. */
+export const gapLine = (locale: Locale, what: CloudGap = "missed", gone = false): string => {
+  const final = gone && REOPENS.find((marker) => marker === what);
+  return JSON.stringify({ type: "cloud_gap", text: translate(locale, final ? `cloudConversation.gapGone.${final}` : `cloudConversation.gap.${what}`) });
+};
 
 class ReadRefused extends Error {
   constructor(readonly code: CloudTranscriptRefusalCode, readonly retryAfterMs: number | null) { super(code); }
@@ -295,6 +311,12 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
     setView(merged);
   }, []);
 
+  const cancelOlder = useCallback(() => {
+    olderBusy.current?.abort();
+    olderBusy.current = null;
+    setLoadingOlder(false);
+  }, []);
+
   /** Records why a read failed; false when it was only cancelled. */
   const failed = useCallback((error: unknown, signal: AbortSignal, kind: "newest" | "older", everyMs: number): boolean => {
     if (signal.aborted) return false;
@@ -303,7 +325,16 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
       away.current = false;
       // Nothing further back is kept, and nobody is left to ask for it.
       const ended = kind === "older" && code === "session_gone";
-      update({ refused: code, loading: false, late: null, olderLate: null, asking: false, ...(ended ? { before: null } : {}) });
+      const current = viewRef.current;
+      update({ refused: code, loading: false, late: null, olderLate: null, asking: false, ...(ended ? { before: null } : {}),
+        // Not this reader's to see any longer: nothing read before stays, and the next answer opens the conversation anew.
+        ...(readsOn(code) ? {} : { steps: [], start: current.seen, before: null, cursors: new Map(), detached: false, readAt: null, stored: null, changedAt: null, epoch: current.epoch + 1 }) });
+      if (!readsOn(code)) {
+        // What was asked for before the refusal may not bring them back.
+        reading.current?.abort();
+        reading.current = null;
+        cancelOlder();
+      }
       // A refused older page arrives with no next read due, so the watch for a reopening starts here.
       wake.current();
       return true;
@@ -323,13 +354,7 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
       wake.current();
     }
     return true;
-  }, [update]);
-
-  const cancelOlder = useCallback(() => {
-    olderBusy.current?.abort();
-    olderBusy.current = null;
-    setLoadingOlder(false);
-  }, []);
+  }, [update, cancelOlder]);
 
   useEffect(() => {
     followingRef.current = following;
@@ -366,7 +391,7 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
       };
       let page = await read(null, opening ? TRANSCRIPT_OPEN_STEPS : stepsToRefresh(held.filter((step) => !isOpen(step) || open.has(step.id)), refreshSteps), opening);
       const { live } = page, stored = page.stored ?? null;
-      let fresh: readonly HeldStep[] = page.steps;
+      let fresh: readonly CloudTailStep[] = page.steps;
       /* Codex lists some steps only when the turn ends, between steps this window has. So the last read
        * reaches back to the window's first step for a reader who is further back; at the end the window
        * is filled anew instead, and its way back leads through the whole list. */
@@ -377,7 +402,9 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
       let met = joins();
       for (let pages = 1; !opening && (!met || open.size || wants()) && page.before !== null && pages < TRANSCRIPT_CATCH_UP_PAGES && !signal.aborted; pages += 1) {
         page = await read(page.before, TRANSCRIPT_OPEN_STEPS);
-        fresh = joinPages(page.steps, fresh);
+        // A page of kept steps closes no gap the provider has not closed, and says no more than it did when it was kept.
+        const marker = markerAfter(page, fresh[0], runtime === "codex-cloud" && (!live || tellsPartial(held)), tellsPartial(fresh));
+        fresh = joinPages(page.steps, marker ? [marker, ...fresh] : fresh);
         met ||= joins();
       }
       if (signal.aborted) return;
@@ -498,8 +525,7 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
         if (page.steps.length && page.before !== null) cursors.set(page.steps[0]!.id, page.before);
         const next = older[0] ?? viewRef.current.steps[0];
         // The reading has ended, so nothing would come back later for what these kept steps lack.
-        const lacking = runtime === "codex-cloud" && viewRef.current.live === false && page.steps.length > 0 && page.stored && !page.stored.whole && ![...older, ...viewRef.current.steps].some((step) => step.id === "gap:partial");
-        const marker: CloudTailStep | null = page.gap && next ? { id: `gap:stored:${next.id}`, kind: "gap", what: "stored" } : lacking ? { id: "gap:partial", kind: "gap", what: "partial" } : null;
+        const marker = markerAfter(page, next, runtime === "codex-cloud" && viewRef.current.live === false, tellsPartial(older) || tellsPartial(viewRef.current.steps));
         older = joinPages(page.steps, marker ? [marker, ...older] : older);
         const held = new Set(viewRef.current.steps.map((step) => step.id));
         added = linesOf(older.filter((step) => !held.has(step.id)));
@@ -528,7 +554,8 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
     }
   }, [key, pipelineId, stageId, attempt, runtime, update, failed]);
 
-  const lines = useMemo(() => view.steps.flatMap((step) => (step.kind === "gap" ? [gapLine(locale, step.what)] : step.large ? [gapLine(locale, "large")] : step.lines)), [view.steps, locale]);
+  const gone = view.refused === "session_gone";
+  const lines = useMemo(() => view.steps.flatMap((step) => (step.kind === "gap" ? [gapLine(locale, step.what, gone)] : step.large ? [gapLine(locale, "large")] : step.lines)), [view.steps, locale, gone]);
   const tickTime = useMemo(() => (view.changedAt === null ? null : new Date(view.changedAt)), [view.changedAt]);
   const lastStepAt = useMemo(() => lastStepTime(view.steps), [view.steps]);
   const look = useCallback(() => {
@@ -555,6 +582,7 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
     loadingOlder,
     loadOlder,
     prependGen: view.prependGen,
+    ...(gone ? { wording: "gone" } : {}),
     live: view.live,
     late: view.late,
     olderLate: view.olderLate,

@@ -71,7 +71,7 @@ export async function collectCloudTranscripts(ports: Omit<CloudTranscriptCollect
     const { polls } = asked.cloud, end = cloudTurnEnd(asked.cloud) === "unknown" ? "open" as const : "known" as const, { key } = asked;
     const mark = await store.mark(key);
     if (mark?.polls === polls && (mark.end === "known" || end === "open")) return true;
-    let position: TranscriptPosition | null = null, empty = true, cut = false;
+    let position: TranscriptPosition | null = null, empty = true, cut = false, from: string | undefined;
     for (let reads = 0; ; reads++) {
       const spent = state.spent.get(name) ?? 0;
       if (spent >= COLLECT.readsPerAttempt && !reads) return true;
@@ -91,6 +91,7 @@ export async function collectCloudTranscripts(ports: Omit<CloudTranscriptCollect
       if (page.kept === "full") { cut = true; break; }
       if (page.kept !== "stored") throw new Error("a page was not kept");
       empty &&= !page.steps.length;
+      from = page.steps[0]?.id ?? from;
       if (page.position === null) {
         if (!page.start) throw new Error("the provider ended the way back before the session's start");
         break;
@@ -98,7 +99,7 @@ export async function collectCloudTranscripts(ports: Omit<CloudTranscriptCollect
       position = page.position;
     }
     // Without one step there is no file to mark; the attempt is only left alone until its record changes.
-    if (!empty && !await store.collected(key, { at: now(), polls, end, ...(cut ? { cut } : {}) })) throw new Error("the end was not written");
+    if (!empty && !await store.collected(key, { at: now(), polls, end, ...(cut ? { cut, from } : {}) })) throw new Error("the end was not written");
     return true;
   }
 

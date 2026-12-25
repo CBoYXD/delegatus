@@ -179,11 +179,16 @@ for (const lang of ["en", "uk"] as Locale[]) for (const small of [false, true]) 
   await pass(5_000);
   expect(notice()!.textContent).toStartWith(translate(lang, key, { provider: cloudName(lang, "claude-cloud"), time: "@", next: "@" }).split("@")[0]!);
   expect(live()).toEqual([0, false]);
+  // Somebody else is signed in: nothing of what the first one read stays on screen.
+  if (status === 409) {
+    expect(all("[data-tool-row], [data-feed-key]")).toHaveLength(0);
+    expect(dom.document.body.textContent).not.toContain("Next I run its test.");
+    return;
+  }
   // The step stays, and says what was known of it.
   expect(all("[data-tool-row]")).toHaveLength(1);
   expect(q("[data-tool-row]")!.textContent).toContain(translate(lang, "feed.wasRunning"));
   expect(q("[data-tool-row]")!.querySelector(".sr-only")).toBeNull();
-  if (status === 409) return;
   answer = newest;
   await pass(61_000, 500);
   expect(notice()).toBeNull();
@@ -389,8 +394,8 @@ for (const lang of ["en", "uk"] as Locale[]) test.each([
   await mount(<Placed pipeline={lane("claude-cloud", "passed")} />);
   if (!notice()) { click(earlier()!); await settle(); }
   expect(notice()!.textContent).toStartWith(translate(lang, key as "cloudConversation.olderLate", { provider: cloudName(lang, "claude-cloud"), next: "@" }).split("@")[0]!);
-  // The steps already here stay, and asking again before the time changes nothing.
-  expect(all("[data-feed-kind='answer']")).toHaveLength(1);
+  // The steps already here stay unless somebody else is signed in, and asking again before the time changes nothing.
+  expect(all("[data-feed-kind='answer']")).toHaveLength(status === 409 ? 0 : 1);
   const asked = () => requests.filter((url) => url.includes("before=")).length;
   expect(asked()).toBe(1);
   const again = earlier();
@@ -611,10 +616,15 @@ for (const lang of ["en", "uk"] as const) for (const small of [false, true]) tes
   await settle();
   expect(all("[data-feed-notice]").map(node => node.dataset.feedNotice)).toEqual([code]);
   expect(notice()!.textContent).toStartWith(startOf(lang, key));
-  expect(feed().textContent).toContain("Next I run its test.");
   expect(liveClaims()).toEqual([0, 0, false]);
-  // A step with no end reads as it did when it was last seen; in a turn that ended, its result is unknown.
-  expect(q("[data-tool-row]")!.textContent!.includes(translate(lang, "feed.wasRunning"))).toBe(state === "running");
+  if (code === "session_gone") {
+    expect(feed().textContent).toContain("Next I run its test.");
+    // In a turn that ended, the result of a step with no end is unknown.
+    expect(q("[data-tool-row]")!.textContent).not.toContain(translate(lang, "feed.wasRunning"));
+  } else {
+    expect(feed().textContent).not.toContain("Next I run its test.");
+    expect(all("[data-tool-row], [data-feed-key]")).toHaveLength(0);
+  }
   expect(headerTold().stale).toBe(true);
   const asked = transcripts().length;
   await pass(60_000, 1_000);
@@ -650,4 +660,60 @@ for (const lang of ["en", "uk"] as const) for (const small of [false, true]) tes
   for (const words of ["Next I run its test.", "The test is under way."]) expect(feed().textContent!.split(words)).toHaveLength(2);
   expect(all("[data-tool-row]")).toHaveLength(1);
   expect(headerTold().stale).toBe(false);
+});
+
+for (const [code, status] of [["login_changed", 409], ["submitter_unknown", 409], [null, 403]] as const) for (const refusedRead of ["the refresh", "the way back"] as const) test(`kept steps leave the screen when ${refusedRead} is refused, and no read under way brings them back (${code ?? status})`, async () => {
+  const other = held(), refusal = () => Response.json(code ? { code } : { error: "no access" }, { status });
+  let refuse = false;
+  answer = (url) => {
+    const query = new URL(url, "http://localhost").searchParams, back = query.has("before");
+    if (query.get("first") && !refuse) return keptPage([prose("2", "Next I run its test."), command], "older");
+    if (!refuse) return refusedWith("unavailable");
+    return back === (refusedRead === "the way back") ? refusal() : other.answered;
+  };
+  await mount(<><Placed pipeline={lane()} /><ToldBeside /></>);
+  expect(feed().textContent).toContain("Next I run its test.");
+  expect(all("[data-tool-row]")).toHaveLength(1);
+  refuse = true;
+  if (refusedRead === "the refresh") { click(earlier()!); await settle(); await pass(11_000, 500); }
+  else { await pass(11_000, 500); click(earlier()!); await settle(); }
+  const gone = () => {
+    expect(all("[data-feed-notice]").map(node => node.dataset.feedNotice)).toEqual([code ?? "not_found"]);
+    expect(all("[data-feed-key], [data-tool-row]")).toHaveLength(0);
+    for (const words of ["Next I run its test.", "bun test", "An older answer."]) expect(dom.document.body.textContent).not.toContain(words);
+    expect(earlier()).toBeUndefined();
+  };
+  gone();
+  await act(async () => { other.release(Response.json({ steps: [prose("1", "An older answer."), prose("2", "Next I run its test."), command], before: null, live: true })); await drain(); });
+  await settle();
+  gone();
+  await pass(30_000, 1_000);
+  gone();
+  // Put away and opened again under the right sign-in, it is read anew.
+  answer = reply([prose("2", "Next I run its test."), command]);
+  await scrolledOut(true); await pass(2_000, 500); await scrolledOut(false); await pass(2_000, 500);
+  expect(notice()).toBeNull();
+  expect(feed().textContent!.split("Next I run its test.")).toHaveLength(2);
+});
+
+for (const lang of ["en", "uk"] as const) for (const order of ["before", "after"] as const) test(`a gap reached ${order} the session was found gone stays marked and promises nothing (${lang})`, async () => {
+  setLocale(lang);
+  let gone = order === "after";
+  answer = (url) => {
+    const query = new URL(url, "http://localhost").searchParams;
+    if (query.has("before")) return Response.json({ steps: [prose("1", "The first answer.")], before: null, live: false, gap: true, stored: { at: EARLIER } });
+    return query.get("first") ? keptPage([prose("9", "The last answer.")], "older") : gone ? refusedWith("session_gone", 410) : refusedWith("unavailable");
+  };
+  await mount(<Placed pipeline={lane()} />);
+  // A feed this short asks for its earlier steps by itself.
+  if (earlier()) { click(earlier()!); await settle(); }
+  const markers = () => all("[data-notice='note']").map(row => row.textContent);
+  if (order === "before") {
+    expect(markers()).toEqual([translate(lang, "cloudConversation.gap.stored")]);
+    gone = true;
+    await pass(11_000, 500);
+  }
+  expect(all("[data-feed-notice]").map(node => node.dataset.feedNotice)).toEqual(["session_gone"]);
+  expect(markers()).toEqual([translate(lang, "cloudConversation.gapGone.stored")]);
+  for (const words of ["The first answer.", "The last answer."]) expect(feed().textContent).toContain(words);
 });
