@@ -634,6 +634,31 @@ test("a stretch nobody read is marked where it is when the way back steps over i
   expect(shown()).toEqual([...span(1, 20), "gap", ...span(81, 90)]);
 });
 
+test("newest steps that do not reach the kept ones take the window over, and the way back leads through both", async () => {
+  session = range(1, 900);
+  answer = read => read.first ? kept_(1, 100) : null;
+  await open(claude);
+  expect([shown()[0], shown().at(-1), shown().includes("gap"), state.stored]).toEqual(["481", "900", false, null]);
+  for (let page = 0; state.hasMore && page < 9; page++) await older();
+  expect(shown()).toEqual(span(1, 900));
+});
+
+test("a reader who is back in the kept steps keeps them, and finds the newest at the end", async () => {
+  session = range(1, 900);
+  let release!: () => void;
+  const answered = new Promise<void>(resolve => { release = resolve; });
+  let again = false;
+  answer = async read => { if (read.first && !again) return kept_(1, 100); await answered; return null; };
+  await open(claude, false);
+  again = true; release(); await settle();
+  expect(shown()).toEqual([...span(1, 100), "gap"]);
+  expect(state.lines.at(-1)).toBe(gapLine("en", "newer"));
+  await open(claude, true); await settle();
+  expect(shown().at(-1)).toBe("900");
+  for (let page = 0; state.hasMore && page < 9; page++) await older();
+  expect(shown()).toEqual(span(1, 900));
+});
+
 test("a session that is gone ends the asking and leaves what is kept to be read back", async () => {
   live = false;
   answer = read => read.first ? kept_(11, 20) : read.before === "10" ? kept_(6, 10) : Response.json({ code: "session_gone" }, { status: 410 });

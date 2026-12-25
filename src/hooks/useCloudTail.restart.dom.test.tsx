@@ -55,3 +55,31 @@ test("an open window goes on by itself when the Viewer is killed and started aga
     await i.close();
   }
 }, 60_000);
+
+test("a running stage opened again after 800 unwatched steps reaches every step in that one opening", async () => {
+  const i = installation();
+  let state: CloudTailState | null = null;
+  function Probe() {
+    const tail = useCloudTail({ pipelineId: "lane", stageId: "review", attempt: 1, runtime: "claude-cloud" });
+    useLayoutEffect(() => { state = tail; });
+    return null;
+  }
+  const root = createRoot(dom.document.body.appendChild(dom.document.createElement("div")) as unknown as HTMLElement);
+  const numbers = () => state!.lines.map(line => /step (\d+)/.exec(line)?.[1] ?? "gap");
+  try {
+    await i.viewer.start();
+    for (let n = 1; n <= 100; n++) i.provider.says(`step ${n}`);
+    await i.lanes([i.lane(base, "lane", "claude-cloud", "running")]);
+    await i.page("lane", { first: "1" });
+    for (let n = 101; n <= 900; n++) i.provider.says(`step ${n}`);
+    globalThis.fetch = ((target: string, init?: RequestInit) => { const relayed = globalThis.fetch; globalThis.fetch = network; try { return i.viewer.fetch(target, init); } finally { globalThis.fetch = relayed; } }) as typeof fetch;
+    await act(async () => { root.render(<Probe />); });
+    for (const end = Date.now() + 25_000; !(state as CloudTailState | null)?.live;) { if (Date.now() > end) throw new Error("the provider's answer did not arrive"); await act(() => Bun.sleep(50)); }
+    for (let pages = 0; state!.hasMore && pages < 10; pages++) await act(async () => { await state!.loadOlder(); });
+    expect(numbers()).toEqual(Array.from({ length: 900 }, (_, index) => String(index + 1)));
+  } finally {
+    await act(async () => { root.unmount(); });
+    globalThis.fetch = network;
+    await i.close();
+  }
+}, 60_000);

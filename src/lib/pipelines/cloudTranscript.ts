@@ -29,6 +29,8 @@ const READ_DEADLINE_MS = 30_000;
 const PARALLEL_READS = 2;
 /** Reads that may wait for one of those two; more are refused and asked for again. */
 const WAITING_READS = 32;
+/** The way back walked again after a refused position: as large and as long as the collector's. */
+const WALK_STEPS = 500, WALK_READS = 40;
 
 /* ── Redaction ──────────────────────────────────────────────────────────── */
 
@@ -255,7 +257,9 @@ type Position = TranscriptPosition;
 /* ── The read ───────────────────────────────────────────────────────────── */
 
 export class CloudTranscriptRefusal extends Error {
-  constructor(readonly code: CloudTranscriptRefusalCode, readonly retryAfterMs?: number) { super(TRANSCRIPT_REFUSALS[code].error); }
+  constructor(readonly code: CloudTranscriptRefusalCode, readonly retryAfterMs?: number,
+    /** The provider answered, and did not take the position it was asked from. */
+    readonly position?: true) { super(TRANSCRIPT_REFUSALS[code].error); }
 }
 
 export type CloudTranscriptRequest = { pipelineId: string; stageId: string; attempt: number; before: string | null; limit: number; signal: AbortSignal;
@@ -411,13 +415,13 @@ export function createCloudTranscriptAccess(overrides: Partial<CloudTranscriptPo
   }
 
   /** Identical reads share one request, which stops when the last window that asked for it is gone. */
-  async function providerPage(asked: Asked, position: Position | null, limit: number, signal: AbortSignal): Promise<ReadPage> {
+  async function providerPage(asked: Asked, position: Position | null, limit: number, signal: AbortSignal, end = position === null): Promise<ReadPage> {
     // The last read of an ended stage never joins one that started while it ran: that page can miss the end.
-    const name = JSON.stringify([asked.key, position, limit, asked.live]);
+    const name = JSON.stringify([asked.key, position, limit, asked.live, end]);
     let read = shared.get(name);
     if (!read) {
       const abort = new AbortController();
-      const started: SharedRead = { abort, readers: 0, result: fetchPage(asked, position, position === null, limit, abort.signal).finally(() => { if (shared.get(name) === started) shared.delete(name); }) };
+      const started: SharedRead = { abort, readers: 0, result: fetchPage(asked, position, end, limit, abort.signal).finally(() => { if (shared.get(name) === started) shared.delete(name); }) };
       started.result.catch(() => { /* Every reader below handles it; none may be left. */ });
       shared.set(name, read = started);
     }
@@ -427,7 +431,11 @@ export function createCloudTranscriptAccess(overrides: Partial<CloudTranscriptPo
     signal.addEventListener("abort", leave, { once: true });
     if (signal.aborted) leave();
     try { return await joined.result; }
-    catch (error) { throw error instanceof CloudTranscriptRefusal ? error : new CloudTranscriptRefusal("unavailable"); }
+    catch (error) {
+      // An outage says nothing of the position; an answer that is no outage may be about it.
+      if (!(error instanceof CloudTranscriptRefusal)) throw new CloudTranscriptRefusal("unavailable", undefined, position?.cursor != null && (!(error instanceof HostedCloudError) || error.category === "invalid") || undefined);
+      throw error.code === "session_gone" && position?.cursor != null ? new CloudTranscriptRefusal("session_gone", undefined, true) : error;
+    }
     finally { common.windows--; signal.removeEventListener("abort", leave); }
   }
 
@@ -436,6 +444,21 @@ export function createCloudTranscriptAccess(overrides: Partial<CloudTranscriptPo
     // Judged before the read: a turn that had ended by now has no step this page can miss.
     return found && { ...found, pipeline: pipeline!, key: cloudAttemptKey(pipeline!, found), live: cloudTurnRunning(pipeline!, found.attempt) };
   };
+
+  /** Reads from the newest step back until the kept step `id` has what stands before it, for a position the provider no longer takes. Null when that did not come of it. */
+  async function walkBack(asked: Asked, id: string, signal: AbortSignal): Promise<KeptConversation | null> {
+    let position: Position | null = null, empty = true;
+    for (let reads = 0; reads < WALK_READS; reads++) {
+      const page = await providerPage(asked, position, WALK_STEPS, signal, empty);
+      if (page.kept !== "stored" && page.kept !== "stale") return null;
+      const kept = await ports.store.load(asked.key), step = kept && keptStep(kept, id);
+      if (!step || step.edge !== "unread") return step ? kept : null;
+      if (page.position === null) return null;
+      empty &&= !page.steps.length;
+      position = page.position;
+    }
+    return null;
+  }
 
   /** Kept steps pass the check a live read does, with what this machine knows. Null while it cannot say who is signed in. */
   async function mayShow({ pipeline, runtime, attempt, cloud }: Asked, kept: KeptConversation, signal: AbortSignal): Promise<true | null> {
@@ -466,10 +489,10 @@ export function createCloudTranscriptAccess(overrides: Partial<CloudTranscriptPo
       if (position !== null && position.cursor === null) throw new CloudTranscriptRefusal(from ? "unavailable" : "position_lost");
       return fromProvider(position);
     }
-    const answer = (steps: KeptStep[], gap = false): CloudTranscriptReply => {
+    const answer = (steps: KeptStep[], gap = false, { at, collected }: KeptConversation = kept): CloudTranscriptReply => {
       const first = steps[0], cursor = first?.before === undefined ? null : ports.positions.open(first.before, task);
       return { steps: steps.map(({ step }) => step), before: !first || first.edge === "start" ? null : seal({ step: first.step.id, cursor }), live,
-        stored: { at: kept.at, ...(whole ? { whole } : {}), ...(whole && kept.collected!.cut ? { cut: true as const } : {}) }, ...(gap ? { gap: true as const } : {}) };
+        stored: { at, ...(whole ? { whole } : {}), ...(whole && collected?.cut ? { cut: true as const } : {}) }, ...(gap ? { gap: true as const } : {}) };
     };
     if (!from) return answer(keptStretch(kept, null, limit));
     if (from.edge === "start") return answer([]);
@@ -480,7 +503,12 @@ export function createCloudTranscriptAccess(overrides: Partial<CloudTranscriptPo
     try {
       if (cursor === null) throw new CloudTranscriptRefusal("position_lost");
       return await fromProvider({ step: from.step.id, cursor });
-    } catch (error) {
+    } catch (refused) {
+      let error = refused;
+      if (!signal.aborted && gap && refused instanceof CloudTranscriptRefusal && (refused.position || refused.code === "position_lost")) try {
+        const walked = await walkBack(asked, from.step.id, signal);
+        if (walked) return answer(keptStep(walked, from.step.id)!.edge === "start" ? [] : keptStretch(walked, from.step.id, limit), false, walked);
+      } catch (failure) { error = failure; }
       if (signal.aborted || !further.length || error instanceof CloudTranscriptRefusal && ["login_changed", "submitter_unknown"].includes(error.code)) throw error;
       return answer(further, gap);
     }

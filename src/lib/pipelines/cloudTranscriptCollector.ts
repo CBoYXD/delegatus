@@ -24,7 +24,7 @@ export const COLLECT = {
 } as const;
 /** How often a walk looks again while a window reads, and for how long before it leaves the attempt for a later cycle. */
 const WINDOW_LOOK_MS = 1_000, WINDOW_LOOKS = 60;
-/** Attempts whose spent reads are remembered: far more than a week holds. */
+/** Attempts whose spent reads, or whose end, are remembered: far more than a week holds. */
 const SPENT_REMEMBERED = 10_000;
 
 export type CloudTranscriptCollectorPorts = {
@@ -35,14 +35,19 @@ export type CloudTranscriptCollectorPorts = {
   sleep: (ms: number) => Promise<void>;
   spacingMs: number;
 };
-type Candidate = { pipelineId: string; stageId: string; attempt: number; notBefore: number; failures: number; failingSince: number | null };
+type Candidate = { pipelineId: string; stageId: string; attempt: number;
+  /** The attempt's own cloud record, as far as collecting it goes: only another one starts over. */
+  record: string;
+  notBefore: number; failures: number; failingSince: number | null };
 type State = {
   /** Lane records already looked through. A changed lane is another object; an unchanged one costs nothing. */
   seen: WeakSet<Pipeline>; rows: readonly Pipeline[] | null;
   candidates: Map<string, Candidate>;
+  /** Attempts there is nothing left to do for, by the record that was so. */
+  done: Map<string, string>;
   /** Reads each attempt has had in this process, however often its record changed. */
   spent: Map<string, number>; running: Promise<void> | null; lastReadAt: number };
-export const freshCollectorState = (): State => ({ seen: new WeakSet(), rows: null, candidates: new Map(), spent: new Map(), running: null, lastReadAt: -Infinity });
+export const freshCollectorState = (): State => ({ seen: new WeakSet(), rows: null, candidates: new Map(), done: new Map(), spent: new Map(), running: null, lastReadAt: -Infinity });
 
 /** When the engine was done with the attempt; null while it is not. */
 function doneAt(pipeline: Pipeline, attempt: PipelineStageAttempt): number | null {
@@ -110,8 +115,11 @@ export async function collectCloudTranscripts(ports: Omit<CloudTranscriptCollect
       candidate.notBefore = at + Math.max(wait, error instanceof CloudTranscriptRefusal ? error.retryAfterMs ?? 0 : 0);
       done = code === "session_gone" || code === "not_found" || at - candidate.failingSince >= COLLECT.givesUpMs;
     }
-    // A record that changed meanwhile has put a new candidate in this one's place.
-    if (done && state.candidates.get(name) === candidate) state.candidates.delete(name);
+    // An attempt whose own record changed meanwhile has a new candidate in this one's place.
+    if (done && state.candidates.get(name) === candidate) {
+      state.candidates.delete(name); state.done.set(name, candidate.record);
+      if (state.done.size > SPENT_REMEMBERED) state.done.delete(state.done.keys().next().value!);
+    }
     else if (!done && candidate.notBefore <= now()) candidate.notBefore = now() + MINUTE / 2;
   }
 }
@@ -128,9 +136,12 @@ export function noteCloudTranscripts(rows: readonly Pipeline[], state: State, no
       const found = cloudAttemptOf(pipeline, run.stageId, attempt.n), at = found && doneAt(pipeline, attempt);
       if (!found) continue;
       const name = JSON.stringify(cloudAttemptKey(pipeline, found)), known = state.candidates.get(name);
-      if (at === null || now - at > COLLECT.withinMs) { state.candidates.delete(name); continue; }
-      state.candidates.set(name, { pipelineId: pipeline.id, stageId: run.stageId, attempt: attempt.n, failures: known?.failures ?? 0, failingSince: known?.failingSince ?? null,
-        notBefore: Math.max(at + COLLECT.afterMs, known?.notBefore ?? 0) });
+      if (at === null || now - at > COLLECT.withinMs) { state.candidates.delete(name); state.done.delete(name); continue; }
+      // The lane changes whenever another of its stages does; what is known of this attempt stands.
+      const record = JSON.stringify([attempt.cloud.phase, attempt.cloud.polls, cloudTurnEnd(attempt.cloud), at]);
+      if (known?.record === record || state.done.get(name) === record) continue;
+      state.done.delete(name);
+      state.candidates.set(name, { pipelineId: pipeline.id, stageId: run.stageId, attempt: attempt.n, record, failures: 0, failingSince: null, notBefore: at + COLLECT.afterMs });
     }
   }
 }

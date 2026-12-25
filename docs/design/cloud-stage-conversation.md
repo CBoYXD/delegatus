@@ -66,6 +66,7 @@ The pane takes no composer, Stop host, rename, delete, link or handoff. Its
 | `src/lib/pipelines/cloudStructuredText.ts` | Finds the JSON inside a tool's output, so it can be redacted by its fields. |
 | `src/lib/pipelines/cloudTranscript.ts` | Finds the attempt and the account that submitted it, answers from the kept steps or the provider, limits the reads, redacts every string and turns provider rows into the lines `feed/parse.ts` already reads. |
 | `src/lib/pipelines/cloudTranscriptStore.ts` | The kept steps: one file per attempt, its merge rule, limits and retention. |
+| `src/lib/pipelines/cloudSignIns.ts` | Whom each Codex sign-in file named when native auth last confirmed it. |
 | `src/lib/pipelines/cloudTranscriptCollector.ts` | Reads a finished turn once, whether or not anybody had it open. |
 | `GET /api/pipelines/[id]/transcript` | `stageId`, `attempt`, `limit` (1 to 100), `before`, `first=1` on opening. The member gate treats it as a raw transcript, like `/api/log`. |
 | `src/hooks/useCloudTail.ts` | Rhythm, catch-up, back-off and scroll back, as a `LogTailState`. |
@@ -103,7 +104,14 @@ whose end is not in the file.
 the provider is asked right after it. Its answer joins the kept steps as it
 joins those of an open window. Scrolling back is served from here until an
 `unread` place; there the provider is asked, and the gap closes. If it does not
-answer, the stretch beyond is shown with a marker between the two. A page that
+answer, the stretch beyond is shown with a marker between the two. When the
+newest steps do not reach the kept ones, the window goes to the newest stretch,
+whose way back leads through the gap into the kept steps, so one opening reaches
+every step; a reader who has already scrolled back stays there and finds them at
+the end. A kept position the provider answers and does not take (their lifetime
+is not known) is walked around: from the newest step back, 500 steps a page and
+at most 40 pages, until the place is joined. An outage starts no such walk, and a
+page that brings something new also brings a newer position. A page that
 holds a command still shown as running is asked for again unless the turn was
 collected.
 
@@ -115,7 +123,9 @@ attempt at a time and only while no window reads. An end the record does not
 know is collected as `open` and asked about again if it becomes known; a resumed
 turn, whose `polls` went up, is collected again. A walk is at most 40 reads and
 an attempt gets at most 60 in one process. A failure waits 1, 5, 15 and 60
-minutes and then hourly, for a day; it is counted here only. The attempt's
+minutes and then hourly, for a day; it is counted here only. The count, the wait
+and «nothing left to do» belong to the attempt and start over only when its own
+cloud record changes, not when another stage of the lane does. The attempt's
 record is never written, and `engine.ts` knows nothing of it.
 
 | | Extra provider requests per finished attempt |
@@ -145,7 +155,16 @@ same person sees them, and so does an installation where nobody is signed in to
 the account or it was removed. Somebody else, or a sign-in that names no user,
 is refused as for a live read. While it cannot be told, they are not shown.
 Claude's identity is read from its configuration file, Codex's from its native
-sign-in, asked again only when its file changes.
+sign-in, asked again only when its file changes. The last confirmed answer is
+kept over a restart in `state/cloud-sign-ins.v1.json` (0600, the last 200
+accounts): digests of the account's home and of the sign-in, with the file's
+metadata. So an unchanged file shows the steps at once where native auth would
+wait for the network to renew an expired token. A file that changed since is
+asked about, and while native auth cannot answer the steps are not shown. Native
+auth that names nobody counts as «nobody» only when it says that it needs an
+OpenAI sign-in; under a model provider that needs none it cannot be told. An
+account whose configuration keeps the sign-in outside the file is asked about
+every time.
 
 ## Rules
 

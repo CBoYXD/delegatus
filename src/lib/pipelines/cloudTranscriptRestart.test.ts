@@ -189,3 +189,24 @@ test("kept steps follow the project's own account rule after a restart, and outl
   await i.viewer.restart();
   expect(said((await i.read("running")).steps)).toEqual(["1", "2", "3"]);
 }, 60_000);
+
+test("after a restart an unchanged Codex sign-in shows the kept steps at once while native auth waits for a silent network", async () => {
+  session("codex-cloud", 1, 5);
+  await i.lanes([i.lane(base, "running", "codex-cloud", "running")]);
+  await i.read("running");
+  await i.provider.stop();
+  const codexHome = path.join(i.root, "home/.codex");
+  fs.writeFileSync(path.join(codexHome, "native-silent"), "");
+  await i.viewer.restart();
+  const asked = performance.now(), opened = await i.page("running", { first: "1" });
+  expect([opened.status, said(opened.body.steps)]).toEqual([200, numbers(1, 5)]);
+  expect(performance.now() - asked).toBeLessThan(5_000);
+  // What was kept of the sign-in is a digest, readable by its owner only.
+  const memory = path.join(i.state, "cloud-sign-ins.v1.json");
+  expect(fs.statSync(memory).mode & 0o777).toBe(0o600);
+  for (const word of ["user-a", "routing-fixture", codexHome]) expect(fs.readFileSync(memory, "utf8")).not.toContain(word);
+  // Another file is another question, and native auth can answer it again.
+  i.signIn("user-b");
+  fs.rmSync(path.join(codexHome, "native-silent"));
+  expect((await i.page("running", { first: "1" })).body).toMatchObject({ code: "login_changed" });
+}, 60_000);

@@ -399,11 +399,14 @@ test("a 429 rests the whole account for its Retry-After, or a minute, without an
   expect(pipeline).toEqual(before);
 });
 
+/** Waits for what a read does after its own file access, however long that takes on a busy machine. */
+const until = async (met: () => boolean) => { for (const end = Date.now() + 4_000; !met() && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 1)); };
+
 test("overlapping 429s cannot shorten the account wait, and a wait of hours is kept whole", async () => {
   const refuse: ((wait: number) => void)[] = [];
   const f = reader(() => new Promise((_resolve, reject) => refuse.push(wait => reject(new HostedRateLimit("Claude Cloud read answered 429", "unavailable", wait)))));
   const both = [refusal(f.read()), refusal(f.read({ before: "older" }))];
-  await new Promise(resolve => setTimeout(resolve, 0));
+  await until(() => refuse.length === 2);
   refuse[0]!(7_200_000); expect(await both[0]!).toMatchObject({ code: "rate_limited", retryAfterMs: 7_200_000 });
   refuse[1]!(10_000); expect(await both[1]!).toMatchObject({ code: "rate_limited", retryAfterMs: 7_200_000 });
   f.advance(3_600_000);
@@ -411,7 +414,7 @@ test("overlapping 429s cannot shorten the account wait, and a wait of hours is k
   expect(f.calls).toHaveLength(2);
   f.advance(3_600_000);
   void f.read().catch(() => undefined);
-  await new Promise(resolve => setTimeout(resolve, 0));
+  await until(() => f.calls.length === 3);
   expect(f.calls).toHaveLength(3);
 });
 
@@ -510,14 +513,14 @@ test("a read stops at the provider once every window that asked is gone, and fre
   const first = new AbortController(), second = new AbortController(), queued = new AbortController();
   const settle = () => new Promise(resolve => setTimeout(resolve, 0));
   const reads = [f.read({ signal: first.signal }), f.read({ signal: second.signal }), f.read({ before: "a", signal: second.signal }), f.read({ before: "b", signal: queued.signal })].map(refusal);
-  await settle();
+  await until(() => f.calls.length === 2);
   first.abort(); await settle();
   expect(f.calls[0]!.signal.aborted).toBe(false);
   queued.abort(); second.abort();
   await Promise.all(reads);
   expect(f.calls.map(call => call.signal.aborted)).toEqual([true, true]);
   void f.read().catch(() => undefined); void f.read({ before: "c" }).catch(() => undefined);
-  await settle();
+  await until(() => f.calls.length === 4);
   expect(f.calls).toHaveLength(4);
 });
 
@@ -527,7 +530,7 @@ const WHO = "a".repeat(64), SOMEBODY_ELSE = "b".repeat(64);
 /** A session of numbered steps, a folder that outlives its readers, and everything a case may take away. */
 function kept(runtime: CloudRuntime = "claude-cloud") {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-kept-")), folder = path.join(root, "cloud-conversations");
-  const f = { last: 0, down: null as Error | null, who: WHO as string | undefined, present: { state: "somebody", who: WHO } as CloudSignIn, standing: { kind: "present", account: account() } as AccountStanding, usable: true,
+  const f = { last: 0, down: null as Error | null, expired: null as { positions: string; error: Error } | null, newest: null as Error | null, who: WHO as string | undefined, present: { state: "somebody", who: WHO } as CloudSignIn, standing: { kind: "present", account: account() } as AccountStanding, usable: true,
     pipeline: lane(runtime, { claudeSubmission: { nonce: "n" } }), calls: [] as CloudTranscriptInput[], open: null as string | null, clock: 1_000_000 };
   const row = (n: number) => runtime === "claude-cloud" ? said(String(n), `step ${n}`) : entry(String(n), { type: "commandExecution", id: String(n), command: `step ${n}`, status: f.open === String(n) ? "inProgress" : "completed" });
   const viewer = (over: { signedIn?: null } = {}) => {
@@ -535,6 +538,8 @@ function kept(runtime: CloudRuntime = "claude-cloud") {
       client: () => ({ ...(over.signedIn === null ? {} : { signedIn: async () => f.present }), readTranscript: async (input: CloudTranscriptInput) => {
         f.calls.push(input);
         if (f.down) throw f.down;
+        if (input.before !== null && input.before === f.expired?.positions) throw f.expired.error;
+        if (input.before === null && f.newest) throw f.newest;
         const end = input.before === null ? f.last : Number(input.before.slice(1)), begin = Math.max(1, end - input.limit + 1);
         return { entries: Array.from({ length: end - begin + 1 }, (_, index) => row(end - index)), before: begin > 1 ? `c${begin - 1}` : null, scrub: (value: string) => value, ...(f.who ? { who: f.who } : {}) };
       } }) as unknown as CloudStageClient });
@@ -666,5 +671,40 @@ test("a file holds only what the window shows: no secret, no login and no contin
     expect(JSON.parse(bytes.split("\n")[1]!).step).toEqual(reply.steps[0]!);
     for (const secret of [...secrets, "lane-1", "account-a", "home-a"]) for (const form of [secret, Buffer.from(secret).toString("base64").slice(0, -4)]) expect(`${name}\n${bytes}`).not.toContain(form);
     expect(name).toBe(cloudConversationFile({ pipeline: "lane-1", stage: "build", attempt: 1, task: "cse_fixture0001", thread: "cse_fixture0001", turn: "turn" }));
+  } finally { f.close(); }
+});
+
+test.each([
+  ["refused", new HostedCloudError("x", "invalid"), "passed"],
+  ["said to be gone", new HostedSessionGone("x", "invalid"), "passed"],
+  ["refused in a running stage", new HostedCloudError("x", "invalid"), "running"],
+] as const)("a kept position the provider no longer takes is walked around from the newest step: %s", async (_name, error, state) => {
+  const f = kept(); f.last = 300;
+  if (state === "passed") f.pipeline = lane("claude-cloud", { phase: "completed", claudeSubmission: { nonce: "n" } }, { state, completedAt: AT });
+  try {
+    await f.viewer()({ limit: 100 });
+    f.expired = { positions: "c200", error };
+    const read = f.viewer(), opened = await read({ first: true, limit: 100 }), seen = ids(opened);
+    f.calls.length = 0;
+    for (let before = opened.before; before !== null;) { const page = await read({ before, limit: 100 }); expect(page.gap).toBeUndefined(); seen.unshift(...ids(page)); before = page.before; }
+    expect(seen).toEqual(span(1, 300));
+    // The refused position once, and one page of the newest steps that reaches past it.
+    expect(f.calls.map(({ before, limit }) => [before, limit])).toEqual([["c200", 100], [null, 500]]);
+    // It is healed for every later opening, without the provider.
+    f.down = new HostedCloudError("x", "unavailable");
+    expect(ids(await f.viewer()({ before: opened.before, limit: 100 }))).toEqual(span(101, 200));
+  } finally { f.close(); }
+});
+
+test("an outage is not taken for a refused position, and somebody else is not let in by the walk", async () => {
+  const f = kept(); f.last = 300;
+  try {
+    const opened = await f.viewer()({ limit: 100 });
+    f.down = new HostedCloudError("x", "unavailable"); f.calls.length = 0;
+    expect((await refusal(f.viewer()({ before: opened.before, limit: 100 }))).code).toBe("unavailable");
+    expect(f.calls).toHaveLength(1);
+    f.down = null; f.expired = { positions: "c200", error: new HostedCloudError("x", "invalid") };
+    f.newest = new HostedLoginChanged("Claude Cloud");
+    expect((await refusal(f.viewer()({ before: opened.before, limit: 100 }))).code).toBe("login_changed");
   } finally { f.close(); }
 });

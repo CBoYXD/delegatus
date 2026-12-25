@@ -18,7 +18,10 @@ const { NextRequest } = await import("next/server");
 const { hostedCloudDependencies } = await import("../cloudHostedClient");
 Object.assign(hostedCloudDependencies, {
   socket: () => new WebSocket(`${provider.replace("http", "ws")}/socket`),
-  authenticate: async (account: { home: string }) => JSON.parse(await fs.readFile(path.join(account.home, "auth.json"), "utf8")) as unknown,
+  // With `native-silent` beside the sign-in, native auth waits for a network that never answers.
+  authenticate: async (account: { home: string }, signal: AbortSignal) => await fs.stat(path.join(account.home, "native-silent")).catch(() => null)
+    ? await new Promise((_resolve, reject) => { signal.addEventListener("abort", () => reject(new Error("Codex Cloud native authentication stopped")), { once: true }); })
+    : JSON.parse(await fs.readFile(path.join(account.home, "auth.json"), "utf8")) as unknown,
 });
 const { savePipelines, findPipelineRecord, loadPipelinesForList } = await import("../store");
 const route = await import("@/app/api/pipelines/[id]/transcript/route");

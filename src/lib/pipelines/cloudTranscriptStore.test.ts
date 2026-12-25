@@ -220,3 +220,10 @@ test("memory holds what was used last, and the end of a file answers whether it 
   await s.claim(KEY, "b".repeat(64));
   expect(await store().load(KEY)).toMatchObject({ who: "b".repeat(64), steps: [], collected: null });
 });
+
+test("a page with something new brings its own way back to a step that had an older one", async () => {
+  const s = store();
+  await put(s, { steps: steps(4, 6), before: "old" });
+  await put(s, { steps: steps(4, 7), before: "new" });
+  expect((await store().load(KEY))!.steps[0]).toMatchObject({ edge: "unread", before: "new" });
+});

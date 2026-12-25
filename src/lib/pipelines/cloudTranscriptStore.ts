@@ -175,8 +175,8 @@ export function mergePage(held: Held, page: Pick<CloudPageToKeep, "after" | "ste
       } else if (!previous) {
         const [edge, before] = boundary(placeOf(held, known));
         if (known.edge === "unread" && edge === "start") mark(known, edge);
-        // A way back from here, where there was none; a page that brings nothing else writes nothing.
-        else if (known.before === undefined && before !== undefined && steps.some(item => !held.index.has(item.id))) mark(known, known.edge, before);
+        // The provider's newest way back from here: an older one may no longer be accepted. A page that brings nothing else writes nothing.
+        else if (before !== undefined && steps.some(item => !held.index.has(item.id))) mark(known, known.edge, before);
       }
       previous = known; index++;
       continue;

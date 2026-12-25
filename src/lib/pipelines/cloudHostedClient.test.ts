@@ -6,7 +6,8 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import type WebSocket from "ws";
-import { DIFF_CHUNK_BYTES, createHostedCloudStageClient, CloudSubmissionNotStartedError, CodexSignedOutError, hostedCloudPrincipal, type HostedCloudDependencies } from "./cloudHostedClient";
+import { signInMemory } from "./cloudSignIns";
+import { DIFF_CHUNK_BYTES, createHostedCloudStageClient, CloudSubmissionNotStartedError, CodexSignedOutError, CodexSignInUnnamedError, hostedCloudDependencies, hostedCloudPrincipal, type HostedCloudDependencies } from "./cloudHostedClient";
 import { HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, HostedRpcRefusal, HostedSignedOut, HostedSubmitterUnknown } from "./cloudHostedErrors";
 import { createCloudTranscriptReader } from "./cloudTranscript";
 import type { Pipeline } from "./types";
@@ -1108,5 +1109,80 @@ test("whom the native sign-in names is asked once for an unchanged file, and an 
     expect(await signedIn()).toEqual({ state: "somebody", who: null });
     // A read under either is told apart from a provider that did not answer.
     expect(await client.readTranscript!({ ...fixture().access, ...submitter, before: null, limit: 1 }).catch(error => error)).toBeInstanceOf(HostedSignedOut);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+/** A native CLI as far as its sign-in goes: like the real one it names nobody under a provider that needs no OpenAI sign-in. */
+function nativeCli(folder: string): string {
+  const file = path.join(folder, "codex");
+  fs.writeFileSync(file, `#!${process.execPath}
+const fs = require("node:fs"), path = require("node:path"), home = process.env.CODEX_HOME;
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method } = JSON.parse(line);
+  if (id === undefined) return;
+  const custom = fs.readFileSync(path.join(home, "config.toml"), "utf8").includes("model_provider");
+  let token = null;
+  try { token = JSON.parse(fs.readFileSync(path.join(home, "auth.json"), "utf8")).token ?? null; } catch {}
+  const result = method !== "getAuthStatus" ? {} : custom ? { authMethod: null, authToken: null, requiresOpenaiAuth: false }
+    : { authMethod: token ? "chatgpt" : null, authToken: token, requiresOpenaiAuth: true };
+  process.stdout.write(JSON.stringify({ id, result }) + "\\n");
+}).on("close", () => process.exit(0));
+`, { mode: 0o755 });
+  return file;
+}
+const named = (subject: string) => ["h", Buffer.from(JSON.stringify({ sub: subject, "https://api.openai.com/auth": { chatgpt_account_id: "fixture-routing" } })).toString("base64url"), "s"].join(".");
+
+test("a provider that needs no OpenAI sign-in leaves it unknown who is signed in, and never answers that nobody is", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "codex-native-")), config = path.join(home, "config.toml"), auth = path.join(home, "auth.json");
+  const env = { ...account.env, LLV_CODEX_BINARY: nativeCli(home) }, here = { account: { ...account, home, env }, signal: new AbortController().signal };
+  const client = () => fixture({ authenticate: hostedCloudDependencies.authenticate }).client, who = (subject: string) => hostedCloudPrincipal({ token: named(subject), account: "fixture-routing" });
+  try {
+    fs.writeFileSync(config, ""); fs.writeFileSync(auth, JSON.stringify({ token: named("person-b") }));
+    expect(await client().signedIn!(here)).toEqual({ state: "somebody", who: who("person-b") });
+    fs.writeFileSync(config, 'model_provider = "other"\n');
+    expect(await client().signedIn!(here)).toEqual({ state: "unknown" });
+    expect(await hostedCloudDependencies.authenticate(here.account, here.signal).catch(error => error)).toBeInstanceOf(CodexSignInUnnamedError);
+    // A file without a sign-in is nobody only where native auth would need one.
+    fs.writeFileSync(auth, "{}");
+    expect(await client().signedIn!(here)).toEqual({ state: "unknown" });
+    fs.writeFileSync(config, "");
+    expect(await client().signedIn!(here)).toEqual({ state: "nobody" });
+    // A sign-in kept outside the file is asked for: neither its absence nor its age says who it is.
+    fs.rmSync(auth);
+    expect(await client().signedIn!(here)).toEqual({ state: "nobody" });
+    fs.writeFileSync(config, 'cli_auth_credentials_store = "keyring"\n');
+    const outside = fixture({ authenticate: async () => ({ token: named("person-b"), account: "fixture-routing" }) }).client;
+    expect(await outside.signedIn!(here)).toEqual({ state: "somebody", who: who("person-b") });
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+}, 30_000);
+
+test("the last confirmed sign-in outlives the client for its unchanged file, whichever call confirmed it, and a damaged memory asks again", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "codex-memory-")), auth = path.join(home, "auth.json"), memory = path.join(home, "state", "sign-ins.json");
+  const here = { account: { ...account, home }, signal: new AbortController().signal }, known = { state: "somebody", who: submitter.environmentPrincipal } as const;
+  let asked = 0, silent = false, during = () => {};
+  const next = (owns = true) => { const f = fixture({ authenticate: async () => { asked++; during(); if (silent) throw new Error("Codex Cloud native authentication stopped"); return { token: "fixture-auth", account: "fixture-routing" }; }, signIns: signInMemory(() => memory, () => owns) }); return f; };
+  try {
+    fs.writeFileSync(auth, "one");
+    // A Viewer that does not own traffic writes nothing.
+    await next(false).client.signedIn!(here);
+    expect(fs.existsSync(memory)).toBe(false);
+    // An ordinary read of the conversation confirms it as well.
+    const reading = next(); transcriptThread(reading, [{ id: turn.id, items: transcriptItems(turn.id, 1) }]);
+    await reading.client.readTranscript!({ ...reading.access, ...submitter, account: here.account, before: null, limit: 1 });
+    silent = true; asked = 0;
+    expect([await next().client.signedIn!(here), asked]).toEqual([known, 0]);
+    // Another file, a file replaced while it was read, and a memory that cannot be read are all asked about.
+    fs.writeFileSync(auth, "other");
+    expect(await next().client.signedIn!(here)).toEqual({ state: "unknown" });
+    silent = false; during = () => fs.writeFileSync(auth, "renewed-meanwhile");
+    await next().client.signedIn!(here);
+    during = () => {}; silent = true;
+    expect(await next().client.signedIn!(here)).toEqual({ state: "unknown" });
+    silent = false; await next().client.signedIn!(here); silent = true;
+    expect(await next().client.signedIn!(here)).toEqual(known);
+    for (const damaged of ["{", "null", '{"v":2,"homes":{}}', JSON.stringify({ v: 1, homes: { x: { version: 1, who: "y" } } })]) {
+      fs.writeFileSync(memory, damaged);
+      expect(await next().client.signedIn!(here)).toEqual({ state: "unknown" });
+    }
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });

@@ -387,6 +387,14 @@ export function useCloudTail(source: CloudTailSource, following = true, onScreen
       }
       // A scroll back let the end go while this was read; the next return to it reads afresh.
       if (current.detached) return update({ ...answered });
+      if (!met && current.stored) {
+        /* The window stands on steps kept here from an earlier reading, and the provider's
+         * newest ones do not reach them. Side by side only one of the two ways back could
+         * be followed, so the window goes to the newest stretch, whose way back leads to the
+         * kept steps too. A reader who is further back stays, and is told where the newest are. */
+        if (!followingRef.current) return update({ ...answered, steps: [...current.steps.filter((step) => step.id !== "gap:newer"), { id: "gap:newer", kind: "gap", what: "newer" }], detached: true });
+        return update({ ...answered, ...retained({ steps: fresh, start: current.seen - linesOf(fresh), before: page.before, cursors, detached: false }, true), epoch: current.epoch + 1, changedAt: Date.now() });
+      }
       const merged = mergeNewest(current.steps, fresh, !met);
       const told = open.size ? merged.flatMap((step): CloudTailStep[] => open.has(step.id) ? [step, { id: `gap:end:${step.id}`, kind: "gap", what: "unsettled" }] : [step]) : merged;
       const next = retained({ steps: told, start: current.start, before: known.size ? current.before : page.before, cursors: new Map([...current.cursors, ...cursors]), detached: false }, followingRef.current);

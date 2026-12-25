@@ -11,6 +11,7 @@ import { createInterface } from "node:readline";
 import WebSocket from "ws";
 import { HostedCloudError, HostedSignedOut, HostedSubmitterUnknown, HostedHeadChanged, HostedSessionTimeout, HostedRpcRefusal, HostedEnvironmentOffline, HostedLoginChanged, HostedRateLimit, HostedRegistryConnectRefusal, HostedReplyTooLarge, hostedHttpFailure, hostedNetworkFailure, hostedPreparationFailure, hostedRpcFailure, scrubCloudText, cloudDiagnosticText, withoutSecrets,
   type HostedCloudFailure } from "./cloudHostedErrors";
+import { confirmedSignIns, signInMemory, type SignInMemory } from "./cloudSignIns";
 import { codexAccountBinary } from "@/lib/accounts/codexAppServer";
 import { signalDetachedProcessGroup } from "@/lib/processGroup";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
@@ -33,6 +34,8 @@ export function hostedCloudPrincipal(auth: Auth): string {
 const CHATGPT_REQUIRED = "requires an existing ChatGPT sign-in";
 /** Native auth answered, and named nobody. The words are the ones any missing ChatGPT sign-in has. */
 export class CodexSignedOutError extends Error { constructor() { super(`Codex Cloud ${CHATGPT_REQUIRED}`); } }
+/** The selected model provider needs no OpenAI sign-in, so native auth named nobody although somebody may be signed in. */
+export class CodexSignInUnnamedError extends Error { constructor() { super(`Codex Cloud ${CHATGPT_REQUIRED}`); } }
 type Input = Parameters<CloudStageClient["submit"]>[0];
 export type HostedCloudGuard = Pick<Input, "signal" | "assertCurrent">;
 /** A submission failed before sending any model-turn request. */
@@ -51,6 +54,8 @@ export type HostedCloudDependencies = {
   waitForEnvironment?: (signal: AbortSignal) => Promise<void>;
   /** The export's per-step deadline; provider fakes shorten it. */
   exportStepMs?: number;
+  /** Whom each account's sign-in file named when it was last confirmed; without one, known for the client's life only. */
+  signIns?: SignInMemory;
 };
 /** Items one connection may answer with when a whole session is read back, 100 to a page. */
 const ITEMS_PER_PAGE = 100, PAGES_PER_READ = 10;
@@ -58,6 +63,11 @@ const ITEMS_PER_PAGE = 100, PAGES_PER_READ = 10;
 function signInVersion(home: string): string | null {
   try { const { dev, ino, size, mtimeNs, ctimeNs } = fs.statSync(path.join(home, "auth.json"), { bigint: true }); return [dev, ino, size, mtimeNs, ctimeNs].join(":"); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+}
+/** Whether the account's configuration keeps the sign-in, or may keep it, outside that file. Then the file says nothing of who is signed in. */
+function signInElsewhere(home: string): boolean {
+  try { return /^\s*["']?cli_auth_credentials_store["']?\s*=\s*["'](?!file["'])/m.test(fs.readFileSync(path.join(home, "config.toml"), "utf8")); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
 }
 const row = (value: unknown): Row => value && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
 
@@ -173,7 +183,7 @@ async function authenticate(account: AccountContext, signal: AbortSignal): Promi
     await rpc("initialize", { clientInfo: { name: "delegatus_cloud", version: "1.0.0" }, capabilities: { experimentalApi: true } });
     child.stdin.write('{"method":"initialized","params":{}}\n');
     const auth = await rpc("getAuthStatus", { includeToken: true, refreshToken: false });
-    if (auth.authMethod == null) throw new CodexSignedOutError();
+    if (auth.authMethod == null) throw auth.requiresOpenaiAuth === true ? new CodexSignedOutError() : new CodexSignInUnnamedError();
     requireCloud(["chatgpt", "chatgptAuthTokens"].includes(String(auth.authMethod)), CHATGPT_REQUIRED);
     const token = text(auth.authToken, "ChatGPT token unavailable");
     let claims: Row;
@@ -300,6 +310,7 @@ export const hostedCloudDependencies: HostedCloudDependencies = {
   }),
   fetch,
   uuid: randomUUID,
+  signIns: confirmedSignIns,
 };
 
 
@@ -366,12 +377,19 @@ function transcriptPosition(before: string): [string, string | null] {
 const SIGN_IN_DEADLINE_MS = 20_000;
 /** Each controller job owns one bounded socket. There is no credential/session cache. */
 export function createHostedCloudStageClient(dependencies: HostedCloudDependencies = hostedCloudDependencies): CloudStageClient {
-  /** Account home to whom its unchanged sign-in names. Asking native auth starts a process, and offline it may not answer at once. */
-  const signIns = new Map<string, { version: string; who: string }>();
+  const signIns = dependencies.signIns ?? signInMemory();
+  const version = (home: string) => signInElsewhere(home) ? null : signInVersion(home);
+  /** Native auth's answer, remembered for the file it was read from. One that changed meanwhile belongs to neither version. */
+  const authenticateNow: HostedCloudDependencies["authenticate"] = async (account, signal) => {
+    const read = () => { try { return version(account.home); } catch { return null; } };
+    const before = read(), auth = await dependencies.authenticate(account, signal);
+    if (before !== null && read() === before) signIns.set(account.home, { version: before, who: hostedCloudPrincipal(auth) });
+    return auth;
+  };
   async function using<T>(input: HostedCloudGuard & { account: AccountContext }, run: (client: HostedConnection, auth: Auth, scope: HostedCloudGuard, progress: () => void) => Promise<T>, receipt = false, timeoutMs = 30_000): Promise<T> {
     let session: Awaited<ReturnType<typeof openHostedCloudSession>> | undefined;
     try {
-      session = await openHostedCloudSession(input, timeoutMs, dependencies);
+      session = await openHostedCloudSession(input, timeoutMs, { ...dependencies, authenticate: authenticateNow });
       const result = await run(session.client, session.auth, session.scope, session.progress);
       if (!receipt) guard(session.scope);
       return result;
@@ -642,16 +660,13 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
     }),
     signedIn: async ({ account, signal }): Promise<CloudSignIn> => {
       try {
-        const version = signInVersion(account.home);
-        if (version === null) return { state: "nobody" };
+        const elsewhere = signInElsewhere(account.home), file = elsewhere ? null : signInVersion(account.home);
+        if (file === null && !elsewhere) return { state: "nobody" };
         const known = signIns.get(account.home);
-        if (known?.version === version) return { state: "somebody", who: known.who };
-        const who = hostedCloudPrincipal(await dependencies.authenticate(account, AbortSignal.any([signal, AbortSignal.timeout(SIGN_IN_DEADLINE_MS)])));
-        // The file may have changed while native auth read it; its answer then belongs to neither version.
-        if (signInVersion(account.home) === version) signIns.set(account.home, { version, who });
-        return { state: "somebody", who };
+        if (file !== null && known?.version === file) return { state: "somebody", who: known.who };
+        return { state: "somebody", who: hostedCloudPrincipal(await authenticateNow(account, AbortSignal.any([signal, AbortSignal.timeout(SIGN_IN_DEADLINE_MS)]))) };
       } catch (error) {
-        return error instanceof CodexSignedOutError ? { state: "nobody" }
+        return error instanceof CodexSignedOutError ? { state: "nobody" } : error instanceof CodexSignInUnnamedError ? { state: "unknown" }
           : error instanceof Error && error.message === `Codex Cloud ${CHATGPT_REQUIRED}` ? { state: "somebody", who: null } : { state: "unknown" };
       }
     },

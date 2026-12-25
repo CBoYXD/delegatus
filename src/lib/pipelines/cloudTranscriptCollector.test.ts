@@ -46,6 +46,8 @@ function collector(first: Pipeline[], options: { attemptBytes?: number } = {}) {
       scheduleCloudTranscriptCollection({ loadPipelines: () => { looked++; return f.rows; }, access, owns: () => f.owns, now, sleep: async (ms: number) => { if (ms > 0) f.slept.push(ms); f.clock += ms; }, ...over }, state);
       await cloudTranscriptCollectionSettled(state);
     },
+    /** A cycle that comes while a walk is under way: the lanes are looked through and nothing is started. */
+    glance: () => scheduleCloudTranscriptCollection({ loadPipelines: () => f.rows, access, owns: () => f.owns, now, sleep: async () => {} }, state),
     whole: async (id: string) => {
       const row = f.rows.find(item => item.id === id)!, kept = await store.load({ pipeline: id, stage: "build", attempt: 1, task: row.runs[0]!.attempts[0]!.cloud!.taskId!, thread: `cse_${id}`, turn: "turn" });
       return kept && { steps: kept.steps.length, unread: kept.steps.filter(step => step.edge === "unread").length, collected: kept.collected };
@@ -177,4 +179,39 @@ test("a turn that failed before its first step keeps the input of the turns befo
   } }) as unknown as CloudStageClient });
   await c.cycle({ access: { ...access, page: read.page } });
   expect(await c.whole("one")).toMatchObject({ steps: 2, unread: 0, collected: { end: "known" } });
+});
+
+/** The same attempt in a lane whose next stage was polled: another object, another record of the lane, the same cloud record. */
+const polled = (row: Pipeline, tick: number): Pipeline => ({ ...structuredClone(row), stages: [...row.stages, { id: `next-${tick}` }] }) as unknown as Pipeline;
+
+test.each([["a provider that is down for 90 minutes", () => new HostedCloudError("x", "unavailable")], ["a session that is gone", () => new HostedSessionGone("x", "invalid")]] as const)(
+  "a lane that goes on asks no more often than a quiet one: %s", async (_name, error) => {
+  const run = async (active: boolean) => {
+    fs.rmSync(path.join(root, "cloud-conversations"), { recursive: true, force: true });
+    const c = collector([lane("one"), lane("two", {}, { completedAt: at(20 * MINUTE) })]);
+    c.down = error;
+    // The lane changes between the cycles and while a read is under way.
+    let tick = 0;
+    const change = () => { if (active) c.rows = c.rows.map(row => polled(row, ++tick)); };
+    c.during = () => { change(); c.glance(); };
+    for (let half = 0; half < 180; half++) { change(); await c.cycle(); c.clock += MINUTE / 2; }
+    const failing = c.reads.filter(read => read.task === "cse_one").length;
+    c.down = null;
+    for (let half = 0; half < 240; half++) { change(); await c.cycle(); c.clock += MINUTE / 2; }
+    return { failing, all: c.reads.length, collected: (await c.whole("one"))?.collected?.end ?? null };
+  };
+  const quiet = await run(false);
+  expect(await run(true)).toEqual(quiet);
+  expect(quiet).toMatchObject(_name === "a session that is gone" ? { failing: 1, collected: null } : { failing: 5, collected: "known" });
+}, 30_000);
+
+test("an attempt left alone is asked about again once its own record changes", async () => {
+  const c = collector([lane("one")]);
+  c.down = () => new HostedSessionGone("x", "invalid");
+  await c.cycle();
+  c.down = null; c.clock += HOUR;
+  c.rows = [polled(c.rows[0]!, 1)]; await c.cycle();
+  expect(c.reads).toHaveLength(1);
+  c.rows = [lane("one", { polls: 4 })]; await c.cycle();
+  expect((await c.whole("one"))!.collected).toMatchObject({ polls: 4, end: "known" });
 });
