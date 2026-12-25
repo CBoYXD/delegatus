@@ -1,4 +1,5 @@
 import type { AccountContext } from "@/lib/accounts/contracts";
+import type { CloudSessionUsage } from "@/lib/activity/tokenUsage";
 import type { EffectivePipelineRole, PipelineStage, PipelineStageRuntime, PipelineStageAttempt } from "./types";
 import { stageVerdictFrom, type ParsedStageVerdict, type RejectedStageVerdict } from "./verdict";
 
@@ -189,9 +190,10 @@ export type CloudStageAttempt = {
   result?: ParsedStageVerdict | RejectedStageVerdict;
 };
 
-export type CloudTaskObservation =
+export type CloudTaskObservation = (
   | { state: "pending" | "completed"; model: string | null }
-  | { state: "failed"; error: string; model: string | null };
+  | { state: "failed"; error: string; model: string | null }
+) & { usage?: CloudSessionUsage };
 
 export type CloudTaskAccess = {
   taskId: string;
@@ -203,6 +205,8 @@ export type CloudTaskAccess = {
   signal: AbortSignal;
   /** Recheck lane and account authority immediately before each remote effect. */
   assertCurrent: () => void;
+  /** The session's running totals as the final message and diff reads see them, also when that read then refuses. */
+  onUsage?: (usage: CloudSessionUsage) => void;
 };
 
 /** One read of what a hosted session has recorded, newest first. `before` is the
