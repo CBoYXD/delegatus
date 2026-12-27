@@ -10701,7 +10701,9 @@ export function viewerMcpBindings(
           assertWorkspaceMcpCall(project);
           context?.assertCaller?.();
           const caller = attributionOf(domainDependencies);
-          if (caller.kind !== "agent" || !caller.conversationId || caller.via) throw refused();
+          /* The designated seat is attributed `manager`. So is its live deputy,
+             which `via` tells apart and which reads nothing here. */
+          if (caller.kind !== "manager" || !caller.conversationId || caller.via) throw refused();
           const seat = orchestratorSeatSlotFor(project).active;
           if (seat?.conversationId !== caller.conversationId) throw refused();
           return seat.seatEpoch;
