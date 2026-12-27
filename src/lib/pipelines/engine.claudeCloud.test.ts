@@ -6,7 +6,7 @@ import { expect, test, harness, create, loadPipelines, savePipelines, tickPipeli
 import { normalizeStages } from "./engine";
 import { pipelineRoleLookup } from "./roles";
 import { createHash } from "node:crypto";
-import { pipelineRevision } from "./store";
+import { pipelineRevision, withPipelineMutation } from "./store";
 import { spawnSync } from "node:child_process";
 import { settlePipelineControllerJobs } from "./controllerJobs";
 import { createClaudeCloudTaskProvider, createClaudeCloudStageClient } from "./cloudClaudeClient";
@@ -16,6 +16,7 @@ import { stateLockWaitsInFlight } from "@/lib/state/lockWait";
 import { resetProjectSettingsForTests, setClaudeCloudTaskFor, setClaudeCloudTasks } from "@/lib/projects/settings";
 import { cloudStageRunning } from "@/components/kanban/stageIdentity";
 import { HostedCloudError } from "./cloudHostedErrors";
+import type { CloudSubmissionRecovery } from "./cloudStage";
 import type { PipelineStageInput } from "./types";
 
 const reviewer: PipelineStageInput = { id: "review", kind: "run", runtime: "claude-cloud", role: { roleId: "reviewer" },
@@ -645,6 +646,289 @@ test.each(["expired deadline", "changed task binding"])("interrupted custody rec
     expect(fake.runCalls()).toBe(1);
     expect(fake.sent).toHaveLength(3);
     expect(h.spawnInputs).toHaveLength(0);
+  } finally { fake.stop(); }
+});
+
+/** Another writer holds the pipeline store, as happens on a busy install: the
+ * controller's zero-wait writes are refused until it lets go. */
+function holdStore() {
+  let release!: () => void;
+  const released = new Promise<void>(resolve => { release = resolve; });
+  const held = withPipelineMutation(async () => { await released; });
+  return async () => { release(); await held; };
+}
+
+/** The first run got no answer, so the journal holds no session and no input. */
+async function unansweredRun(options: Parameters<typeof fixture>[0] = {}) {
+  const result = await fixture({ runAnswer: () => new Response("{}", { status: 503 }), ...options });
+  for (let i = 0; i < 6 && !attempt()?.cloud?.error; i++) await step(result.h);
+  expect(attempt().cloud).toMatchObject({ phase: "submitting", taskId: null, claudeSubmission: { sent: [] } });
+  return result;
+}
+
+const FIRST_ERROR = "Claude Cloud run outcome is unknown; automatic resubmission refused";
+const NOTHING_SENT = "No stage input was sent";
+
+/** Runs `before` around the client's recovery lookup and counts the lookups. */
+function onLookup(h: ReturnType<typeof harness>, around: (lookup: () => Promise<CloudSubmissionRecovery>) => Promise<CloudSubmissionRecovery>) {
+  const client = h.ports.claudeCloudClient!, lookup = client.recoverSubmission!;
+  const seen = { lookups: 0 };
+  h.ports.claudeCloudClient = { ...client, recoverSubmission: input => { seen.lookups++; return around(() => lookup(input)); } };
+  return seen;
+}
+
+async function parked(h: ReturnType<typeof harness>) {
+  for (let i = 0; i < 4 && advancing(); i++) await step(h);
+  expect(lane().state).toBe("needs_decision");
+}
+
+test("a store that is busy when the recovery outcome is saved delays the write and loses nothing", async () => {
+  const { h, fake } = await unansweredRun();
+  let release: (() => Promise<void>) | undefined;
+  const seen = onLookup(h, async lookup => {
+    const answer = await lookup();
+    release = holdStore();
+    setTimeout(() => void release!(), 150);
+    return answer;
+  });
+  try {
+    await step(h);
+    await release?.();
+    expect(attempt().cloud).toMatchObject({ phase: "failed", submissionUnresolved: true, submissionRecovery: { state: "unknown" } });
+    expect(attempt().cloud?.error).toContain(FIRST_ERROR);
+    expect(attempt().cloud?.error).toContain("remains unknown after one bounded recovery attempt");
+    await parked(h);
+    expect(attempt().error).not.toContain("interrupted");
+    expect(attempt().error).toContain(FIRST_ERROR);
+    expect(attempt().error).toContain(NOTHING_SENT);
+    expect(attempt().cloud?.submissionRecovery).toMatchObject({ firstError: FIRST_ERROR });
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toContain("Claude Cloud submission outcome unknown");
+    expect(seen.lookups).toBe(1);
+    expect(fake.runCalls()).toBe(1);
+  } finally { await release?.(); fake.stop(); }
+});
+
+test("a store that is busy after the admission still lets the one lookup run", async () => {
+  const { h, fake } = await unansweredRun();
+  const seen = onLookup(h, lookup => lookup());
+  const resolve = h.ports.resolveProjectSpawn!;
+  let release: (() => Promise<void>) | undefined;
+  h.ports.resolveProjectSpawn = (engine, request) => {
+    if (!release && attempt()?.cloud?.submissionRecovery?.state === "running") {
+      release = holdStore();
+      setTimeout(() => void release!(), 150);
+    }
+    return resolve(engine, request);
+  };
+  try {
+    await step(h);
+    await release?.();
+    expect(release).toBeDefined();
+    expect(seen.lookups).toBe(1);
+    expect(attempt().cloud).toMatchObject({ phase: "failed", submissionRecovery: { state: "unknown" } });
+    await parked(h);
+    expect(attempt().error).not.toContain("interrupted");
+    expect(fake.runCalls()).toBe(1);
+  } finally { await release?.(); fake.stop(); }
+});
+
+test("a recovery job that cannot save at all is not reported as an interruption, and the next pass saves what it found", async () => {
+  const { h, fake } = await unansweredRun();
+  let release: (() => Promise<void>) | undefined;
+  const seen = onLookup(h, async lookup => {
+    const answer = await lookup();
+    release = holdStore();
+    return answer;
+  });
+  try {
+    await step(h);
+    /* The job has ended; the record still shows its recovery as running. */
+    await release!();
+    expect(attempt().cloud).toMatchObject({ phase: "submitting", submissionRecovery: { state: "running" } });
+    await parked(h);
+    expect(attempt().error).not.toContain("interrupted");
+    expect(attempt().error).toContain("remains unknown after one bounded recovery attempt");
+    expect(attempt().cloud).toMatchObject({ phase: "failed", submissionUnresolved: true,
+      submissionRecovery: { state: "unknown", firstError: FIRST_ERROR } });
+    expect(attempt().cloud?.submissionRecovery?.ended).toContain("store");
+    expect(seen.lookups).toBe(1);
+    expect(fake.runCalls()).toBe(1);
+  } finally { await release?.(); fake.stop(); }
+}, 30_000);
+
+test("a first failure that could not be saved is still the diagnostic the park keeps", async () => {
+  let release: (() => Promise<void>) | undefined;
+  const { h, fake } = await fixture({ runAnswer: () => { release = holdStore(); return new Response("{}", { status: 503 }); } });
+  try {
+    for (let i = 0; i < 6 && !release; i++) await step(h);
+    await release!();
+    expect(attempt().cloud).toMatchObject({ phase: "submitting", taskId: null });
+    expect(attempt().cloud?.error).toBeUndefined();
+    await parked(h);
+    expect(attempt().cloud?.error).toContain(FIRST_ERROR);
+    expect(attempt().cloud?.submissionRecovery).toMatchObject({ state: "unknown", firstError: FIRST_ERROR });
+    expect(fake.runCalls()).toBe(1);
+  } finally { await release?.(); fake.stop(); }
+}, 30_000);
+
+test("a second process that ticks during a live recovery leaves it to its owner", async () => {
+  const { h, fake } = await unansweredRun();
+  let entered!: () => void, release!: () => void;
+  const looking = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const seen = onLookup(h, async lookup => { entered(); await gate; return lookup(); });
+  try {
+    await tickPipelines([], h.ports);
+    await looking;
+    const other = restartCloud("claude-recovery-found", h);
+    expect(other.status, other.stderr).toBe(0);
+    expect(JSON.parse(other.stdout)).toMatchObject({ recoveries: 0, state: "running",
+      cloud: { phase: "submitting", submissionRecovery: { state: "running" } } });
+    release();
+    await settlePipelineControllerJobs();
+    expect(attempt().cloud).toMatchObject({ phase: "failed", submissionRecovery: { state: "unknown" } });
+    expect(attempt().cloud?.error).toContain("remains unknown after one bounded recovery attempt");
+    expect(seen.lookups).toBe(1);
+    expect(fake.runCalls()).toBe(1);
+  } finally { release(); await settlePipelineControllerJobs(); fake.stop(); }
+}, 30_000);
+
+test("a second process parks a recovery whose window closed, and the owner's late session is still kept", async () => {
+  const { h, fake } = await interruptedSubmission();
+  let entered!: () => void, release!: () => void;
+  const looking = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  /* The answer exists before the window closes and reaches the engine after it. */
+  const seen = onLookup(h, async lookup => { const answer = await lookup(); entered(); await gate; return answer; });
+  try {
+    await tickPipelines([], h.ports);
+    await looking;
+    h.advanceWallClock(30_000);
+    const other = restartCloud("claude-recovery-found", h);
+    expect(other.status, other.stderr).toBe(0);
+    expect(JSON.parse(other.stdout)).toMatchObject({ recoveries: 0, state: "needs_decision", cloud: { submissionRecovery: { state: "unknown" } } });
+    expect(attempt().error).toContain("passed its deadline");
+    release();
+    await settlePipelineControllerJobs();
+    expect(lane().state).toBe("needs_decision");
+    expect(attempt().cloud).toMatchObject({ phase: "failed", taskId: fake.sessionId, submissionUnresolved: false, submissionRecovery: { state: "found" } });
+    expect(seen.lookups).toBe(1);
+    expect(fake.runCalls()).toBe(1);
+    expect(fake.sent).toHaveLength(3);
+    /* The kept session is what a retry reads; nothing is submitted again. */
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+    for (let i = 0; i < 8 && !attempt().verdict; i++) await step(h);
+    expect(attempt().verdict?.status).toBe("pass");
+    expect(attempt().cloud?.taskId).toBe(fake.sessionId);
+    expect(fake.runCalls()).toBe(1);
+    expect(fake.sent).toHaveLength(3);
+  } finally { release(); await settlePipelineControllerJobs(); fake.stop(); }
+}, 30_000);
+
+test("a restart during recovery of an unanswered run keeps the first error and says nothing was sent", async () => {
+  const { h, fake } = await unansweredRun();
+  try {
+    const interrupted = restartCloud("claude-recovery-interrupt", h);
+    expect(interrupted.status, interrupted.stderr).toBe(0);
+    expect(attempt().cloud?.submissionRecovery).toMatchObject({ state: "running", firstError: FIRST_ERROR });
+    const restarted = restartCloud("claude-recovery-found", h);
+    expect(restarted.status, restarted.stderr).toBe(0);
+    expect(JSON.parse(restarted.stdout)).toMatchObject({ recoveries: 0, state: "needs_decision", cloud: { submissionRecovery: { state: "unknown" } } });
+    expect(attempt().error).toContain("recovery was interrupted");
+    expect(attempt().error).toContain(NOTHING_SENT);
+    expect(attempt().cloud?.error).toContain(FIRST_ERROR);
+    expect(attempt().cloud?.error).toContain("recovery was interrupted");
+    expect(fake.runCalls()).toBe(1);
+  } finally { fake.stop(); }
+}, 30_000);
+
+test.each([
+  ["a saved session", { sessionId: "cse_fixture0001" }],
+  ["an input in flight", { sessionId: "cse_fixture0001", sending: { digest: "a".repeat(64) } }],
+  ["a later journal format", { format: 3 }],
+] as const)("a park never says nothing was sent when the journal holds %s", async (_name, journal) => {
+  const { h, fake } = await unansweredRun();
+  try {
+    const record = lane(); Object.assign(record.runs[0]!.attempts[0]!.cloud!.claudeSubmission!, journal); savePipelines([record]);
+    await parked(h);
+    expect(attempt().cloud).toMatchObject({ submissionUnresolved: true, submissionRecovery: { state: "unknown" } });
+    expect(attempt().error).not.toContain(NOTHING_SENT);
+    expect(fake.runCalls()).toBe(1);
+  } finally { fake.stop(); }
+});
+
+test("a pause that lands during the lookup keeps the session it found", async () => {
+  const { h, fake } = await interruptedSubmission();
+  const seen = onLookup(h, async lookup => {
+    const answer = await lookup();
+    expect((await patchPipeline(lane().id, { action: "pause" }, h.ports)).error).toBeUndefined();
+    return answer;
+  });
+  try {
+    await step(h);
+    expect(lane().state).toBe("paused");
+    expect(attempt().cloud).toMatchObject({ phase: "polling", taskId: fake.sessionId, submissionUnresolved: false, submissionRecovery: { state: "found" } });
+    expect((await patchPipeline(lane().id, { action: "resume" }, h.ports)).error).toBeUndefined();
+    for (let i = 0; i < 6 && !attempt().verdict; i++) await step(h);
+    expect(attempt().verdict?.status).toBe("pass");
+    expect(seen.lookups).toBe(1);
+    expect(fake.runCalls()).toBe(1);
+    expect(fake.sent).toHaveLength(3);
+  } finally { fake.stop(); }
+});
+
+test("a pause that lands during a lookup that finds nothing records how the recovery ended", async () => {
+  const { h, fake } = await unansweredRun();
+  const seen = onLookup(h, async lookup => {
+    const answer = await lookup();
+    expect((await patchPipeline(lane().id, { action: "pause" }, h.ports)).error).toBeUndefined();
+    return answer;
+  });
+  try {
+    await step(h);
+    expect(lane().state).toBe("paused");
+    expect(attempt().cloud?.submissionRecovery).toMatchObject({ state: "unknown", firstError: FIRST_ERROR });
+    expect(attempt().cloud?.submissionRecovery?.ended).toContain("lane changed");
+    expect((await patchPipeline(lane().id, { action: "resume" }, h.ports)).error).toBeUndefined();
+    await parked(h);
+    expect(attempt().error).not.toContain("interrupted");
+    expect(attempt().error).toContain("remains unknown after one bounded recovery attempt");
+    expect(attempt().error).toContain(NOTHING_SENT);
+    expect(seen.lookups).toBe(1);
+    expect(fake.runCalls()).toBe(1);
+  } finally { fake.stop(); }
+});
+
+test("a lane closed during the lookup stays closed when the lookup answers late", async () => {
+  const { h, fake } = await interruptedSubmission();
+  const seen = onLookup(h, async lookup => {
+    const answer = await lookup();
+    expect((await patchPipeline(lane().id, { action: "close" }, h.ports)).error).toBeUndefined();
+    return answer;
+  });
+  try {
+    await step(h);
+    await step(h);
+    expect(lane().state).toBe("closed");
+    expect(attempt().verdict).toBeFalsy();
+    expect(attempt().cloud?.submissionRecovery?.state).not.toBe("running");
+    expect(seen.lookups).toBe(1);
+    expect(fake.runCalls()).toBe(1);
+    expect(h.spawnInputs).toHaveLength(0);
+  } finally { fake.stop(); }
+});
+
+test("a secret in a failing lookup stays out of the record", async () => {
+  const { h, fake } = await unansweredRun();
+  /* Assembled here so the source holds no credential-shaped literal. */
+  const secret = ["sk", "ant", "oat01", "Z9".repeat(30)].join("-");
+  onLookup(h, async () => { throw new Error(`lookup failed with ${secret}`); });
+  try {
+    await step(h);
+    await parked(h);
+    expect(attempt().cloud?.error).toContain("lookup failed");
+    expect(JSON.stringify(lane())).not.toContain(secret);
+    expect(fake.runCalls()).toBe(1);
   } finally { fake.stop(); }
 });
 

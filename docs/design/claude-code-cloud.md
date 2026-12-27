@@ -33,6 +33,32 @@ and starts locally. Neither path accepts a later result from the old attempt.
 A restart while recovery is admitted spends that admission and leaves the
 outcome unknown; it cannot reset the deadline or submit another session.
 
+The controller's writes take the store lease without waiting, so any other
+writer refuses one. A submission job without a receipt therefore retries a
+refused write for up to two seconds; only the write is repeated, never a
+provider request. An admission that still cannot be saved runs no lookup and is
+not spent. An outcome that still cannot be saved, or that a pause or close
+fenced, is written onto the attempt it belongs to without moving the lane, and a
+session found late is kept without reviving a parked record. If the store
+refuses that too, the process holds the ending (at most 64) and its next pass
+saves it. A restart drops held endings, and the saved admission then reads as
+interrupted.
+
+The admission records the process that runs the lookup. A pass in another
+process leaves a live owner's recovery alone until the 20-second window closes.
+An owner that is gone is a restart. The attempt keeps the first dispatch's error
+(`submissionRecovery.firstError`) and how the job ended
+(`submissionRecovery.ended`); the park adds its reason after that error instead
+of replacing it. The park says that no stage input was sent only when the
+journal has no session id, no saved or in-flight send and a known format. The
+run request carries the nonce alone, so at most a session without the input can
+then exist.
+
+Only an admitted recovery records an owner. A second process that finds a first
+dispatch still in flight would admit a recovery for it. The scanner sidecar is
+such a process only when structured hosts are rolled back; with them on it
+hands the tick to the Viewer.
+
 This recovery changes no Codex Cloud submission behavior and claims no
 performance improvement. The older launch plan below describes the original
 integration; this section governs interrupted-submission handling.
