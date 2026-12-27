@@ -909,10 +909,21 @@ test("a stage with a ready binding survives deferred registry connect and passes
     const record = await provisionHostedProject(h);
     backend.setHead(record.lastPassedCommit);
     let waits = 0;
+    const admitted: boolean[] = [];
     h.ports.cloudClient = createHostedCloudStageClient({ ...backend.dependencies, waitForEnvironment: async () => {
+      if (waits === 0) {
+        // While this container starts, the whole settlement pool serves others.
+        await new Promise(resolve => setImmediate(resolve));
+        let release!: () => void;
+        const held = new Promise<void>(resolve => { release = resolve; });
+        const jobs = await import("./controllerJobs");
+        for (let n = 0; n < jobs.PIPELINE_CONTROLLER_MAX_JOBS; n++) admitted.push(jobs.startPipelineControllerJob(`connect-peer-${n}`, () => held, async () => "unchanged"));
+        release();
+      }
       if (++waits === 8) delete replies["command/exec"];
     } });
     await submitted(h, "00000000-0000-0000-0000-000000000000");
+    expect(admitted).toEqual([true, true, true, true]);
     await step(h); await step(h);
     expect(waits).toBe(8);
     expect(attempt().verdict?.status).toBe("pass");
