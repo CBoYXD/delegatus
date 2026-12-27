@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -8,11 +8,12 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
 import { defaultModelFor } from "@/lib/agent/models";
-import { agentRegistry, closeAgentRegistryForTests } from "@/lib/agent/registry";
+import { agentRegistry, closeAgentRegistryForTests, prepareAgentRegistry } from "@/lib/agent/registry";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import { productionDomainDependencies, viewerMcpBindings, viewerMcpToolPolicy } from "@/lib/mcp/bindings";
 import { runAsMcpHttpCaller } from "@/lib/mcp/callerContext";
-import { createMcpToolService, createViewerMcpServer, MemoryMcpReceiptStore } from "@/lib/mcp/server";
+import { createMcpToolService, createViewerMcpServer, MemoryMcpReceiptStore, withMcpDispatchTurns } from "@/lib/mcp/server";
+import { withWorkspaceMcpFence } from "@/lib/mcp/workspaceFence";
 
 import { beginDeputy, recordDeputyFork } from "./deputies";
 import { HANDOFF_HEADING, HISTORY_HEADING } from "./handoffDigest";
@@ -47,6 +48,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setSystemTime();
   closeAgentRegistryForTests();
   for (const [name, value] of previous) {
     if (value === undefined) delete process.env[name];
@@ -162,7 +164,11 @@ interface Answer {
 async function session() {
   const service = createMcpToolService(viewerMcpBindings(), new MemoryMcpReceiptStore(),
     viewerMcpToolPolicy(productionDomainDependencies));
-  const server = createViewerMcpServer(service);
+  /* The same wrappers, in the same order, as the production Viewer service. */
+  const server = createViewerMcpServer(withMcpDispatchTurns(withWorkspaceMcpFence(
+    service, productionDomainDependencies,
+    async signal => (await prepareAgentRegistry(signal)).prepareNativeCallerArtifacts(signal),
+  )));
   const client = new Client({ name: "seat-text-succession", version: "1.0.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -220,6 +226,35 @@ function expectNoPageContent(answer: Answer, bodies: string[]): void {
   }
 }
 
+/** A capability nobody holds is turned away by the workspace fence, before the
+    tool and its own refusal are reached. */
+const CALLER_REFUSAL = {
+  ok: false, toolName: "get_orchestrator", clientRequestId: null, replayed: false,
+  code: "workspace_forbidden", error: "workspace access denied (caller)", retryable: false,
+  details: { check: "caller", retryable: false },
+};
+
+function expectCallerRefused(answer: Answer, bodies: string[]): void {
+  expectNoPageContent(answer, bodies);
+  expect(answer.result).toStrictEqual({
+    content: [{ type: "text", text: JSON.stringify(CALLER_REFUSAL) }],
+    structuredContent: CALLER_REFUSAL,
+    isError: true,
+  });
+}
+
+/** A negative offset never reaches the tool: the protocol's input schema turns
+    it away with an error of its own, which carries no structured answer. */
+const SCHEMA_REFUSAL = {
+  content: [{ type: "text", text: "MCP error -32602: Input validation error: Invalid arguments for tool get_orchestrator: Too small: expected number to be >=0 at byteOffset" }],
+  isError: true,
+};
+
+function expectSchemaRefused(answer: Answer, bodies: string[]): void {
+  expectNoPageContent(answer, bodies);
+  expect(answer.result).toStrictEqual(SCHEMA_REFUSAL);
+}
+
 /** The refusal and nothing else: the whole MCP result is compared, so an extra
     field anywhere fails, whatever it carries. */
 function expectRefused(answer: Answer, bodies: string[]): void {
@@ -268,6 +303,9 @@ describe("handoff pages after a rotation", () => {
   });
 
   test("the predecessor, another agent, a deputy and an unknown caller stay refused", async () => {
+    /* A deputy expires fifteen minutes after it begins; the clock stands still
+       so registration and attribution read the same instant. */
+    setSystemTime(new Date(AT));
     const incumbent = await seated("claude");
     const { successor, links, bodies } = await rotate("codex");
     const bystander = launch("claude");
@@ -285,9 +323,7 @@ describe("handoff pages after a rotation", () => {
           expectRefused(await mcp.read(caller, file), bodies);
           expectRefused(await mcp.read(caller, file, 1), bodies);
         }
-        const unknown = await mcp.read({ capability: "z".repeat(43) }, file);
-        expect(unknown.failed).toBe(true);
-        expectNoPageContent(unknown, bodies);
+        expectCallerRefused(await mcp.read({ capability: "z".repeat(43) }, file), bodies);
       }
       /* The deputy is the seat for every other purpose, so this is the fence
          that separates them and not a caller nobody could attribute. */
@@ -347,7 +383,7 @@ describe("handoff pages after a rotation", () => {
       expectRefused(await mcp.read(successor, path.join(sandbox, "state.sqlite")), bodies);
       expectRefused(await mcp.read(successor, file!, size), bodies);
       expectRefused(await mcp.read(successor, notes, midCharacter), bodies);
-      expect((await mcp.read(successor, file!, -1)).failed).toBe(true);
+      expectSchemaRefused(await mcp.read(successor, file!, -1), bodies);
     } finally { await mcp.close(); }
   });
 
@@ -415,17 +451,33 @@ describe("handoff pages after a rotation", () => {
 
   test("a refusal that carries any page in an extra field is rejected", async () => {
     const incumbent = await seated("claude");
-    const { links, bodies } = await rotate("codex");
+    const { successor, links, bodies } = await rotate("codex");
     const mcp = await session();
     try {
-      const genuine = await mcp.read(incumbent, links[0]!);
-      expectRefused(genuine, bodies);
-      for (const body of bodies) {
-        const payload = { ...genuine.payload, extra: body };
-        const result = { content: [{ type: "text", text: JSON.stringify(payload) }], structuredContent: payload, isError: true };
-        const leaking = { failed: true, payload, result, text: JSON.stringify(result) };
-        expect(() => expectNoPageContent(leaking, bodies)).toThrow();
-        expect(() => expectRefused(leaking, bodies)).toThrow();
+      const refusals: [Answer, (answer: Answer, bodies: string[]) => void][] = [
+        [await mcp.read(incumbent, links[0]!), expectRefused],
+        [await mcp.read({ capability: "z".repeat(43) }, links[0]!), expectCallerRefused],
+        [await mcp.read(successor, links[0]!, -1), expectSchemaRefused],
+      ];
+      for (const [genuine, expectExact] of refusals) {
+        expectExact(genuine, bodies);
+        const result = genuine.result as { content: { type: string; text: string }[]; structuredContent?: Record<string, unknown> };
+        /* A whole page or a fragment too short to be sampled, in either
+           representation the client receives. */
+        for (const extra of [...bodies, ...bodies.map(body => body.slice(1, 8))]) {
+          const leaks = [
+            { ...result, content: [...result.content, { type: "text", text: extra }] },
+            { ...result, structuredContent: { ...result.structuredContent, extra } },
+          ];
+          for (const leak of leaks) {
+            const leaking = { ...genuine, result: leak, text: JSON.stringify(leak) };
+            expect(() => expectExact(leaking, bodies)).toThrow();
+          }
+        }
+        for (const body of bodies) {
+          const leak = { ...result, content: [...result.content, { type: "text", text: body }] };
+          expect(() => expectNoPageContent({ ...genuine, result: leak, text: JSON.stringify(leak) }, bodies)).toThrow();
+        }
       }
     } finally { await mcp.close(); }
   });
