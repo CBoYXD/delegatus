@@ -119,10 +119,12 @@ function designate(project: string, agent: Agent): void {
 
 /** Rotate under a core of a size that moves the predecessor instructions, the
     caller's notes and the earlier history to three linked pages. */
-async function rotate(engine: Engine, clientRequestId = "rotate_0000001"): Promise<{ successor: Agent; links: string[] }> {
+async function rotate(engine: Engine, clientRequestId = "rotate_0000001"): Promise<{ successor: Agent; links: string[]; bodies: string[] }> {
   const successor = launch(engine);
   const prompts: string[] = [];
-  const core = "c".repeat(15_000);
+  /* Each of the three links spells the state root out, so the core gives those
+     bytes back: the same sections move to files under a root of any length. */
+  const core = "c".repeat(15_600 - 3 * sandbox.length);
   const answer = await executeOrchestratorRotation({
     project: PROJECT, cwd: sandbox, engine, model: defaultModelFor(engine), clientRequestId, handoffNotes: NOTES,
     mandate: `${core}\n\n${HISTORY_HEADING}\nan earlier digest`,
@@ -130,12 +132,28 @@ async function rotate(engine: Engine, clientRequestId = "rotate_0000001"): Promi
   expect(answer.status, JSON.stringify(answer.body)).toBe(200);
   expect(orchestratorSeatFor(PROJECT).active?.conversationId).toBe(successor.conversationId);
   const handoff = prompts[0]!.slice(prompts[0]!.indexOf(HANDOFF_HEADING));
-  return { successor, links: [...handoff.matchAll(/^full text: (.+)$/gm)].map(match => match[1]!) };
+  const links = [...handoff.matchAll(/^full text: (.+)$/gm)].map(match => match[1]!);
+  return { successor, links, bodies: (await Promise.all(links.map(file => storedPages(PROJECT, file)))).flat() };
+}
+
+/** Every page a file is served as, read straight from the store. */
+async function storedPages(project: string, file: string): Promise<string[]> {
+  const stored: string[] = [];
+  let offset: number | null = 0;
+  while (offset !== null) {
+    const page: Awaited<ReturnType<typeof seatText.readSeatText>> = await seatText.readSeatText(project, file, offset);
+    if (!page) throw new Error("fixture page is unreadable");
+    stored.push(page.text);
+    offset = page.nextByteOffset;
+  }
+  return stored;
 }
 
 interface Answer {
   failed: boolean;
   payload: Record<string, unknown>;
+  /** The whole MCP result, and its serialized form. */
+  result: unknown;
   text: string;
 }
 
@@ -153,6 +171,7 @@ async function session() {
     return {
       failed: result.isError === true,
       payload: (result.structuredContent ?? {}) as Record<string, unknown>,
+      result,
       text: JSON.stringify(result),
     };
   };
@@ -180,11 +199,36 @@ async function pages(mcp: Session, agent: Agent, file: string): Promise<{ text: 
   return { text, offsets };
 }
 
-function expectRefused(answer: Answer): void {
-  expect(answer.failed, answer.text).toBe(true);
-  expect(answer.payload).toMatchObject({ code: "seat_text_unavailable", retryable: false });
-  expect(answer.text).not.toContain("Read this first.");
-  expect(answer.text).not.toContain("an earlier digest");
+const REFUSAL_MESSAGE = "Seat text is unavailable for this caller, project, path or offset.";
+const REFUSAL = {
+  ok: false, toolName: "get_orchestrator", clientRequestId: null, replayed: false,
+  error: REFUSAL_MESSAGE, code: "seat_text_unavailable", retryable: false,
+  details: { code: "seat_text_unavailable", retryable: false },
+};
+
+/** No sample of any page appears, in the structured answer or in its text copy. */
+function expectNoPageContent(answer: Answer, bodies: string[]): void {
+  expect(bodies.length).toBeGreaterThan(0);
+  const content = (answer.result as { content?: { text?: string }[] }).content ?? [];
+  const haystack = [answer.text, ...content.map(part => part.text ?? "")].join("\n");
+  for (const body of bodies) {
+    for (const start of [0, Math.floor(body.length / 2)]) {
+      const sample = JSON.stringify(body.slice(start, start + 40)).slice(1, -1);
+      expect(sample.length).toBeGreaterThan(20);
+      expect(haystack.includes(sample), `page content in a refusal: ${sample}`).toBe(false);
+    }
+  }
+}
+
+/** The refusal and nothing else: the whole MCP result is compared, so an extra
+    field anywhere fails, whatever it carries. */
+function expectRefused(answer: Answer, bodies: string[]): void {
+  expectNoPageContent(answer, bodies);
+  expect(answer.result).toStrictEqual({
+    content: [{ type: "text", text: JSON.stringify(REFUSAL) }],
+    structuredContent: REFUSAL,
+    isError: true,
+  });
 }
 
 describe("handoff pages after a rotation", () => {
@@ -195,13 +239,14 @@ describe("handoff pages after a rotation", () => {
       expect(links).toHaveLength(3);
       const mcp = await session();
       try {
-        let paged = 0;
+        const counts: number[] = [];
         for (const file of links) {
           const read = await pages(mcp, successor, file);
           expect(Buffer.from(read.text)).toEqual(fs.readFileSync(file));
-          paged = Math.max(paged, read.offsets.length);
+          counts.push(read.offsets.length);
         }
-        expect(paged).toBeGreaterThan(2);
+        /* Predecessor instructions, the caller's notes, the earlier history. */
+        expect(counts).toEqual([1, 5, 1]);
         expect(links.map(file => fs.readFileSync(file, "utf8"))).toContain(NOTES);
       } finally { await mcp.close(); }
     });
@@ -210,7 +255,7 @@ describe("handoff pages after a rotation", () => {
      the launch environment instead of arriving with the request. */
   test("a stdio successor reads its page and a stdio predecessor does not", async () => {
     const incumbent = await seated("claude");
-    const { successor, links } = await rotate("codex");
+    const { successor, links, bodies } = await rotate("codex");
     const mcp = await session();
     try {
       process.env.LLV_SPAWN_CAPABILITY = successor.capability;
@@ -218,13 +263,13 @@ describe("handoff pages after a rotation", () => {
       expect(page.failed, page.text).toBe(false);
       expect(page.payload.text).toBeTruthy();
       process.env.LLV_SPAWN_CAPABILITY = incumbent.capability;
-      expectRefused(await mcp.readAsStdio(links[0]!));
+      expectRefused(await mcp.readAsStdio(links[0]!), bodies);
     } finally { await mcp.close(); }
   });
 
   test("the predecessor, another agent, a deputy and an unknown caller stay refused", async () => {
     const incumbent = await seated("claude");
-    const { successor, links } = await rotate("codex");
+    const { successor, links, bodies } = await rotate("codex");
     const bystander = launch("claude");
     const deputy = launch("codex");
     const seat = orchestratorSeatFor(PROJECT).active!;
@@ -237,12 +282,12 @@ describe("handoff pages after a rotation", () => {
       for (const file of links) {
         expect((await mcp.read(successor, file)).failed).toBe(false);
         for (const caller of [incumbent, bystander, deputy]) {
-          expectRefused(await mcp.read(caller, file));
-          expectRefused(await mcp.read(caller, file, 1));
+          expectRefused(await mcp.read(caller, file), bodies);
+          expectRefused(await mcp.read(caller, file, 1), bodies);
         }
         const unknown = await mcp.read({ capability: "z".repeat(43) }, file);
         expect(unknown.failed).toBe(true);
-        expect(unknown.text).not.toContain("Read this first.");
+        expectNoPageContent(unknown, bodies);
       }
       /* The deputy is the seat for every other purpose, so this is the fence
          that separates them and not a caller nobody could attribute. */
@@ -254,7 +299,7 @@ describe("handoff pages after a rotation", () => {
       /* The operator's own root session is the gateway, not this seat. */
       process.env.LLV_ROOT_CONVERSATION_ID = bystander.conversationId;
       expect((await attributed(bystander)).kind).toBe("gateway");
-      expectRefused(await mcp.read(bystander, links[0]!));
+      expectRefused(await mcp.read(bystander, links[0]!), bodies);
     } finally { await mcp.close(); }
   });
 
@@ -264,7 +309,7 @@ describe("handoff pages after a rotation", () => {
     const second = await rotate("claude", "rotate_0000002");
     const mcp = await session();
     try {
-      for (const file of first.links) expectRefused(await mcp.read(first.successor, file));
+      for (const file of first.links) expectRefused(await mcp.read(first.successor, file), first.bodies);
       for (const file of second.links) expect((await mcp.read(second.successor, file)).failed).toBe(false);
     } finally { await mcp.close(); }
   });
@@ -273,17 +318,17 @@ describe("handoff pages after a rotation", () => {
      no seat authority anywhere although each record still names it. */
   test("a successor another project also claims is refused", async () => {
     await seated("claude");
-    const { successor, links } = await rotate("codex");
+    const { successor, links, bodies } = await rotate("codex");
     designate("proj-b", successor);
     const mcp = await session();
     try {
-      for (const file of links) expectRefused(await mcp.read(successor, file));
+      for (const file of links) expectRefused(await mcp.read(successor, file), bodies);
     } finally { await mcp.close(); }
   });
 
   test("the successor is refused outside its project, its links and their offsets", async () => {
     await seated("claude");
-    const { successor, links } = await rotate("codex");
+    const { successor, links, bodies } = await rotate("codex");
     const [file] = links;
     const size = fs.statSync(file!).size;
     const notes = links.find(link => fs.readFileSync(link, "utf8") === NOTES)!;
@@ -293,47 +338,95 @@ describe("handoff pages after a rotation", () => {
     const foreign = await seatText.saveSeatText("proj-b", NOTES);
     const mcp = await session();
     try {
-      expectRefused(await mcp.read(successor, foreign));
-      expectRefused(await mcp.read(successor, foreign, 0, "proj-b"));
+      expectRefused(await mcp.read(successor, foreign), bodies);
+      expectRefused(await mcp.read(successor, foreign, 0, "proj-b"), bodies);
       expect((await mcp.read(neighbour, foreign, 0, "proj-b")).failed).toBe(false);
-      expectRefused(await mcp.read(neighbour, file!));
-      expectRefused(await mcp.read(neighbour, file!, 0, "proj-b"));
-      expectRefused(await mcp.read(successor, `${path.dirname(file!)}/../seat-text/${path.basename(file!)}`));
-      expectRefused(await mcp.read(successor, path.join(sandbox, "state.sqlite")));
-      expectRefused(await mcp.read(successor, file!, size));
-      expectRefused(await mcp.read(successor, notes, midCharacter));
+      expectRefused(await mcp.read(neighbour, file!), bodies);
+      expectRefused(await mcp.read(neighbour, file!, 0, "proj-b"), bodies);
+      expectRefused(await mcp.read(successor, `${path.dirname(file!)}/../seat-text/${path.basename(file!)}`), bodies);
+      expectRefused(await mcp.read(successor, path.join(sandbox, "state.sqlite")), bodies);
+      expectRefused(await mcp.read(successor, file!, size), bodies);
+      expectRefused(await mcp.read(successor, notes, midCharacter), bodies);
       expect((await mcp.read(successor, file!, -1)).failed).toBe(true);
     } finally { await mcp.close(); }
   });
 
-  test.each([
-    ["a rotation", async () => { await rotate("claude", "rotate_0000002"); }],
-    ["the same conversation being designated again", async (successor: Agent) => {
-      const before = orchestratorSeatFor(PROJECT).active!.seatEpoch;
+  test.each<[string, (successor: Agent) => Promise<void>, (successor: Agent, epoch: number) => Promise<void>]>([
+    ["a rotation", async () => { await rotate("claude", "rotate_0000002"); },
+      async (successor, epoch) => {
+        const active = orchestratorSeatFor(PROJECT).active!;
+        expect(active.conversationId).not.toBe(successor.conversationId);
+        expect(active.seatEpoch).toBeGreaterThan(epoch);
+      }],
+    ["the same conversation being designated again", async successor => {
       beginOrchestratorSeatIntent({ project: PROJECT, mandate: "own the board", clientRequestId: "again_0000001",
         mode: "existing", conversationId: successor.conversationId, now: AT });
       completeOrchestratorSeatIntent({ project: PROJECT, clientRequestId: "again_0000001",
         conversationId: successor.conversationId, path: successor.path, now: AT });
-      expect(orchestratorSeatFor(PROJECT).active).toMatchObject({ conversationId: successor.conversationId });
-      expect(orchestratorSeatFor(PROJECT).active!.seatEpoch).toBeGreaterThan(before);
+    }, async (successor, epoch) => {
+      const active = orchestratorSeatFor(PROJECT).active!;
+      expect(active.conversationId).toBe(successor.conversationId);
+      expect(active.seatEpoch).toBeGreaterThan(epoch);
     }],
-  ])("%s that lands while a page is being read withholds it", async (_change, change) => {
+    /* This project's record stays as it was; only the caller's authority goes. */
+    ["a second project claiming the successor", async successor => { designate("proj-b", successor); },
+      async (successor, epoch) => {
+        expect(orchestratorSeatFor(PROJECT).active).toMatchObject({ conversationId: successor.conversationId, seatEpoch: epoch });
+        expect(orchestratorSeatFor("proj-b").active?.conversationId).toBe(successor.conversationId);
+        expect(await runAsMcpHttpCaller({ capability: successor.capability },
+          async () => productionDomainDependencies.callerAttribution!())).toMatchObject({ kind: "agent" });
+      }],
+  ])("%s that lands while a page is being read withholds it", async (_change, change, committed) => {
     await seated("claude");
-    const { successor, links } = await rotate("codex");
+    const { successor, links, bodies } = await rotate("codex");
+    const epoch = orchestratorSeatFor(PROJECT).active!.seatEpoch;
     const read = seatText.readSeatText;
+    /* The binding turns a rejected read into the same refusal, so what happened
+       inside the read is recorded here and judged after the answer. */
+    const seen: { page: unknown; changed: boolean; failure: unknown }[] = [];
     const reading = spyOn(seatText, "readSeatText").mockImplementation(async (...args) => {
-      const page = await read(...args);
-      expect(page).not.toBeNull();
-      await change(successor);
-      return page;
+      const outcome = { page: null as Awaited<ReturnType<typeof read>>, changed: false, failure: undefined as unknown };
+      seen.push(outcome);
+      reading.mockImplementation(read);
+      try {
+        outcome.page = await read(...args);
+        await change(successor);
+        outcome.changed = true;
+      } catch (error) {
+        outcome.failure = error;
+        throw error;
+      }
+      return outcome.page;
     });
     const mcp = await session();
     try {
-      expectRefused(await mcp.read(successor, links[0]!));
-      expect(reading).toHaveBeenCalledTimes(1);
+      const answer = await mcp.read(successor, links[0]!);
+      expect(seen).toHaveLength(1);
+      expect(seen[0]!.failure).toBeUndefined();
+      expect(seen[0]!.page).toMatchObject({ text: bodies[0] });
+      expect(seen[0]!.changed).toBe(true);
+      await committed(successor, epoch);
+      expectRefused(answer, bodies);
     } finally {
       reading.mockRestore();
       await mcp.close();
     }
+  });
+
+  test("a refusal that carries any page in an extra field is rejected", async () => {
+    const incumbent = await seated("claude");
+    const { links, bodies } = await rotate("codex");
+    const mcp = await session();
+    try {
+      const genuine = await mcp.read(incumbent, links[0]!);
+      expectRefused(genuine, bodies);
+      for (const body of bodies) {
+        const payload = { ...genuine.payload, extra: body };
+        const result = { content: [{ type: "text", text: JSON.stringify(payload) }], structuredContent: payload, isError: true };
+        const leaking = { failed: true, payload, result, text: JSON.stringify(result) };
+        expect(() => expectNoPageContent(leaking, bodies)).toThrow();
+        expect(() => expectRefused(leaking, bodies)).toThrow();
+      }
+    } finally { await mcp.close(); }
   });
 });
