@@ -57,7 +57,7 @@ import { attemptEvidenceFloor, attemptAccountPin, currentRuntimeSeat, openRuntim
 import { hardenedRedact } from "@/lib/view/compactText";
 import { resolveSendReceipt, SEND_LOST_REASON, sendReceiptFor, type SendReceipt } from "@/lib/runtime/sendSettlement";
 import { FENCED_MESSAGE_RETRY_DELAYS_MS, fencedFirstMessageRetrySafe } from "./fencedFirstMessage";
-import { applyUnsavedSubmission, heldUnsavedSubmission, holdUnsavedSubmission, joinCloudDiagnostics, releaseUnsavedSubmission, stageInputUnsent, type UnsavedSubmission } from "./cloudSubmissionRecovery";
+import { applyUnsavedSubmission, cloudIntent, heldUnsavedSubmission, heldUnsavedSubmissions, holdUnsavedSubmission, joinCloudDiagnostics, noteFirstError, releaseUnsavedSubmission, reserveUnsavedSubmission, stageInputUnsent, type UnsavedSubmission } from "./cloudSubmissionRecovery";
 import { interruptedStageLaunch, interruptedStageLaunchFailure, prepublicationStageJournalProof, unstartedStageLaunchRefusal } from "./interruptedLaunch";
 import { stageRepairDelivery } from "./repairDelivery";
 import { APP_PUSH_RETRY_WINDOW_MS, APP_PUSH_WAIT_REASON, PUBLICATION_RETRY_DELAYS_MS, publicationDependencyValidationDeadline, publicationEnvironmentFailure, publicationInterrupted, publicationRemoteRefusal, recordPublicationFailure, recoverablePublication, STAGE_SETTLEMENT_ADMISSION_SUPERSEDED, supersededAdmission } from "./publicationHistory";
@@ -12599,6 +12599,24 @@ async function saveUnsavedSubmission(pipelineId: string, stageId: string, n: num
   }, undefined, true));
 }
 
+/** Save every held ending, whatever its lane does now: a parked, paused or
+ * closed lane runs no stage tick. One that moves no record is obsolete. */
+async function drainUnsavedSubmissions(ports: PipelinePorts): Promise<void> {
+  const scope = controllerPipelineKeys(), busy = new Set(pipelineControllerJobLanes());
+  for (const { pipelineId, stageId, n, unsaved } of heldUnsavedSubmissions()) {
+    if (scope && !scope.includes(pipelineId) || busy.has(pipelineId)) continue;
+    try {
+      await saveUnsavedSubmission(pipelineId, stageId, n, unsaved);
+      releaseUnsavedSubmission(pipelineId, stageId, n);
+    } catch (error) {
+      // The store's own diagnostic stays out of the log.
+      console.warn("[pipelines] cloud submission outcome is still held", pipelineId);
+      ports.scheduleTick?.(1000);
+      if (storeBusy(error)) return;
+    }
+  }
+}
+
 /** The board counts a task as cloud work until its record says the turn ended.
  * Collecting can wait for an export slot and then read the container for an
  * hour, so the end is written first, once. A store that stays busy leaves it to
@@ -12799,7 +12817,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
   const same = (lane: Pipeline | null) => {
     const current = lane && currentAttempt(lane, stageId);
     return !!lane && lane.cursor?.stageId === stageId && current?.n === n && !current.historical
-      && cloudExecutionFence(lane, stageId) === authority && JSON.stringify(current.cloud) === JSON.stringify(original);
+      && cloudExecutionFence(lane, stageId) === authority && cloudIntent(current.cloud) === cloudIntent(original);
   };
   return startPipelineControllerJob(id, async (_wait, takeExportSlot) => {
     await phaseDone;
@@ -12815,12 +12833,17 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         const comparable = current?.cloud && structuredClone(current.cloud);
         if (failedReceipt && comparable) { comparable.phase = expected.phase; delete comparable.error; }
         if (!lane || !current || current.n !== n || current.historical || lane.cursor?.stageId !== stageId
-          || receiptFence(lane) !== originalReceiptFence || JSON.stringify(comparable) !== JSON.stringify(expected)
+          || receiptFence(lane) !== originalReceiptFence || cloudIntent(comparable) !== cloudIntent(expected)
           || !receiptOnly && !sameCloudIntent(lane, stageId, n, expected, authority)) return false;
         // A new submission applies the task rule again, whatever an earlier one of
         // this attempt recorded: a withdrawal may have been lost with its save.
         if (current.cloud?.phase === "reserved" && next.phase === "submitting") delete current.cloudTaskSync;
+        // A first dispatch may have added its error beside a running recovery.
+        const added = runtime === "claude-cloud" && current.cloud
+          ? current.cloud.submissionRecovery?.firstError ?? (!current.cloud.taskId && current.cloud.phase === "submitting" ? current.cloud.error : undefined) : undefined;
         current.cloud = structuredClone(next);
+        if (added && !next.taskId) noteFirstError(current.cloud, added);
+        else if (added && current.cloud.submissionRecovery) current.cloud.submissionRecovery.firstError ??= added;
         if (failedReceipt) { current.cloud.phase = "failed"; current.cloud.error = priorError ?? current.error ?? `${label} stage failed`; }
         if (accountId) current.accountId = accountId;
         await persist([lane]);
@@ -12838,6 +12861,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
     let unsaved: CloudStageAttempt | null = null;
     let ended = "the lane changed while the recovery ran";
     let admitted = false;
+    let firstError: string | undefined;
     const saveOutcome = async (next: CloudStageAttempt, accountId?: string, receiptOnly = false): Promise<boolean> => {
       unsaved = structuredClone(next);
       try {
@@ -12845,12 +12869,19 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         ended = "the lane changed before its outcome was saved";
         return false;
       } catch (error) {
-        ended = "the store stayed busy while its outcome was saved";
-        throw error;
+        if (storeBusy(error)) { ended = "the store stayed busy while its outcome was saved"; throw error; }
+        if (!unreceipted) throw error;
+        /* A failed write says nothing about the provider: the decision stands
+           and only its write is tried again. */
+        ended = "a storage error stopped its outcome from being saved";
+        return false;
       }
     };
     const reader = pipelineRecordReader(id);
     if (!same(reader.read())) return;
+    // Without room to hold its ending, a paid lookup or submission waits.
+    const releaseSlot = unreceipted ? reserveUnsavedSubmission(id, stageId, n) : () => {};
+    if (!releaseSlot) { ports.scheduleTick?.(1000); return; }
     const remaining = recovering ? CLAUDE_SUBMISSION_RECOVERY_MS : cloudWaitLimit(original) - unixMs(ports.now());
     const abort = new AbortController();
     const submitting = !original.taskId;
@@ -13251,6 +13282,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
       // resumed attempt can poll it without repeating the paid submission.
       if (!sameCloudIntent(reader.read(), stageId, n, expected, authority)) {
         if (cloud.taskId && cloud.taskId !== original.taskId) await saveOutcome({ ...cloud, phase: "polling" }, undefined, true);
+        else if (!recovering && submissionDispatched) firstError = hardenedRedact(error instanceof Error ? error.message : `${label} operation failed`).slice(0, 2000);
         return;
       }
       /* The admission was never saved, so no lookup ran and none is spent. */
@@ -13303,16 +13335,21 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
       clearTimeout(timer);
       /* Every way out passes here: a recovery the record still shows as running,
          or an outcome the store never took, is written down or held. */
-      const current = () => { const lane = reader.read(); return lane && runFor(lane, stageId)?.attempts.find(item => item.n === n)?.cloud; };
-      if (unreceipted && (unsaved || admitted && current()?.submissionRecovery?.state === "running")) {
-        const ending: UnsavedSubmission = { nonce: cloud.claudeSubmission?.nonce, deadlineAt: cloud.submissionRecovery?.deadlineAt, outcome: unsaved, ended };
-        try { await retryWhileStoreBusy(() => saveUnsavedSubmission(id, stageId, n, ending)); }
-        catch (error) {
-          holdUnsavedSubmission(id, stageId, n, ending);
-          console.warn("[pipelines] cloud submission outcome held for the next pass", id, error);
-          ports.scheduleTick?.(1000);
+      try {
+        const current = () => { const lane = reader.read(); return lane && runFor(lane, stageId)?.attempts.find(item => item.n === n)?.cloud; };
+        if (unreceipted && (unsaved || firstError || admitted && current()?.submissionRecovery?.state === "running")) {
+          const decided = unsaved as CloudStageAttempt | null;
+          const first = firstError ?? (recovering || decided?.taskId ? undefined : decided?.error);
+          const ending: UnsavedSubmission = { nonce: cloud.claudeSubmission?.nonce, deadlineAt: cloud.submissionRecovery?.deadlineAt, outcome: decided, ended,
+            ...(first ? { firstError: first } : {}) };
+          try { await retryWhileStoreBusy(() => saveUnsavedSubmission(id, stageId, n, ending)); }
+          catch {
+            holdUnsavedSubmission(id, stageId, n, ending);
+            console.warn("[pipelines] cloud submission outcome held for the next pass", id);
+            ports.scheduleTick?.(1000);
+          }
         }
-      }
+      } finally { releaseSlot(); }
     }
   }, async () => controllerPipelineVersionNow(id));
 }
@@ -13350,7 +13387,7 @@ function cloudExecutionFence(lane: Pipeline, stageId: string): string {
 function sameCloudIntent(lane: Pipeline | null, stageId: string, n: number, cloud: CloudStageAttempt, authority: string): boolean {
   const current = lane && currentAttempt(lane, stageId);
   return !!lane && lane.state === "running" && lane.cursor?.stageId === stageId && current?.n === n
-    && cloudExecutionFence(lane, stageId) === authority && JSON.stringify(current.cloud) === JSON.stringify(cloud);
+    && cloudExecutionFence(lane, stageId) === authority && cloudIntent(current.cloud) === cloudIntent(cloud);
 }
 
 /** Attach both outcomes before observing cancellation, including late rejection. */
@@ -17913,6 +17950,7 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
   signal?.addEventListener("abort", abandon, { once: true });
   const recoveryAccountingDeadline = ports.monotonicNow() + VERDICT_RECOVERY_ACCOUNTING_BUDGET_MS;
   try {
+    await drainUnsavedSubmissions(ports);
     // A create arriving during this pass waits for its own provisioning pass.
     // Queued handover creations admitted below remain part of this pass.
     const provisioningThrough = controllerPipelineRowOrder();

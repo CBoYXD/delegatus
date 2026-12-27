@@ -40,9 +40,21 @@ provider request. An admission that still cannot be saved runs no lookup and is
 not spent. An outcome that still cannot be saved, or that a pause or close
 fenced, is written onto the attempt it belongs to without moving the lane, and a
 session found late is kept without reviving a parked record. If the store
-refuses that too, the process holds the ending (at most 64) and its next pass
-saves it. A restart drops held endings, and the saved admission then reads as
-interrupted.
+refuses that too, the process holds the ending, and every later pass saves it
+whatever the lane's state, until it is saved or the record shows it is obsolete
+(custody given up, another submission, a receipt already there). No held ending
+is dropped for room: a job takes one of 64 slots before its lookup or
+submission and waits while all are taken. A restart drops held endings, and the
+saved admission then reads as interrupted.
+
+An ordinary storage error on the outcome write is not a provider answer. The
+decided outcome is kept, only its write is tried again, and
+`submissionRecovery.ended` names a storage error without the store's own text.
+
+The first dispatch's error is recorded on the matching journal even when a
+pause, or a recovery admitted by another process, has taken the record over
+meanwhile. It advances nothing and authorizes no fallback; adding it does not
+supersede a running recovery.
 
 The admission records the process that runs the lookup. A pass in another
 process leaves a live owner's recovery alone until the 20-second window closes.

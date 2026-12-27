@@ -10,17 +10,34 @@ export type UnsavedSubmission = {
   /** What the job tried to write; null when it ended before deciding. */
   outcome: CloudStageAttempt | null;
   ended: string;
+  /** What the first dispatch ended with; it is recorded whatever admission the record holds now. */
+  firstError?: string;
 };
 
 /**
  * Put an unsaved ending on the record that admitted the job, in place. It moves
  * no lane and sends nothing. False leaves the record alone: another submission,
- * another admission, custody already given up, or an outcome saved since.
+ * custody already given up, or, past the first diagnostic, another admission or
+ * an outcome saved since.
  */
 export function applyUnsavedSubmission(cloud: CloudStageAttempt, unsaved: UnsavedSubmission): boolean {
+  if (cloud.taskId || cloud.submissionAbandoned || cloud.claudeSubmission?.nonce !== unsaved.nonce) return false;
+  const noted = !!unsaved.firstError && noteFirstError(cloud, unsaved.firstError);
+  return applyEnding(cloud, unsaved) || noted;
+}
+
+/** Keep the first dispatch's error on the record. It decides nothing. */
+export function noteFirstError(cloud: CloudStageAttempt, firstError: string): boolean {
+  const recovery = cloud.submissionRecovery, error = joinCloudDiagnostics(firstError, cloud.error ?? firstError);
+  const changed = error !== cloud.error || !!recovery && !recovery.firstError;
+  cloud.error = error;
+  if (recovery) recovery.firstError ??= firstError;
+  return changed;
+}
+
+function applyEnding(cloud: CloudStageAttempt, unsaved: UnsavedSubmission): boolean {
   const { outcome, ended } = unsaved, recovery = cloud.submissionRecovery;
-  if (cloud.taskId || cloud.submissionAbandoned || cloud.claudeSubmission?.nonce !== unsaved.nonce
-    || recovery?.deadlineAt !== unsaved.deadlineAt) return false;
+  if (recovery?.deadlineAt !== unsaved.deadlineAt) return false;
   if (outcome?.taskId) {
     /* A receipt is kept even on a record that failed meanwhile, without reviving it. */
     cloud.taskId = outcome.taskId;
@@ -41,7 +58,7 @@ export function applyUnsavedSubmission(cloud: CloudStageAttempt, unsaved: Unsave
   if (cloud.phase !== "submitting" || recovery && recovery.state !== "running") return false;
   if (outcome) {
     cloud.phase = outcome.phase;
-    if (outcome.error) cloud.error = outcome.error;
+    if (outcome.error) cloud.error = joinCloudDiagnostics(cloud.error, outcome.error);
     cloud.submissionUnresolved = outcome.submissionUnresolved;
     cloud.fallbackEligible = outcome.fallbackEligible;
     cloud.failures = outcome.failures;
@@ -50,11 +67,25 @@ export function applyUnsavedSubmission(cloud: CloudStageAttempt, unsaved: Unsave
     const sessionId = outcome.claudeSubmission?.sessionId;
     if (sessionId && cloud.claudeSubmission && !cloud.claudeSubmission.sessionId) cloud.claudeSubmission.sessionId = sessionId;
   }
-  if (recovery) {
+  if (!recovery) return !!outcome;
+  {
     const decided = outcome?.submissionRecovery?.state;
     Object.assign(recovery, { state: decided && decided !== "running" ? decided : "unknown", ended });
   }
   return true;
+}
+
+/** What a submission's authority rests on. A first dispatch may add its error
+ * to a record a recovery already runs on; that changes no intent. */
+export function cloudIntent(cloud: CloudStageAttempt | undefined): string | undefined {
+  if (cloud?.phase !== "submitting") return JSON.stringify(cloud);
+  const rest: Partial<CloudStageAttempt> = { ...cloud };
+  delete rest.error;
+  if (rest.submissionRecovery) {
+    rest.submissionRecovery = { ...rest.submissionRecovery };
+    delete rest.submissionRecovery.firstError;
+  }
+  return JSON.stringify(rest);
 }
 
 /** Whether the journal proves that no stage input left the controller. The
@@ -73,21 +104,43 @@ export function joinCloudDiagnostics(first: string | undefined, next: string): s
   return first.includes(next) ? first : `${first}; ${next}`.slice(0, 2000);
 }
 
-/* Endings the store refused, held for the next pass of this process. A restart
-   loses them, and the durable admission then reads as interrupted. Shared by
-   module instances, like the job registry. */
-const UNSAVED_MAX = 64;
-const host = globalThis as typeof globalThis & { __llvUnsavedCloudSubmissions?: Map<string, UnsavedSubmission> };
+/* Endings the store refused, held until a later pass of this process saves them
+   or finds them obsolete. None is ever evicted: a job takes a slot before it
+   can produce one, and waits when all are taken. A restart loses them, and the
+   durable admission then reads as interrupted. Shared by module instances,
+   like the job registry. */
+export const UNSAVED_MAX = 64;
+const host = globalThis as typeof globalThis & {
+  __llvUnsavedCloudSubmissions?: Map<string, UnsavedSubmission>;
+  __llvCloudSubmissionSlots?: Set<string>;
+};
 const unsavedEndings = host.__llvUnsavedCloudSubmissions ??= new Map<string, UnsavedSubmission>();
+const slots = host.__llvCloudSubmissionSlots ??= new Set<string>();
 const key = (pipelineId: string, stageId: string, n: number) => JSON.stringify([statePath("pipelines"), pipelineId, stageId, n]);
+
+/** Room to hold one job's ending: its release, or null when all slots are taken. */
+export function reserveUnsavedSubmission(pipelineId: string, stageId: string, n: number): (() => void) | null {
+  const id = key(pipelineId, stageId, n);
+  if (!unsavedEndings.has(id) && !slots.has(id) && new Set([...unsavedEndings.keys(), ...slots]).size >= UNSAVED_MAX) return null;
+  slots.add(id);
+  return () => { slots.delete(id); };
+}
 
 export function holdUnsavedSubmission(pipelineId: string, stageId: string, n: number, unsaved: UnsavedSubmission): void {
   unsavedEndings.set(key(pipelineId, stageId, n), unsaved);
-  if (unsavedEndings.size > UNSAVED_MAX) unsavedEndings.delete(unsavedEndings.keys().next().value!);
 }
 
 export function heldUnsavedSubmission(pipelineId: string, stageId: string, n: number): UnsavedSubmission | undefined {
   return unsavedEndings.get(key(pipelineId, stageId, n));
+}
+
+/** Every ending held for the current state directory. */
+export function heldUnsavedSubmissions(): { pipelineId: string; stageId: string; n: number; unsaved: UnsavedSubmission }[] {
+  const root = statePath("pipelines");
+  return [...unsavedEndings].flatMap(([id, unsaved]) => {
+    const [directory, pipelineId, stageId, n] = JSON.parse(id) as [string, string, string, number];
+    return directory === root ? [{ pipelineId, stageId, n, unsaved }] : [];
+  });
 }
 
 export function releaseUnsavedSubmission(pipelineId: string, stageId: string, n: number): void {

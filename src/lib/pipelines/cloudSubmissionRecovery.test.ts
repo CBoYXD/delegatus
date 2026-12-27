@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { isCloudStageAttempt, type CloudStageAttempt } from "./cloudStage";
 import {
-  applyUnsavedSubmission, heldUnsavedSubmission, holdUnsavedSubmission, joinCloudDiagnostics,
-  releaseUnsavedSubmission, stageInputUnsent, type UnsavedSubmission,
+  applyUnsavedSubmission, cloudIntent, heldUnsavedSubmissions, holdUnsavedSubmission, joinCloudDiagnostics,
+  releaseUnsavedSubmission, reserveUnsavedSubmission, stageInputUnsent, type UnsavedSubmission,
 } from "./cloudSubmissionRecovery";
 
 const nonce = "b".repeat(32), deadlineAt = "2026-11-01T00:00:20.000Z";
@@ -67,11 +67,25 @@ test.each([
   expect(isCloudStageAttempt(cloud)).toBe(false);
 });
 
-test("held endings are bounded and the oldest goes first", () => {
-  const held = Array.from({ length: 65 }, (_, n) => n + 1);
-  for (const n of held) holdUnsavedSubmission("lane", "review", n, ending());
-  expect(heldUnsavedSubmission("lane", "review", 1)).toBeUndefined();
-  expect(heldUnsavedSubmission("lane", "review", 2)).toBeDefined();
+test("held endings are bounded by admission and none is dropped", () => {
+  const held = Array.from({ length: 64 }, (_, n) => n + 1);
+  const slots = held.map(n => reserveUnsavedSubmission("lane", "review", n)!);
+  for (const n of held) { holdUnsavedSubmission("lane", "review", n, ending()); slots[n - 1]!(); }
+  expect(reserveUnsavedSubmission("lane", "review", 65)).toBeNull();
+  /* The attempt that already holds a slot keeps it. */
+  reserveUnsavedSubmission("lane", "review", 1)!();
+  expect(heldUnsavedSubmissions()).toHaveLength(64);
+  releaseUnsavedSubmission("lane", "review", 1);
+  reserveUnsavedSubmission("lane", "review", 65)!();
   for (const n of held) releaseUnsavedSubmission("lane", "review", n);
-  expect(heldUnsavedSubmission("lane", "review", 65)).toBeUndefined();
+  expect(heldUnsavedSubmissions()).toHaveLength(0);
+});
+
+test("a first diagnostic is recorded whatever admission the record holds, and only once", () => {
+  const cloud = record(); delete cloud.error; delete cloud.submissionRecovery!.firstError;
+  const first: UnsavedSubmission = { nonce, deadlineAt: undefined, outcome: null, ended: "the lane changed", firstError: "first" };
+  expect(applyUnsavedSubmission(cloud, first)).toBe(true);
+  expect(cloud).toMatchObject({ error: "first", submissionRecovery: { state: "running", firstError: "first" } });
+  expect(applyUnsavedSubmission(cloud, first)).toBe(false);
+  expect(cloudIntent(cloud)).toBe(cloudIntent({ ...cloud, error: "other", submissionRecovery: { ...cloud.submissionRecovery!, firstError: "other" } }));
 });
