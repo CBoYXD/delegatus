@@ -127,6 +127,8 @@ export interface OrchestratorSeat {
       edited in between cannot change the text its first attempt sent. Absent
       on intents recorded before tables existed. */
   roleTable?: string | null;
+  /** A linked rotation freezes the launch format. In file mode only the link and safety fences travel inline. */
+  linkedRotation?: "with-core" | "link-only" | "file";
   /** Set on a rotation whose text tells its reader that the designation is
       still pending and how to confirm it (#5490). An intent recorded before
       that says the predecessor's authority is already gone. */
@@ -287,6 +289,7 @@ export function normalizeSeat(value: unknown): OrchestratorSeat | null {
     ...(typeof seat.telegramGrant === "boolean" ? { telegramGrant: seat.telegramGrant } : {}),
     ...(seat.firstRun === true ? { firstRun: true as const } : {}),
     mandate: seat.mandate,
+    ...(seat.linkedRotation === "with-core" || seat.linkedRotation === "link-only" || seat.linkedRotation === "file" ? { linkedRotation: seat.linkedRotation } : {}),
     ...(typeof seat.roleTable === "string" ? { roleTable: seat.roleTable } : {}),
     ...(seat.confirmsDesignation === true ? { confirmsDesignation: true as const } : {}),
     promptVersion: typeof seat.promptVersion === "number" && Number.isInteger(seat.promptVersion) ? seat.promptVersion : null,

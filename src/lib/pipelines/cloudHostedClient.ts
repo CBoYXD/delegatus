@@ -8,7 +8,7 @@ import path from "node:path";
 import { gunzipSync } from "node:zlib";
 import { createHash, randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
-import WebSocket from "ws";
+import type WebSocket from "ws";
 import { HostedCloudError, HostedSignedOut, HostedSubmitterUnknown, HostedHeadChanged, HostedSessionTimeout, HostedRpcRefusal, HostedEnvironmentOffline, HostedLoginChanged, HostedRateLimit, HostedRegistryConnectRefusal, HostedReplyTooLarge, hostedHttpFailure, hostedNetworkFailure, hostedPreparationFailure, hostedRpcFailure, scrubCloudText, cloudDiagnosticText, withoutSecrets,
   type HostedCloudFailure } from "./cloudHostedErrors";
 import { confirmedSignIns, signInMemory, type SignInMemory } from "./cloudSignIns";
@@ -18,6 +18,11 @@ import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { demandCloudEnvironment } from "@/lib/projects/cloudEnvironmentDemand";
 import { CLOUD_SAVE_COMMAND_MS, CLOUD_SAVE_STEP_MS, CLOUD_STAGE_TIMEOUT_MS, validCloudThreadReference, type CloudSignIn, type CloudStageClient, type CloudTaskAccess, type CloudTranscriptEntry, type CloudTranscriptPage } from "./cloudStage";
+
+// Bun hoists static imports of ws in the runtime-host bundle. Load it when
+// this module initializes, after the entry point has dispatched vacuum mode.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const HostedWebSocket = require("ws") as typeof WebSocket;
 
 // Desktop app protocol, verified against the hosted service; not a public API.
 const ENDPOINT = "https://codex-cloud-backend.chatgpt.com";
@@ -257,7 +262,7 @@ export class HostedConnection {
   }
   async open() {
     await new Promise<void>((resolve, reject) => {
-      if (this.ws.readyState === WebSocket.OPEN) return resolve();
+      if (this.ws.readyState === HostedWebSocket.OPEN) return resolve();
       const clean = () => {
         this.ws.off("open", opened); this.ws.off("error", failed); this.ws.off("close", closed);
         this.ws.off("unexpected-response", refused); this.input.signal.removeEventListener("abort", stopped);
@@ -304,7 +309,7 @@ export class HostedConnection {
 
 export const hostedCloudDependencies: HostedCloudDependencies = {
   authenticate,
-  socket: auth => new WebSocket(ENDPOINT.replace("https:", "wss:") + "/", ["codex-app-server", "codex-client.desktop", `openai-bearer.${auth.token}`], {
+  socket: auth => new HostedWebSocket(ENDPOINT.replace("https:", "wss:") + "/", ["codex-app-server", "codex-client.desktop", `openai-bearer.${auth.token}`], {
     headers: { "X-OpenAI-Product-Sku": "codex", ...(auth.account ? { "ChatGPT-Account-Id": auth.account } : {}) },
     handshakeTimeout: 15_000, perMessageDeflate: false, maxPayload: MAX_FRAME,
   }),
@@ -409,6 +414,8 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
     return client.rpc("command/exec", { environmentId: text(environment.environmentId, "environment instance missing"),
       processId, command: ["sh", "-lc", script], cwd: text(environment.cwd, "environment cwd missing"), outputBytesCap: 8192, timeoutMs });
   }
+  // A cloud container can need over four minutes to start: 400 waits of 3 s is 20 minutes.
+  const ENVIRONMENT_OFFLINE_RETRIES = 400;
   async function connectAndExecute(client: HostedConnection, environment: Row, script: string, scope: HostedCloudGuard) {
     // This exact registry-offline refusal proves no command was dispatched.
     // Unknown conflicts and transport loss are never replayed. Retries retain
@@ -419,7 +426,7 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
       try { const result = await execute(client, environment, script, processId); guard(scope); return result; }
       catch (error) {
         guard(scope);
-        if (!(error instanceof HostedEnvironmentOffline) || attempt >= 40) throw error;
+        if (!(error instanceof HostedEnvironmentOffline) || attempt >= ENVIRONMENT_OFFLINE_RETRIES) throw error;
         if (dependencies.waitForEnvironment) await dependencies.waitForEnvironment(scope.signal);
         else await delay(3_000, undefined, { signal: scope.signal });
         guard(scope);

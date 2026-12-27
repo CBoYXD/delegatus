@@ -106,8 +106,8 @@ answers `committed`, `pending` (with `recheckAfterSeconds` and `giveUpAt`),
 times, a minute apart, and ends its turn on any other answer. A designation
 that commits later wakes it through the tick.
 A pending rotation recorded before this text existed is composed again when no
-launch was ever admitted under its key. An admitted launch keeps the text its
-request digest was taken from.
+launch was ever admitted under its key, with a role table and link format of
+its own. An admitted launch keeps the text its request digest was taken from.
 
 **Bounds of automatic rotation.** The hour of cooldown follows a failed
 attempt only. After three automatic replacements in a row of seats that did no
