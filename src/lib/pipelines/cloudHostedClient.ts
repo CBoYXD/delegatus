@@ -24,6 +24,12 @@ const HostedWebSocket = require("ws") as typeof WebSocket;
 // Desktop app protocol, verified against the hosted service; not a public API.
 const ENDPOINT = "https://codex-cloud-backend.chatgpt.com";
 const MAX_FRAME = 16 * 1024 * 1024;
+/** How long a new container is waited for: the registry answers
+ * `environment_offline` while it is still pending or starting. Inside the
+ * stage's 30-minute preparation deadline. */
+export const CLOUD_CONNECT_WAIT_MS = 20 * 60_000;
+const CLOUD_CONNECT_INTERVAL_MS = 3_000;
+export const CLOUD_CONNECT_MAX_WAITS = CLOUD_CONNECT_WAIT_MS / CLOUD_CONNECT_INTERVAL_MS;
 /** Diff bytes per container read: 8,000 base64 characters, inside the 8,192 output cap. */
 export const DIFF_CHUNK_BYTES = 6000;
 type Row = Record<string, unknown>;
@@ -384,15 +390,16 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
     // This exact registry-offline refusal proves no command was dispatched.
     // Unknown conflicts and transport loss are never replayed. Retries retain
     // the thread, environment and the controller's persisted stage deadline.
-    const processId = dependencies.uuid();
+    // The count bounds the waits; the clock also counts slow provider replies.
+    const processId = dependencies.uuid(), giveUpAt = performance.now() + CLOUD_CONNECT_WAIT_MS;
     for (let attempt = 0; ; attempt++) {
       guard(scope);
       try { const result = await execute(client, environment, script, processId); guard(scope); return result; }
       catch (error) {
         guard(scope);
-        if (!(error instanceof HostedEnvironmentOffline) || attempt >= 40) throw error;
+        if (!(error instanceof HostedEnvironmentOffline) || attempt >= CLOUD_CONNECT_MAX_WAITS || performance.now() >= giveUpAt) throw error;
         if (dependencies.waitForEnvironment) await dependencies.waitForEnvironment(scope.signal);
-        else await delay(3_000, undefined, { signal: scope.signal });
+        else await delay(CLOUD_CONNECT_INTERVAL_MS, undefined, { signal: scope.signal });
         guard(scope);
       }
     }

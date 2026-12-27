@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import type WebSocket from "ws";
-import { DIFF_CHUNK_BYTES, createHostedCloudStageClient, CloudSubmissionNotStartedError, hostedCloudPrincipal, type HostedCloudDependencies } from "./cloudHostedClient";
+import { CLOUD_CONNECT_MAX_WAITS, CLOUD_CONNECT_WAIT_MS, DIFF_CHUNK_BYTES, createHostedCloudStageClient, CloudSubmissionNotStartedError, hostedCloudPrincipal, type HostedCloudDependencies } from "./cloudHostedClient";
 import { HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, HostedRpcRefusal } from "./cloudHostedErrors";
 import { createCloudTranscriptReader } from "./cloudTranscript";
 import type { Pipeline } from "./types";
@@ -809,6 +809,41 @@ test("deferred registry connect waits on the same environment before one work tu
   expect(f.frames.at(-1)?.method).toBe("turn/start");
 });
 
+test("a container that answers after more than 40 refusals gets exactly one work turn", async () => {
+  let waits = 0, commands = 0;
+  const f = fixture({ waitForEnvironment: async () => { waits++; } });
+  f.respond((frame, socket) => {
+    if (frame.method === "command/exec" && ++commands < 100) {
+      socket.receive({ id: frame.id, error: { code: -32602, message: offlineMessage } });
+      return;
+    }
+    return f.original(frame, socket);
+  });
+  const result = await f.client.submit(f.input);
+  expect(result.taskId).toBe(thread.id);
+  expect(waits).toBe(99);
+  expect(f.frames.filter(frame => frame.method === "command/exec")).toHaveLength(100);
+  expect(f.frames.filter(frame => frame.method === "thread/start")).toHaveLength(1);
+  expect(f.frames.filter(frame => frame.method === "turn/start")).toHaveLength(1);
+});
+
+test("slow refusals end the wait after twenty minutes of elapsed time", async () => {
+  let elapsed = 0, waits = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => elapsed);
+  try {
+    const f = fixture({ waitForEnvironment: async () => { waits++; elapsed += CLOUD_CONNECT_WAIT_MS / 4; } });
+    f.respond((frame, socket) => {
+      if (frame.method === "command/exec") { socket.receive({ id: frame.id, error: { code: -32602, message: offlineMessage } }); return; }
+      return f.original(frame, socket);
+    });
+    const error = await f.client.submit(f.input).catch(error => error);
+    expect(error.environmentFailure).toBe("environment_offline");
+    expect(waits).toBe(4);
+    expect(f.frames.filter(frame => frame.method === "command/exec")).toHaveLength(5);
+    expect(f.frames.some(frame => frame.method === "turn/start")).toBe(false);
+  } finally { clock.mockRestore(); }
+});
+
 test.each(["exhausted", "cancelled", "superseded"] as const)("deferred registry connect %s never starts a turn", async outcome => {
   let waits = 0;
   const f = fixture({ waitForEnvironment: async signal => {
@@ -824,8 +859,8 @@ test.each(["exhausted", "cancelled", "superseded"] as const)("deferred registry 
   const error = await f.client.submit(f.input).catch(error => error);
   expect(error).toBeInstanceOf(CloudSubmissionNotStartedError);
   expect(error.environmentFailure).toBe(outcome === "exhausted" ? "environment_offline" : undefined);
-  expect(waits).toBe(outcome === "exhausted" ? 40 : 1);
-  expect(f.frames.filter(frame => frame.method === "command/exec")).toHaveLength(outcome === "exhausted" ? 41 : 1);
+  expect(waits).toBe(outcome === "exhausted" ? CLOUD_CONNECT_MAX_WAITS : 1);
+  expect(f.frames.filter(frame => frame.method === "command/exec")).toHaveLength(outcome === "exhausted" ? CLOUD_CONNECT_MAX_WAITS + 1 : 1);
   expect(f.frames.some(frame => frame.method === "turn/start")).toBe(false);
   expect(f.sockets.every(socket => socket.readyState === 3)).toBe(true);
 });
@@ -860,7 +895,7 @@ test("a known offline cause with private diagnostic detail retries without publi
   const error = await f.client.submit(f.input).catch(error => error);
   expect(error.environmentFailure).toBe("environment_offline");
   expect(error.message).not.toContain("private-header"); expect(error.message).not.toContain("private-body");
-  expect(f.frames.filter(frame => frame.method === "command/exec")).toHaveLength(41);
+  expect(f.frames.filter(frame => frame.method === "command/exec")).toHaveLength(CLOUD_CONNECT_MAX_WAITS + 1);
   expect(f.frames.some(frame => frame.method === "turn/start")).toBe(false);
 });
 
