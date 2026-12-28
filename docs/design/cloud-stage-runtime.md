@@ -225,7 +225,8 @@ To continue from partial work instead, the seat can publish a commit explicitly.
    - A task on the runtime that owns it: run `retry-stage` first, with the lane
      worktree on that head, so the original task is collected. When it cannot be
      collected any more, give it up with `override-stage` to another runtime and
-     then `retry-stage`.
+     then `retry-stage`, or, for a finished Codex Cloud turn with no saved diff,
+     with `resolve-decision` (see "Leaving cloud custody").
    - A task whose stage was moved to another runtime: `retry-stage` now abandons
      the task, ignores its result and starts a new attempt there. To collect it,
      return the stage to its original runtime with `override-stage` first.
@@ -471,3 +472,32 @@ old task as abandoned (`cloud.submissionAbandoned`, shown as `custodyReleased`
 in the stage read) and starts attempt N+1 on the stage's current runtime. The
 remote task is never polled again and its result is ignored. Without an
 override, `retry-stage` keeps collecting from the original task.
+
+**Giving up an uncollectable Codex Cloud task on its own runtime (#5666).** A
+writer's task whose turn has ended but whose diff can no longer be collected
+would otherwise be reattached by every `retry-stage`, so an edit to the stage
+never runs. `resolve-decision` releases it when all of these hold:
+
+- the lane is parked (`needs_decision`) on the attempt that owns the task;
+- the last observation says the turn ended;
+- no verified diff is saved on the record or kept on this machine;
+- the export ended without a diff (`cloud.save.ended`: the container stayed
+  offline, the export was refused five times or the reviewed head moved), or
+  `retry-stage` refuses the recorded evidence;
+- no collection job is running for the lane.
+
+The creator, the project's current seat or the operator sends the reason in
+`answer` with `expectedStageId`, `expectedAttempt`, `expectedRevision` and a
+`clientRequestId`. The release records the reason, sets
+`cloud.submissionAbandoned` and starts nothing. `retry-stage` then starts attempt
+N+1 on Codex Cloud from the current stage definition. The old attempt keeps its
+task, stored result and export error, and nothing it produces is applied. A
+turn still running, an export still being retried (an outage never ends one), an
+unknown submission and a read-only task (its message is read from the thread
+record) stay held; `override-stage` to another runtime remains the way to give
+those up where `retry-stage` allows it.
+
+A held attempt is also named where the difference matters: a refused
+`resolve-decision` says whether `retry-stage` collects the original task or
+starts a new attempt, and the receipt of an `override-stage` that keeps Codex
+Cloud says the held attempt will not run the edit.
