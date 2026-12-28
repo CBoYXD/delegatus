@@ -56,23 +56,29 @@ export type ClaudeCloudDependencies = {
   /** Test seam; production admission queues the complete allowed project pool. */
   queueTaskPreparation?: (project: string, assertCurrent: () => void) => void;
 };
-type Event = { sequence: number; type: string; payload: Row; at?: number; source?: string };
+/** `sentBy` is the row's own record of the account that sent the message. */
+type Event = { sequence: number; type: string; payload: Row; at?: number; source?: string; sentBy?: string };
 type Read = "events" | "session" | "session list";
 
 const record = (value: unknown): Row => value && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
 /** What a reply must hold to say anything; a list of sessions is judged by its caller. */
 const HOLDS: Record<Read, (body: Row) => boolean> = {
-  events: body => Array.isArray(body.data),
-  session: body => typeof record(body.response_shape ?? body).status === "string",
+  /* An empty page is an answer. One whose rows are all unreadable is not, while an unknown event type is. */
+  events: body => Array.isArray(body.data) && (!body.data.length || body.data.some(row =>
+    Number.isFinite(Number(record(row).sequence_num)) && typeof record(record(row).payload).type === "string")),
+  session: body => { const status = record(body.response_shape ?? body).status; return typeof status === "string" && !!status.trim(); },
   "session list": () => true,
 };
 const KEY_NAMES = 8;
-/** What came back, with none of it: the JSON type, and for an object its field
- * names. A key that is no plain name may be an id, so it is only counted. */
+/** Field names of the shapes read here and of error envelopes. Any other key may
+ * be an id or a person's name, so it is only counted. */
+const SCHEMA_KEYS = new Set(["code", "config", "created_at", "data", "detail", "error", "events", "has_more", "id", "message", "next_cursor", "object",
+  "reason", "request_id", "response_shape", "resume_cursor", "resume_token", "status", "title", "type", "updated_at"]);
+/** What came back, with none of it: the JSON type, and for an object its known field names. */
 function replyShape(value: unknown): string {
   if (value === null || typeof value !== "object") return `JSON ${value === null ? "null" : typeof value}`;
   if (Array.isArray(value)) return "JSON array";
-  const keys = Object.keys(value), named = keys.filter(key => /^[A-Za-z_]{1,32}$/.test(key)).slice(0, KEY_NAMES);
+  const keys = Object.keys(value), named = keys.filter(key => SCHEMA_KEYS.has(key)).slice(0, KEY_NAMES);
   const more = keys.length - named.length;
   return `JSON object with keys ${named.join(", ") || "none named"}${more ? ` and ${more} more` : ""}`;
 }
@@ -179,8 +185,10 @@ const readBy = (result: Event): unknown[] => [result.payload.user_message_uuid,
  * session's own harness wrote to wake or steer it. */
 function sentToSession(event: Event): boolean {
   const { payload } = event;
-  if (event.type !== "user" || event.source === "worker" || payload.tool_use_result !== undefined || payload.parent_tool_use_id
-    || payload.isSynthetic === true || payload.isMeta === true) return false;
+  if (event.type !== "user" || event.source === "worker" || payload.tool_use_result !== undefined || payload.parent_tool_use_id) return false;
+  /* An account sent it, whatever its text or payload claims to be. */
+  if (event.sentBy) return true;
+  if (payload.isSynthetic === true || payload.isMeta === true) return false;
   const origin = typeof payload.origin === "string" ? payload.origin : record(payload.origin).kind;
   const text = userText(event);
   return origin !== "task-notification" && origin !== "task" && text !== null && !text.trimStart().startsWith("<task-notification>");
@@ -189,14 +197,14 @@ function sentToSession(event: Event): boolean {
 const systemEvent = (event: Event, subtype: string) => event.type === "system" && event.payload.subtype === subtype;
 const taskList = (event: Event) => systemEvent(event, "background_tasks_changed") && Array.isArray(event.payload.tasks);
 
-/** Whether background work ran at `events[end]`. The newest full list the session
- * had reported says so; without any list, a background task it started and had
- * not reported ended does. Ambient tasks are the CLI's own. */
+/** Whether background work ran at `events[end]`: the newest full list the
+ * session had reported, or nothing, followed by every start and end it reported
+ * after that. Ambient tasks are the CLI's own. */
 function holdsBackgroundWork(events: Event[], end: number): boolean {
-  const known = events.slice(0, end + 1), list = known.findLast(taskList);
-  if (list) return (list.payload.tasks as unknown[]).some(task => record(task).ambient !== true);
-  const open = new Set<unknown>();
-  for (const event of known) {
+  const known = events.slice(0, end + 1), at = known.findLastIndex(taskList);
+  const listed = at < 0 ? [] : known[at]!.payload.tasks as unknown[];
+  const open = new Set<unknown>(listed.filter(task => record(task).ambient !== true).map(task => record(task).task_id ?? task));
+  for (const event of known.slice(at + 1)) {
     if (systemEvent(event, "task_started") && event.payload.ambient !== true && event.payload.is_backgrounded !== false) open.add(event.payload.task_id);
     else if (systemEvent(event, "task_notification")) open.delete(event.payload.task_id);
   }
@@ -219,9 +227,9 @@ function nextOwnTurn(events: Event[], after: number, others: Set<unknown>): { fr
 /** Binds a follow-up: the receipt token appears only in the header this client generated. */
 const carriesPart = (event: Event, token: string) => event.type === "user" && (userText(event)?.slice(0, 400).includes(`token ${token},`) ?? false);
 
-/** The session's running totals, from its newest `result` that reports any: a
- * later turn can report more than the one bound to the receipt, and a crashed
- * one can report nothing. */
+/** The session's running totals, from the newest `result` among `events` that
+ * reports any: a crashed turn can report nothing. A bound turn passes the events
+ * up to its own result, so later turns never count towards it. */
 function sessionUsage(events: Event[], now: number): CloudSessionUsage | undefined {
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index]!;
@@ -230,6 +238,10 @@ function sessionUsage(events: Event[], now: number): CloudSessionUsage | undefin
     if (models.length) return { at: Number.isFinite(event.at) ? event.at! : now, models };
   }
 }
+
+/** The bound turn's totals; while no turn is bound, the session's. */
+const turnUsage = (events: Event[], bound: ReturnType<typeof boundTurn>, now: number) =>
+  sessionUsage("end" in bound ? events.slice(0, bound.end + 1) : events, now);
 
 const partHeader = (lead: string, nonce: string, token: string, text: string) => `${lead}, nonce ${nonce}, token ${token}, sha256 ${sha256(text)}`;
 
@@ -248,15 +260,19 @@ const answers = (text: string) => fencedBlocks(text).some(block => /"status"\s*:
  * note while work still runs, or when a verdict, readable or not, came later
  * without the receipt. `after` stops at the result and starts with its turn, so
  * nothing run earlier or later can stand for the diff it describes. */
-function boundTurn(events: Event[], token: string): { state: "pending" } | { state: "failed"; error: string; running?: true } | { state: "completed"; message: string; model: string | null; after: Event[] } {
+function boundTurn(events: Event[], token: string): { state: "pending" } | { state: "failed"; error: string; end: number; running?: true }
+  | { state: "completed"; message: string; model: string | null; after: Event[]; end: number } {
   const start = events.findIndex(event => carriesPart(event, token));
   if (start < 0) return { state: "pending" };
   const others = new Set(events.slice(start + 1).filter(sentToSession).map(event => event.payload.uuid).filter(uuid => typeof uuid === "string"));
-  for (let turnEnds = { from: start, end: ownResult(events, start) }; turnEnds.end >= 0; turnEnds = nextOwnTurn(events, turnEnds.end, others)) {
+  /* A queued part's event can precede the end of the turn that was running: that turn is not the part's. */
+  const own = ownResult(events, start);
+  const from = Math.max(start, events.slice(0, Math.max(own, 0)).findLastIndex(event => event.type === "result"));
+  for (let turnEnds = { from, end: own }; turnEnds.end >= 0; turnEnds = nextOwnTurn(events, turnEnds.end, others)) {
     const { from, end } = turnEnds;
     const result = events[end]!, turn = events.slice(from + 1, end);
     if (result.payload.is_error === true || (result.payload.subtype !== undefined && result.payload.subtype !== "success")) {
-      return { state: "failed", error: `Claude Cloud turn ended with ${String(result.payload.subtype ?? "an error")}: ${String(result.payload.result ?? "").slice(0, 500)}`,
+      return { state: "failed", end, error: `Claude Cloud turn ended with ${String(result.payload.subtype ?? "an error")}: ${String(result.payload.result ?? "").slice(0, 500)}`,
         ...(holdsBackgroundWork(events, events.length - 1) ? { running: true as const } : {}) };
     }
     const working = holdsBackgroundWork(events, end);
@@ -265,9 +281,9 @@ function boundTurn(events: Event[], token: string): { state: "pending" } | { sta
     const note = receipt && !answers(assistantText(receipt)!) && (working || later.some(event => event.type === "assistant" && answers(assistantText(event) ?? "")));
     if (receipt && !note) {
       const model = record(receipt.payload.message).model;
-      return { state: "completed", message: assistantText(receipt)!.split("\n").slice(1).join("\n").trimStart(), model: typeof model === "string" ? model : null, after: turn.slice(0, at) };
+      return { state: "completed", message: assistantText(receipt)!.split("\n").slice(1).join("\n").trimStart(), model: typeof model === "string" ? model : null, after: turn.slice(0, at), end };
     }
-    if (!working) return { state: "failed", error: "Claude Cloud session ended its turn without the receipt of the last input part" };
+    if (!working) return { state: "failed", end, error: "Claude Cloud session ended its turn without the receipt of the last input part" };
   }
   return { state: "pending" };
 }
@@ -375,10 +391,10 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
       const query = new URLSearchParams({ limit: String(EVENTS_PAGE), sort_order: "desc", ...(cursor ? { cursor } : {}) });
       const body = await read(account, signal, `/v1/code/sessions/${encodeURIComponent(sessionId)}/events?${query}`, "events", fence);
       for (const row of body.data as unknown[]) {
-        const payload = record(record(row).payload), source = record(row).source;
+        const payload = record(record(row).payload), source = record(row).source, sentBy = record(row).sent_by_account_id;
         const sequence = Number(record(row).sequence_num);
         if (!Number.isFinite(sequence) || typeof payload.type !== "string") continue;
-        seen.push({ sequence, type: payload.type, payload, at: Date.parse(String(record(row).created_at)), ...(typeof source === "string" ? { source } : {}) });
+        seen.push({ sequence, type: payload.type, payload, at: Date.parse(String(record(row).created_at)), ...(typeof source === "string" ? { source } : {}), ...(typeof sentBy === "string" && sentBy ? { sentBy } : {}) });
       }
       seen.sort((left, right) => left.sequence - right.sequence);
       cursor = typeof body.next_cursor === "string" && body.next_cursor ? body.next_cursor : null;
@@ -516,9 +532,8 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
     poll: async input => {
       const { sessionId, token } = sessionOf(input);
       input.assertCurrent();
-      const reaches = reachesTurn(token);
-      const events = await eventsBack(input.account, input.signal, sessionId, found => !found.some(event => event.type === "result") || reaches(found));
-      const bound = boundTurn(events, token), usage = sessionUsage(events, dependencies.now());
+      const events = await eventsBack(input.account, input.signal, sessionId, reachesTurn(token));
+      const bound = boundTurn(events, token), usage = turnUsage(events, bound, dependencies.now());
       const spent = usage ? { usage } : {};
       if (bound.state === "completed") return { state: "completed", model: bound.model, ...spent };
       const failed = bound.state === "failed" ? { state: "failed" as const, error: bound.error, model: null, ...spent } : null;
@@ -673,10 +688,8 @@ export function createClaudeCloudStageClient(overrides: Partial<ClaudeCloudDepen
     const { sessionId, token } = sessionOf(input);
     input.assertCurrent();
     const events = await eventsBack(input.account, input.signal, sessionId, reachesTurn(token));
-    // A turn can have ended since the poll, so its totals can be larger.
-    const usage = sessionUsage(events, dependencies.now());
+    const bound = boundTurn(events, token), usage = turnUsage(events, bound, dependencies.now());
     if (usage) input.onUsage?.(usage);
-    const bound = boundTurn(events, token);
     if (bound.state !== "completed") throw new HostedCloudError("Claude Cloud final message is not bound to the last input part", "invalid");
     return bound;
   }

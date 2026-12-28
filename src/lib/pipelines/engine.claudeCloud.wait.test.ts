@@ -279,11 +279,13 @@ test.each([
 // other failed read. It says nothing about the remote turn.
 const PROSE = "a harmless sentence about gardens";
 const unreadable: [string, "session" | "events", string, () => Response][] = [
+  ["an events page of null rows", "events", "events read returned an unreadable reply (HTTP 200, JSON object with keys data)", () => Response.json({ data: [null] })],
+  ["an empty session status", "session", "session read returned an unreadable reply (HTTP 200, JSON object with keys status)", () => Response.json({ status: "" })],
   ["a session body that fails to arrive", "session", "session read failed while reading its body (HTTP 200)", () => new Response(new ReadableStream({ start(stream) { stream.error(new Error(PROSE)); } }))],
   ["an empty events body", "events", "events read returned an unreadable reply (HTTP 200, empty body)", () => new Response("")],
   ["a session body that is not JSON", "session", "session read returned an unreadable reply (HTTP 200, body is not JSON)", () => new Response(PROSE)],
-  ["a session record of another shape", "session", "session read returned an unreadable reply (HTTP 200, JSON object with keys notice)", () => Response.json({ notice: PROSE })],
-  ["an events reply of another shape", "events", "events read returned an unreadable reply (HTTP 200, JSON object with keys queued)", () => Response.json({ queued: PROSE })],
+  ["a session record of another shape", "session", "session read returned an unreadable reply (HTTP 200, JSON object with keys none named and 1 more)", () => Response.json({ notice: PROSE })],
+  ["an events reply of another shape", "events", "events read returned an unreadable reply (HTTP 200, JSON object with keys none named and 1 more)", () => Response.json({ queued: PROSE })],
 ];
 
 /** Replace the replies of one of the two reads a poll makes. */

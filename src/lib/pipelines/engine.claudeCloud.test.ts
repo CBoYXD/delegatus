@@ -712,7 +712,7 @@ test("a session that reports no totals is not counted, and no zero row stands fo
   } finally { fake.stop(); }
 });
 
-test("a retry that re-attaches to the session replaces its figure with the larger total", async () => {
+test("a retry that re-attaches to the session keeps the bound turn's figure, whatever a later turn spent", async () => {
   const { h, fake } = await fixture({ sessionId: "cse_retried0001", modelUsage: sessionTotals(1), stages: [{ ...reviewer, model: "sonnet" }],
     task: { enabled: true, job_config: { ccr: { session_context: { sources: [{ git_repository: { url: "https://github.com/sample/project" } }] } } } } });
   try {
@@ -723,14 +723,14 @@ test("a retry that re-attaches to the session replaces its figure with the large
     for (let retry = 0; retry < 2; retry++) {
       expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
       for (let i = 0; i < 6 && advancing(); i++) { h.advanceWallClock(30_000); await step(h); }
-      expect(laneUsage()).toEqual(laneTotals(3));
+      expect(laneUsage()).toEqual(laneTotals(1));
     }
     expect(fake.runCalls()).toBe(1);
   } finally { fake.stop(); }
 });
 
-test("later result between poll and final read grows session once without extra requests", async () => {
-  /** One builder stage; `later` is the total a result reports just before each of the two reads that follow the poll. */
+test("a later turn between the poll and the final read adds nothing to the stage's figure", async () => {
+  /** One builder stage; `later` is the total an unrelated turn reports just before each of the two reads that follow the poll. */
   const run = async (sessionId: string, later: { final: number; diff: number }) => {
     const native = await realProvisioningRepo(`claude-cloud-usage-${sessionId.slice(4)}`);
     try {
@@ -761,11 +761,11 @@ test("later result between poll and final read grows session once without extra 
     } finally { await settlePipelineControllerJobs(); fs.rmSync(native.root, { recursive: true, force: true }); }
   };
   const grown = await run("cse_grown0001", { final: 3, diff: 5 });
-  expect(grown.seen).toEqual([grown.row(2), grown.row(3)]);
-  expect(grown.counted).toEqual(grown.row(5));
+  expect(grown.seen).toEqual([grown.row(2), grown.row(2)]);
+  expect(grown.counted).toEqual(grown.row(2));
   const repeated = await run("cse_repeated0001", { final: 2, diff: 2 });
   expect(repeated.counted).toEqual(repeated.row(2));
-  /* The poll, the final message and the diff: a larger total asks for nothing more. */
+  /* The poll, the final message and the diff: nothing more is asked. */
   expect([grown.reads, repeated.reads]).toEqual([3, 3]);
 }, 60_000);
 
@@ -971,5 +971,27 @@ test.each([
       expect(attempt().executionRuntime).toBe("cloud-then-local");
     } else expectSubmittedPark(s.h, "without the receipt");
     expect(s.fake.runCalls()).toBe(1);
+  } finally { s.fake.stop(); }
+});
+
+test("a failure an earlier version confirmed is read again on retry, and never submits a second session", async () => {
+  const s = await submittedSession(endsWaiting);
+  try {
+    for (let i = 0; i < 6 && !attempt()?.cloud?.taskId; i++) await s.stepAfter();
+    const record = lane(), saved = record.runs[0]!.attempts.at(-1)!;
+    Object.assign(saved.cloud!, { phase: "failed", error: "Claude Cloud session ended its turn without the receipt of the last input part", fallbackEligible: true, failureConfirmed: true });
+    delete saved.cloud!.failureVerified;
+    savePipelines([record]);
+    for (let i = 0; i < 6 && advancing(); i++) await s.stepAfter();
+    expectSubmittedPark(s.h, "reads the same session again");
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, s.h.ports)).error).toBeUndefined();
+    await s.settle();
+    expect(attempt().n).toBe(1);
+    expect(attempt().state).toBe("running");
+    s.wake();
+    await s.settle();
+    expect(attempt().verdict).toMatchObject({ status: "pass" });
+    expect(s.fake.runCalls()).toBe(1);
+    expect(s.fake.sent.filter(text => text.startsWith("Input part"))).toHaveLength(1);
   } finally { s.fake.stop(); }
 });

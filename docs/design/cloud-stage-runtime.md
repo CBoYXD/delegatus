@@ -303,7 +303,8 @@ A poll confirms failure only for a provider turn marked failed or interrupted,
 with an absent error or an error object containing a nonempty message. An error
 on another status or a malformed error parks with the receipt. A confirmed failed
 poll stores `failureConfirmed`; a legacy eligibility flag without that proof
-cannot release a known task. An explicit retry reconciles an unresolved receipt
+cannot release a known task. A submitted Claude record also needs
+`failureVerified`, because earlier versions confirmed every failed turn. An explicit retry reconciles an unresolved receipt
 under a fresh observation budget without submitting another turn. A completed
 result rejected for its missing or contradictory verdict permits a fresh attempt
 using the current stage definition and an eligible account, including a local runtime override; the old
@@ -495,10 +496,11 @@ session up, as under "Leaving cloud custody".
 
 **Unreadable replies.** For a session with a receipt, a body that fails to
 arrive, an empty body, a body that is not JSON and JSON of another shape, on the
-session record or its events, keep the last observation and use the budget of
+session record or its events (an empty status, or a page with rows and none
+usable, included), keep the last observation and use the budget of
 three consecutive failures above. A good read clears the count. The recorded
 reason names the read, the HTTP status and, for a JSON object, up to eight of
-its top-level key names; a key that is no plain field name is only counted, and
+its top-level key names; a key outside the known field names is only counted, and
 no value is recorded. Before a receipt nothing is retried that could submit
 twice.
 

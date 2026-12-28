@@ -50,6 +50,14 @@ export function terminalCloudResultRejected(attempt: PipelineStageAttempt): bool
   return cloud?.phase === "completed" && !cloud.fallback && cloud.result !== undefined && "failureReason" in cloud.result;
 }
 
+/** Whether the saved failure proves the remote execution ended. A Claude
+ * record written before #5648 confirmed every failed turn, so a submitted one
+ * without `failureVerified` proves nothing and is read again. */
+export function cloudFailureConfirmed(attempt: PipelineStageAttempt): boolean {
+  const cloud = attempt.cloud;
+  return !!cloud?.failureConfirmed && (attempt.effectiveRole.engine !== "claude" || !cloud.taskId || !!cloud.failureVerified);
+}
+
 /** The attempt still owns Cloud execution custody: a known task that has not
  * been collected, given up or confirmed failed, or a submission that may have
  * started one. Shared by retry-stage, which resumes that execution instead of
@@ -65,7 +73,7 @@ export function terminalCloudResultRejected(attempt: PipelineStageAttempt): bool
 export function ownsCloudExecution(attempt: PipelineStageAttempt): boolean {
   const cloud = attempt.cloud;
   if (!cloud || cloud.submissionAbandoned || cloud.fallback || attempt.verdict || terminalCloudResultRejected(attempt)) return false;
-  if (cloud.fallbackEligible && (!cloud.taskId || cloud.failureConfirmed)) return false;
+  if (cloud.fallbackEligible && (!cloud.taskId || cloudFailureConfirmed(attempt))) return false;
   return !!cloud.taskId || cloud.phase !== "reserved" && (cloud.phase === "submitting" || cloud.submissionUnresolved === true
     || cloud.submissionUnresolved === undefined && !!(cloud.accountId || attempt.accountId));
 }

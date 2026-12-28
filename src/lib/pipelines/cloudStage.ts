@@ -169,6 +169,8 @@ export type CloudStageAttempt = {
   /** Only a terminal failed observation releases custody of a known task, and
    * never one that says the session may still run. */
   failureConfirmed?: boolean;
+  /** The confirmation came from a read that checks for background work (#5648). */
+  failureVerified?: boolean;
   fallback?: { at: string; reason: string };
   /** Older provider-record reconstructions can omit shell edits. Keep them as evidence only. */
   patch?: { digest: string; tree: string; applied?: boolean; applying?: boolean; source?: "provider-record" };
@@ -303,6 +305,7 @@ export function isCloudStageAttempt(value: unknown): value is CloudStageAttempt 
     && (row.failures === undefined || Number.isSafeInteger(row.failures) && Number(row.failures) >= 0 && Number(row.failures) <= 3)
     && (row.fallbackEligible === undefined || typeof row.fallbackEligible === "boolean")
     && (row.failureConfirmed === undefined || typeof row.failureConfirmed === "boolean")
+    && (row.failureVerified === undefined || typeof row.failureVerified === "boolean")
     && (row.fallback === undefined || typeof record(row.fallback).reason === "string"
       && typeof record(row.fallback).at === "string" && Number.isFinite(Date.parse(String(record(row.fallback).at))))
     && (row.patch === undefined || /^[a-f0-9]{64}$/.test(String(record(row.patch).digest))

@@ -27,7 +27,7 @@ import { prepareCloudPatch, applyCloudPatch, pendingCloudDiff, type PreparedClou
 import { syncCloudTaskStart } from "./cloudTaskStart";
 import { FlowRetiredError, STAGE_RETIREMENT, hasRetiredStage } from "@/lib/flows/retirement";
 import { alignPipelineSkipHead, preparePipelineSetup, verifyPipelineSkipHead } from "./git";
-import { continuationPublicationUnsettled, continuesFailedHead, failedStageContinuationAttempt, headContinuationsOf, ownsCloudExecution, terminalCloudResultRejected, parkedReasonBeforeContinuation, PUBLICATION_PENDING_DETAIL, publishedContinuationBefore, unacceptedPublishedHeads, unconfirmedContinuationBefore } from "./headContinuation";
+import { continuationPublicationUnsettled, cloudFailureConfirmed, continuesFailedHead, failedStageContinuationAttempt, headContinuationsOf, ownsCloudExecution, terminalCloudResultRejected, parkedReasonBeforeContinuation, PUBLICATION_PENDING_DETAIL, publishedContinuationBefore, unacceptedPublishedHeads, unconfirmedContinuationBefore } from "./headContinuation";
 import { laneCheckoutPresent, restoreMissingLaneWorktree } from "./missingWorktree";
 import { projectSetupRecipe } from "@/lib/projects/setupRecipe";
 import { ensureStagePullRequest, stagePullRequestProducer, type StagePullRequestResult } from "./stagePullRequest";
@@ -12208,7 +12208,7 @@ async function reconcileStageAccountGuard(pipeline: Pipeline, stage: PipelineSta
   const cloud = attempt.cloud;
   if (cloud && !cloud.fallback) {
     const label = cloudLabel(attemptCloudRuntime(stage, attempt));
-    const unresolved = !(cloud.phase === "failed" && cloud.failureConfirmed)
+    const unresolved = !(cloud.phase === "failed" && cloudFailureConfirmed(attempt))
       && (cloud.taskId || cloud.phase === "submitting" || cloud.submissionUnresolved === true
         || cloud.phase === "failed" && cloud.submissionUnresolved === undefined && (cloud.accountId || attempt.accountId));
     if (unresolved) {
@@ -13138,7 +13138,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         if (observed.state === "failed") {
           cloud.phase = "failed"; cloud.error = hardenedRedact(observed.error).slice(0, 2000);
           // A session that may still run keeps custody, so no retry starts a second one beside it (#5648).
-          if (!observed.running) { cloud.fallbackEligible = true; cloud.failureConfirmed = true; }
+          if (!observed.running) { cloud.fallbackEligible = true; cloud.failureConfirmed = true; cloud.failureVerified = true; }
         }
         else if (observed.state === "completed") {
           // A retry that already holds the agent's final message keeps it: the
@@ -13193,7 +13193,7 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
         cloud.phase = "failed"; cloud.fallbackEligible = false;
         cloud.error = `${label} stage reached its observation limit at ${cloud.deadlineAt}; the remote task ${cloud.taskId} may still be running. retry-stage observes the same task again`;
       }
-      if (cloud.phase !== "failed") { delete cloud.error; delete cloud.fallbackEligible; delete cloud.failureConfirmed; }
+      if (cloud.phase !== "failed") { delete cloud.error; delete cloud.fallbackEligible; delete cloud.failureConfirmed; delete cloud.failureVerified; }
       await checkpoint(cloud);
     } catch (error) {
       // Control changes withdraw this job. Keep a known task receipt so a
@@ -13485,7 +13485,7 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
   }
   if (cloud.phase === "failed") {
     const reason = cloud.error ?? `${label} task failed`;
-    if (cloud.fallbackEligible && (!cloud.taskId || cloud.failureConfirmed)) return fallback(reason);
+    if (cloud.fallbackEligible && (!cloud.taskId || cloudFailureConfirmed(attempt))) return fallback(reason);
     // The submitted session is still held: say how to go on.
     return reject(runtime === "claude-cloud" && cloud.taskId ? `${reason}. retry-stage reads the same session again and starts no second one; select runtime local explicitly to run on this machine` : reason, reason);
   }
@@ -22013,7 +22013,7 @@ async function applyPipelinePatch(
           cloud.failures = 0;
           cloud.deadlineAt = new Date(unixMs(ports.now()) + cloudTaskDeadlineMs(attemptCloudRuntime(stage, attempt), attempt.effectiveRole.access)).toISOString();
           cloud.nextPollAt = ports.now();
-          delete cloud.error; delete cloud.fallbackEligible; delete cloud.failureConfirmed; delete cloud.save;
+          delete cloud.error; delete cloud.fallbackEligible; delete cloud.failureConfirmed; delete cloud.failureVerified; delete cloud.save;
           attempt.state = "running"; attempt.error = null; attempt.completedAt = null;
           setCursorState(pipeline, stage.id, "running");
           pipeline.state = "running"; pipeline.stateDetail = null;

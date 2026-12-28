@@ -1035,19 +1035,22 @@ setup actions are described in `docs/design/claude-cloud-auto-prepare.md`.
   and background work ran at its end, the attempt stays pending and each later
   turn is judged the same way: its own `result`, its own receipt, its own
   export. The first that carries the receipt is the bound turn, and the final
-  message, its model and the diff all come from it; usage stays the session's
-  newest totals. Later turns that answer somebody's follow-up never bind: a
-  message sent to the session marks the turn whose `result` lists it, or the
-  turn its event sits in. A turn that ends in an error fails. A turn without
+  message, its model, the diff and the usage all come from it. A queued part's
+  event can precede the end of the turn that was running, so the first turn
+  starts after the last such result. Later turns that answer somebody's
+  follow-up never bind: a message sent to the session marks the turn whose
+  `result` lists it, or the turn its event sits in. A row that names the sending
+  account (`sent_by_account_id`) is such a message, whatever its text says. A turn that ends in an error fails. A turn without
   the answer and with nothing running is a confirmed failure. While work runs,
   a message with the receipt and no verdict is a progress note.
 
   Which work runs is read at the turn's end: the newest
-  `system/background_tasks_changed` list the session had written, ignoring
-  `ambient` entries. Without any such list, a `task_started` with no
-  `task_notification` yet, ignoring ambient and foreground tasks. The walk back
-  through the events therefore goes on until it holds the last part and a list
-  from before the bound turn's end, or the whole session. A session that never
+  `system/background_tasks_changed` list the session had written, then every
+  `task_started` and `task_notification` after it, ignoring ambient and
+  foreground tasks. Without any list, those events alone. The walk back through
+  the events, the same for the poll, the final message and the diff, therefore
+  goes on until it holds the last part and a list from before the end of the
+  turn that read it, or the whole session. A session that never
   reports the end of its work stays pending until the stage's observation limit,
   then parks.
 
@@ -1112,8 +1115,10 @@ and S3 timings.
   contract as PR #3302's cloud stages. For Claude it starts with the receipt
   line and counts only when bound to the last part (4.4, Poll and read). It settles through `tickCloudStage` and
   the existing fail edges.
-- **Tokens:** a settling poll also returns `modelUsage` from the session's
-  newest `result` that reports any, and Activity counts it
+- **Tokens:** a settling poll also returns `modelUsage`, the session's running
+  totals as of the bound turn's `result` (the newest one up to it that reports
+  any), and Activity counts it. A later turn's spend is not the stage's. A
+  session that ends with no bound turn reports its newest totals
   (`docs/design/activity-token-usage.md` §4 rule 11).
 - **Diff (S4):** for build and fix stages, the runtime lines tell the session
   to run, as its last step: `git add -A`, `git diff --cached --binary <headSha>`
@@ -1179,6 +1184,10 @@ never runs a second session beside one that may still run:
 
 To run the stage here instead, move it with `override-stage runtime=local`, then
 `retry-stage`.
+
+A Claude failure is confirmed only when the record also says
+`failureVerified`. Earlier versions confirmed every failed turn, so their
+submitted records stay held and `retry-stage` reads the session again.
 
 The plan below had one policy for both providers, in `cloudStage.ts:
 cloudFallbackDecision(attempt, failure)`, using the classes checks already use.
