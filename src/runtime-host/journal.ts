@@ -1489,6 +1489,20 @@ export class RuntimeJournal {
           return { operationId, receipt: previous, replayed: true };
         }
       }
+      // On an admission nothing has claimed, the wait is noted in place, with no
+      // event or revision: a rolled-back release accepts only revision 1 as never
+      // dispatched, and only revision 2 as its later "lost" fence.
+      if (this.structuredHosts && command.kind === "send" && status === "queued"
+        && previous.revision === 1 && pristineJournalAdmission(previous) && previous.reason !== "input-window-full"
+        && details.reason === "input-window-full" && Object.keys(details).length === 1
+        && options.fromStatuses?.includes(previous.status)) {
+        const noted: RuntimeOperationReceipt = { ...previous, status, reason: details.reason,
+          at: new Date(this.now()).toISOString() };
+        this.db.query("UPDATE operations SET receipt_json = ? WHERE operation_id = ?").run(stableJson(noted), operationId);
+        this.db.query("UPDATE entities SET state_json = ? WHERE kind = 'operation' AND id = ?").run(stableJson(noted), operationId);
+        this.db.exec("COMMIT");
+        return { operationId, receipt: noted, replayed: false };
+      }
       // Acquire automatic retirement inside the same transaction as admission.
       // A queued kill carries no reservation; delivering excludes new work.
       if (status === "delivering" && command.kind === "kill" && command.onlyIfIdle) {

@@ -21,7 +21,7 @@ import { deepFreeze } from "@/lib/deepFreeze";
 import { projectAliasResolver, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { shortId } from "@/lib/shortIds";
-import { childFactsSkipReason, seatTickCatchUp, seatTickSignalVersion } from "./seatTick";
+import { childFactsSkipReason, releaseSettledSignalVersion, seatTickCatchUp, seatTickSignalVersion } from "./seatTick";
 import { pendingAutonomyReports } from "./autonomy";
 import { withdrawRuntimeWake } from "@/lib/orchestrator/seatChannel";
 import { defaultSeatTickAdmissionSources } from "./seatTickAdmissionSources";
@@ -3812,18 +3812,12 @@ async function gatherSeatTickInputWork(
     // Previous releases used the ordinary signal digest. A first rotation
     // can already have filtered it from this tick's view of the stored row.
     const prior = persisted?.itemsShown ?? state.itemsShown;
-    const digest = (value: unknown) => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
     for (const run of release.history) {
       const id = `release-settled:${run.key}:${run.at}`;
       const label = `Release ${run.outcome}; task ${run.taskId}, lane ${run.pipelineId}. Read its stage summaries for any product defect seen in the README pictures.`;
       retained.add(id);
-      if (!shown.has(id) && prior?.length) {
-        const legacy = `${digest(["signal", id])}@${digest([label, null])}`;
-        if (prior.includes(legacy)) {
-          shown.delete(legacy);
-          shown.add(id);
-        }
-      }
+      // The older receipt stays beside the id: a rollback reads only that one.
+      if (!shown.has(id) && prior?.includes(releaseSettledSignalVersion(id, label))) shown.add(id);
       if (now - run.at <= policy.backlogAfterMs) releaseAlerts.push({ kind: "release-settled", id, label });
     }
     if (shown.size) state = { ...state, itemsShown: [...shown].filter(item => !item.startsWith("release-settled:") || retained.has(item)) };

@@ -93,5 +93,6 @@ test("a shortened line credits only the settlement whose full identity reached t
   const landed = seatTickWakeCommit({ ...state, outstandingWake: wake }, wake.commit, now);
   const retry = prepare({ ...check, now: nextCheck, state: landed });
   expect(retry.verdict.items.map(item => item.id)).toEqual([second.id]);
-  expect(wake.commit.itemLines?.map(item => item.line)).toEqual([line]);
+  // One line credits the run id and the signal digest a rolled-back release reads.
+  expect(wake.commit.itemLines?.map(item => item.line)).toEqual([line, line]);
 });

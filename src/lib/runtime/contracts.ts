@@ -346,9 +346,10 @@ export interface RuntimeOperationReceipt {
 }
 export type RuntimeReceipt = RuntimeOperationReceipt;
 
-/** A window annotation can be the sole transition since admission. A claim
- * followed by any requeue costs at least two revisions, even if it carries
- * the same wait reason. Keep older ambiguous receipts fenced. */
+/** Revision 1 is an admission nothing has claimed; a window wait is noted on
+ * it in place. Journals written before that hold the note as revision 2. A
+ * claim followed by any requeue costs at least two revisions, even if it
+ * carries the same wait reason. Keep older ambiguous receipts fenced. */
 export function pristineJournalAdmission(receipt: {
   kind?: string; status: string; revision?: number; reason?: string | null; deliveryUnverified?: boolean;
 } | null | undefined): boolean {

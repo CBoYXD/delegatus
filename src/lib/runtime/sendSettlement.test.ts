@@ -818,11 +818,15 @@ test.each([{ claimed: false }, { claimed: true }])("window wait preserves settle
     if (claimed) active.journal.transitionOperation(operationId, "delivering");
     active.journal.transitionOperation(operationId, "queued", { reason: "input-window-full" },
       { fromStatuses: [claimed ? "delivering" : "queued"] });
+    // A release without the window wait accepts only revision 1 as never dispatched.
+    expect(active.journal.operationResult(operationId)?.receipt.revision).toBe(claimed ? 3 : 1);
     const answer = await resolveSendReceipt(operationId, {
       registry: active.registry, client: active.client, now: () => now + SETTLEMENT_WINDOW_MS + 1,
     });
     expect(answer).toMatchObject({ state: "failed", duplicateRisk: claimed,
       reason: claimed ? SEND_UNVERIFIED_REASON : SEND_LOST_REASON, resend: claimed ? "verify-first" : "safe" });
+    // The same release proves a lost send only from a revision-2 fence.
+    expect(active.journal.operationResult(operationId)?.receipt.revision).toBe(claimed ? 4 : 2);
     expect(active.journal.effectBatch(100, ["runtime.send"])).toEqual([]);
   } finally { active.close(); setSystemTime(); }
 });

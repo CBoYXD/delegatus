@@ -5170,7 +5170,7 @@ test.each(["gone", "window-wait", "window-requeue", "unknown", "unreadable", "pu
       journal.transitionOperation(id, "queued");
     }
     const wait = journal.transitionOperation(id, "queued", { reason: "input-window-full" }, { fromStatuses: ["queued"] });
-    expect(wait.receipt.revision).toBe(mode === "window-wait" ? 2 : 4);
+    expect(wait.receipt.revision).toBe(mode === "window-wait" ? 1 : 4);
   }
   if (mode === "actuated") journal.transitionOperation(f.held.command.operationId, "delivering", {
     reason: "delivering-owner:earlier-executor@previous-writer" });

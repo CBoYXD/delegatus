@@ -366,7 +366,8 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
           await changeRunAsync(run.requestId, row => {
             if (row.leaseId !== held.leaseId || row.ownerPid !== held.ownerPid || row.ownerIdentity !== held.ownerIdentity
               || !row.ownerTurn || row.completionAccepted) return row;
-            lost = { ...row, ownerTurn: { ...row.ownerTurn, leaseLoss, completionAttempt: undefined } };
+            // completionAccepted: the settled mark a release without leaseLoss reads.
+            lost = { ...row, completionAccepted: true, ownerTurn: { ...row.ownerTurn, leaseLoss, completionAttempt: undefined } };
             return lost;
           }, Date.now() + 5000);
           if (lost) {
