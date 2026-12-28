@@ -828,8 +828,8 @@ test.each(["exhausted", "cancelled", "superseded"] as const)("deferred registry 
   const error = await f.client.submit(f.input).catch(error => error);
   expect(error).toBeInstanceOf(CloudSubmissionNotStartedError);
   expect(error.environmentFailure).toBe(outcome === "exhausted" ? "environment_offline" : undefined);
-  expect(waits).toBe(outcome === "exhausted" ? 40 : 1);
-  expect(f.frames.filter(frame => frame.method === "command/exec")).toHaveLength(outcome === "exhausted" ? 41 : 1);
+  expect(waits).toBe(outcome === "exhausted" ? 400 : 1);
+  expect(f.frames.filter(frame => frame.method === "command/exec")).toHaveLength(outcome === "exhausted" ? 401 : 1);
   expect(f.frames.some(frame => frame.method === "turn/start")).toBe(false);
   expect(f.sockets.every(socket => socket.readyState === 3)).toBe(true);
 });
@@ -864,7 +864,7 @@ test("a known offline cause with private diagnostic detail retries without publi
   const error = await f.client.submit(f.input).catch(error => error);
   expect(error.environmentFailure).toBe("environment_offline");
   expect(error.message).not.toContain("private-header"); expect(error.message).not.toContain("private-body");
-  expect(f.frames.filter(frame => frame.method === "command/exec")).toHaveLength(41);
+  expect(f.frames.filter(frame => frame.method === "command/exec")).toHaveLength(401);
   expect(f.frames.some(frame => frame.method === "turn/start")).toBe(false);
 });
 
