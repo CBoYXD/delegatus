@@ -8,7 +8,7 @@ import { checkCommand, waitShapedCall, type AgentActivityFacts } from "./agentAc
 export function activityFactsFromRecords(records: Record<string, unknown>[], nowMs = Date.now()): AgentActivityFacts {
   const calls = new Map<string, { call: NonNullable<AgentActivityFacts["openCall"]>; at: number }>();
   const taskLabels = new Map<string, string>();
-  const recordTimes = records.map(record => Date.parse(String(record.timestamp ?? ""))).filter(Number.isFinite);
+  const recordTimes = records.map(record => Date.parse(String(record.timestamp ?? ""))).filter(at => Number.isFinite(at) && at <= nowMs);
   const lastRecordAt = recordTimes.reduce<number | null>((latest, at) => Math.max(latest ?? 0, at), null);
   const codex = records.some(record => record.type === "response_item" || record.type === "event_msg");
   const opening = records.find(record => {
@@ -19,7 +19,11 @@ export function activityFactsFromRecords(records: Record<string, unknown>[], now
   const openingAt = Date.parse(String(opening?.timestamp ?? ""));
   // A retained call predates the process it launched, even when the prompt
   // that opened the turn has scrolled out of the bounded tail.
-  const lastTurn = lastTurnFromRecords(records, codex);
+  // Claude stamps the message stop reason on each tool block. A tool
+  // request cannot close the work window, even with end_turn.
+  const boundaries = codex ? records : records.filter(record => record.type !== "assistant"
+    || !recordsValue(recordValue(record.message)?.content).some(part => part.type === "tool_use"));
+  const lastTurn = lastTurnFromRecords(boundaries, codex);
   let turnStartedAt = lastTurn?.endedAt === null
     ? lastTurn.startedAt
     : !lastTurn && Number.isFinite(openingAt) ? openingAt : null;
@@ -63,7 +67,7 @@ export function activityFactsFromRecords(records: Record<string, unknown>[], now
   let lastAgentWorkAt: number | null = null;
   for (const record of currentRecords) {
     const at = Date.parse(String(record.timestamp ?? ""));
-    if (Number.isFinite(at) && isAgentWorkRecord(record, codex)) lastAgentWorkAt = Math.max(lastAgentWorkAt ?? at, at);
+    if (Number.isFinite(at) && at <= nowMs && isAgentWorkRecord(record, codex)) lastAgentWorkAt = Math.max(lastAgentWorkAt ?? at, at);
     const payload = recordValue(record.payload);
     if (payload?.type === "function_call" || payload?.type === "custom_tool_call") {
       let input: Record<string, unknown> = {};

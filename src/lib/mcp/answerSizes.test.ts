@@ -1,5 +1,5 @@
 import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -537,7 +537,7 @@ test("real service uses keyed reads and replays only changed selection rows on a
 test("agent_activity accounts separately for unhosted progress, unreadable tails and abandoned turns", async () => {
   const now = Date.parse("2026-01-02T00:00:00Z");
   const files = ["active", "torn", "stale", "managed"].map(name => ({
-    name, path: `/fixtures/${name}.jsonl`, conversationId: `conversation_${name}`, project: "activity-board",
+    name, path: path.join(sandbox, `${name}.jsonl`), conversationId: `conversation_${name}`, project: "activity-board",
     engine: "codex", title: name, kind: "session", mtime: now / 1000, size: 100,
     activity: name === "active" ? "stalled" : "live", lastAgentWorkAt: name === "active" ? now - 240_000 : null,
   }));
@@ -547,6 +547,10 @@ test("agent_activity accounts separately for unhosted progress, unreadable tails
     structuredHost: file.name === "managed" ? { process: { pid: 100, startIdentity: "fixture" } } : null,
   }]));
   const active = files[0]!;
+  const torn = files[1]!;
+  fs.writeFileSync(torn.path, "{");
+  fs.utimesSync(torn.path, now / 1000, (now - 604) / 1000);
+  torn.mtime = (now - 900_000) / 1000;
   const conversations = { [active.conversationId]: { id: active.conversationId, generations: [{ path: active.path }] } };
   const bindings = viewerMcpBindings(undefined, undefined, {
     ...productionDomainDependencies,
@@ -574,5 +578,92 @@ test("agent_activity accounts separately for unhosted progress, unreadable tails
         expect.objectContaining({ reason: "unhosted_transcript_progress", verified: true, lifecycle: "running" }),
         expect.objectContaining({ reason: "unhosted_transcript_unverified", verified: false, lifecycle: "running" }),
       ]) });
+  }
+});
+
+test("scanner candidates reach compact and full activity counts and the maintenance project query", async () => {
+  const { activityVerdict } = await import("@/lib/scanner/activity");
+  const { lastAgentWorkAtFor } = await import("@/lib/scanner/turnDuration");
+  const { readLivenessTranscriptEvidence } = await import("@/lib/lifecycle/transcript");
+  const { agentLivenessSnapshot } = await import("@/lib/lifecycle/liveness");
+  const { maintenanceWorkEvidence } = await import("@/lib/boardMaintenance/run");
+  const { workEvidenceLines } = await import("@/lib/boardMaintenance/evidence");
+  const now = Date.parse("2026-12-01T00:00:00Z");
+  const project = "repo-0123456789abcdef0123456789abcdef";
+  const file = path.join(sandbox, "scanner.jsonl");
+  const conversationId = "conversation_scanner";
+  const record = (type: string, age: number, output = "") => JSON.stringify({
+    type: type.startsWith("function_") ? "response_item" : "event_msg", timestamp: new Date(now - age).toISOString(),
+    payload: { type, call_id: "one", name: "check", output },
+  });
+  function scan(age: number, ...records: string[]) {
+    const mtime = (now - age) / 1000;
+    fs.writeFileSync(file, records.join("\n") + "\n");
+    fs.utimesSync(file, mtime, mtime);
+    const size = fs.statSync(file).size;
+    const clock = spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const verdict = activityVerdict("codex-sessions", file, mtime, size);
+      const row = { path: file, title: "fixture", project, conversationId, root: "codex-sessions", engine: "codex",
+        activity: verdict.state, activityReason: verdict.reason, mtime, size } as import("@/lib/types").FileEntry;
+      row.lastAgentWorkAt = lastAgentWorkAtFor(row);
+      return row;
+    } finally { clock.mockRestore(); }
+  }
+  const clipped = record("function_call_output", 30_000, "x".repeat(300_000));
+  let row = scan(30_000, clipped);
+  expect(row.activityReason).toBe("mtime_recent");
+  expect(row.lastAgentWorkAt == null).toBe(true);
+  const inputs: import("@/lib/lifecycle/liveness").AgentLivenessSources = {
+    now: () => now, probe: { now: () => now, pidAlive: () => false, processIdentity: () => null },
+    registrySnapshot: () => ({ entries: {}, conversations: {
+      [conversationId]: { id: conversationId, generations: [{ path: file }] },
+    } }) as never,
+    pipelines: () => [], listFiles: async () => [row], transcriptEvidence: readLivenessTranscriptEvidence,
+    describeTranscript: async () => ({ path: file, engine: "codex", project, title: "fixture", conversationId,
+      mtimeMs: fs.statSync(file).mtimeMs, activity: null, activityReason: null }),
+  };
+  const bindings = viewerMcpBindings(undefined, undefined, { ...productionDomainDependencies,
+    livenessSources: () => inputs, refreshLifecycleJournal: () => ({ appended: 0, skipped: 0, throttled: false }),
+  } as never);
+  const counts = async (progress: number, unverified: number, gone: number) => {
+    for (const full of [true, false]) for (const target of [{}, { conversationId }]) {
+      expect(await bindings.agent_activity({ liveOnly: true, full, ...target })).toMatchObject({
+        count: 0, stalledConfirmedCount: 0, excludedGoneCount: gone, excludedProgressCount: progress, excludedUnverifiedCount: unverified,
+      });
+    }
+  };
+  await counts(0, 1, 0);
+  row = scan(900_000, record("function_call", 900_000));
+  row.activity = "live"; // The prior generation still lists this path as live.
+  fs.appendFileSync(file, "{");
+  fs.utimesSync(file, now / 1000, (now - 604) / 1000);
+  await counts(0, 1, 0);
+  fs.utimesSync(file, now / 1000, (now - 900_000) / 1000);
+  await counts(0, 0, 1);
+  fs.unlinkSync(file);
+  expect((await agentLivenessSnapshot({}, inputs)).conversations[0]?.lifecycle).toBe("gone");
+
+  const maintenance = () => maintenanceWorkEvidence(project, now, {
+    tasks: () => [{ id: "fixture", status: "assigned", project, assignments: [{ conversationId }] }], pipelines: () => [],
+    liveness: async (query: import("@/lib/lifecycle/liveness").AgentLivenessRequest) =>
+      (await agentLivenessSnapshot({ ...query, liveOnly: true }, inputs)).conversations,
+  } as never, null);
+  const start = record("task_started", 2_000_000);
+  row = scan(240_000, start, record("function_call_output", 240_000));
+  expect(row.activityReason).toBe("jsonl_turn_stalled");
+  await counts(1, 0, 0);
+  const proof = await maintenance();
+  expect(proof[0]?.verdict).toBe("working");
+  expect(workEvidenceLines(proof, now)[0]).toContain("running, transcript 4 min ago");
+  row = scan(1_900_000, start, record("function_call_output", 1_900_000));
+  expect(await maintenance()).toEqual([]);
+  row = scan(604, start, record("function_call", 700), record("task_complete", 604));
+  expect(await maintenance()).toEqual([]);
+  row = scan(30_000, clipped, record("token_count", 1000));
+  expect(await maintenance()).toMatchObject([{ verdict: "quiet", lastWorkAt: null }]);
+  for (const age of [604, 660_000]) {
+    row = age === 604 ? scan(age, start, record("task_complete", age)) : scan(age, clipped);
+    expect(await bindings.agent_activity({ liveOnly: true })).toMatchObject({ count: 0, excludedUnverifiedCount: 0, excludedProgressCount: 0 });
   }
 });

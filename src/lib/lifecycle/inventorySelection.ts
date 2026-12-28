@@ -146,7 +146,8 @@ export function selectConversationEntries(
     const extra = request.liveOnly && entry.activity !== "live" && !currentlyOwned;
     if (extra) {
       if (request.recentWorkAfterMs == null || entry.activityReason === "jsonl_turn_completed"
-        || entry.lastAgentWorkAt == null || entry.lastAgentWorkAt <= request.recentWorkAfterMs) continue;
+        || !((entry.lastAgentWorkAt ?? 0) > request.recentWorkAfterMs
+          || (entry.activityReason === "mtime_recent" && entry.mtime * 1000 > request.recentWorkAfterMs))) continue;
     }
     if (request.projectMatches ? !request.projectMatches(entry) : request.project && entry.project !== request.project) continue;
     if (query && !`${entry.title}\n${entry.project}\n${entry.path}`.toLocaleLowerCase().includes(query)) continue;

@@ -145,13 +145,13 @@ function rememberProviderProgress(transcriptPath: string, observed: number | nul
 export async function readLivenessTranscriptEvidence(
   engine: "claude" | "codex",
   transcriptPath: string,
-  options: { strict?: boolean } = {},
+  options: { strict?: boolean; now?: () => number } = {},
 ): Promise<LivenessTranscriptEvidence | null> {
   const identity = await transcriptFileIdentity(transcriptPath);
   const read = await readStableTailRecords(transcriptPath, undefined, { strict: options.strict });
   if (read.integrity !== "complete" || identity === null || identity !== await transcriptFileIdentity(transcriptPath)) return null;
   const turn = turnStateFromRecords(read.records, engine);
-  const activityFacts = activityFactsFromRecords(read.records);
+  const activityFacts = activityFactsFromRecords(read.records, options.now?.());
   // A native terminal record proves completion without its opening prompt only
   // when the retained blocks also show no outstanding tool call. Claude can
   // split one API message into several records that share `message.id`; a text

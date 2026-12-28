@@ -1,3 +1,4 @@
+import { stat } from "node:fs/promises";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 import { readHostExit, type HostExitRecord } from "@/lib/runtime/hostExit";
 import { performanceSpans } from "@/lib/performanceSpans";
@@ -247,7 +248,7 @@ export interface AgentLivenessRequest {
   /** Restrict to conversations the scan still projects as live or stalled, or
       that the registry projection currently hosts. */
   liveOnly?: boolean;
-  /** Include scan candidates for agent_activity's separate unhosted counts. */
+  /** Verify recent unhosted candidates for activity counts and maintenance. */
   countUnhosted?: boolean;
   stallAfterMs?: number;
   limit?: number;
@@ -369,7 +370,7 @@ export interface AgentLivenessSources {
   transcriptEvidence(
     engine: "claude" | "codex",
     transcriptPath: string,
-    options?: { signal?: AbortSignal | null; strict?: boolean },
+    options?: { signal?: AbortSignal | null; strict?: boolean; now?: () => number },
   ): Promise<LivenessTranscriptEvidence | null>;
   /** The file a transcript path names right now, or null when it names none.
       Evidence read in an earlier call is reused only under the same identity.
@@ -680,12 +681,13 @@ export function evaluateLiveness(input: {
   if (input.host.state === "alive" && input.turnState === "busy" && input.providerRetryAt && !progressSupersedesThrottle) {
     return { lifecycle: "waiting", reason: "provider_throttled", retryAt: input.providerRetryAt };
   }
-  if (input.unhosted && input.host.state === "gone" && input.turnState !== "idle") {
+  if (input.unhosted && input.host.state !== "alive" && input.turnState !== "idle") {
     if (input.turnVerified !== false && input.workAgeMs != null && input.workAgeMs >= 0 && input.workAgeMs < input.stallAfterMs) {
       return { lifecycle: "running", reason: "unhosted_transcript_progress" };
     }
     // File age can defer a verdict on a torn tail, never verify work or silence.
-    if (input.turnVerified === false && input.silentForMs === null && input.launchAgeMs != null && input.launchAgeMs >= 0 && input.launchAgeMs < input.stallAfterMs) {
+    if (input.turnVerified === false && (input.silentForMs === null || input.turnState === "unknown")
+      && input.launchAgeMs != null && input.launchAgeMs >= 0 && input.launchAgeMs < input.stallAfterMs) {
       return { lifecycle: "running", reason: "unhosted_transcript_unverified" };
     }
   }
@@ -720,6 +722,10 @@ export function evaluateLiveness(input: {
   return { lifecycle: "running", reason: "host_alive_turn_active" };
 }
 
+function unknownBoundary(turn: LifecycleTurnState, facts?: AgentActivityFacts | null): boolean {
+  return turn === "unknown" && facts?.turnBoundaryVerified === false && facts.lastAgentWorkAt == null;
+}
+
 /** The activity-aware verdict shared by agent activity and automatic waiting.
  * Tool and descendant-process evidence belongs to the supplied owner only. */
 export function evaluateActivityLiveness(input: Parameters<typeof evaluateLiveness>[0] & {
@@ -742,7 +748,10 @@ export function evaluateActivityLiveness(input: Parameters<typeof evaluateLivene
   // the tail. Known tool work and unresolved ownership still take precedence.
   const requestVisible = input.host.state === "alive" && input.apiRequestAgeMs != null && !input.activityFacts?.openCall
     && !input.activityFacts?.background?.length && !input.unresolvedActivityOwnership && activity?.state !== "checking";
-  const verified = input.turnVerified !== false
+  // A clock on bookkeeping after a clipped output proves neither work
+  // nor completion. A real terminal marker still supplies an idle turn.
+  const indeterminate = input.unhosted && unknownBoundary(input.turnState, input.activityFacts);
+  const verified = input.turnVerified !== false && !indeterminate
     && !(input.host.state === "alive" && input.turnState !== "idle" && input.activityFacts?.backgroundVerified === false && !requestVisible
       && activity?.state !== "checking" && silent)
     && !((input.activityFacts?.turnBoundaryVerified === false && !goneOverOpenCall && !requestVisible || input.unresolvedActivityOwnership)
@@ -772,7 +781,8 @@ export type LivenessVerdict = Pick<AgentLivenessRecord, "lifecycle" | "reason" |
  * host reads the same wherever it is asked about.
  */
 export function livenessRecordIsLive(record: LivenessVerdict): boolean {
-  return record.lifecycle !== "gone" && record.host.state !== "gone" && record.reason !== "launch_unproven_expired";
+  return record.lifecycle !== "gone" && record.host.state !== "gone" && record.reason !== "launch_unproven_expired"
+    && record.reason !== "unhosted_transcript_progress" && record.reason !== "unhosted_transcript_unverified";
 }
 
 /** The conversation an id names once the registry's aliases are followed. */
@@ -806,13 +816,14 @@ function receiptHostEvidence(registry: LivenessRegistrySnapshot, conversationId:
       const candidate = { state: "alive" as const,
         kind: "structured" as const, pid: evidence.process.pid,
         turnPending: receiptIsLive(registry as RegistryFile, receipt, probe) };
-      if (candidate.turnPending) return candidate;
+      if (candidate.turnPending) return { host: candidate, admitted: true };
       alive ??= candidate;
     }
     if (evidence?.state === "gone") gone = true;
     else unresolved = true;
   }
-  return alive ?? (gone && !unresolved ? { state: "gone" as const, kind: "none" as const, pid: null } : null);
+  return { host: alive ?? (gone && !unresolved ? { state: "gone" as const, kind: "none" as const, pid: null } : null),
+    admitted: candidates.size > 0 };
 }
 
 /** A live open receipt keeps launch setup in flight even when another host is
@@ -1221,7 +1232,7 @@ async function livenessSnapshotWithin(
 ): Promise<AgentLivenessSnapshot> {
   const phaseClock = sources.phaseClock ?? (() => performance.now());
   const startedAt = phaseClock();
-  const now = sources.now();
+  const startedReadingAt = sources.now();
   const signal = request.signal ?? null;
   if (signal?.aborted) throw livenessAbortError(signal.reason);
   const stallAfterMs = Number.isFinite(request.stallAfterMs) && (request.stallAfterMs as number) > 0
@@ -1314,12 +1325,12 @@ async function livenessSnapshotWithin(
         if (identity === ANSWER_SPENT) return ANSWER_SPENT;
         const carried = identity === null ? null : takeCarriedEvidence(entry.path, identity);
         const read = carried
-          ?? sources.transcriptEvidence(entry.engine as "claude" | "codex", entry.path, { signal: readSignal });
+          ?? sources.transcriptEvidence(entry.engine as "claude" | "codex", entry.path, { signal: readSignal, now: sources.now });
         const evidence = await answer.within(read);
         if (evidence === ANSWER_SPENT && identity !== null && !carried) carryEvidence(entry.path, identity, read);
         if (evidence === ANSWER_SPENT) return evidence;
         const open = evidence?.claudeApiRequest;
-        if (open && evidence?.nativeTail && now - open.at >= stallAfterMs) {
+        if (open && evidence?.nativeTail && startedReadingAt - open.at >= stallAfterMs) {
           const row = entryAtPath(entry.path);
           const host = row?.structuredHost;
           if (row?.key.engine === "claude" && row.status === "idle" && row.claimOwner && row.pendingAction === null
@@ -1474,7 +1485,7 @@ async function livenessSnapshotWithin(
         return projectSelection.matches(hostedDescriptions.get(entry.path) ?? entry);
       },
       liveOnly: request.liveOnly,
-      recentWorkAfterMs: request.countUnhosted ? now - stallAfterMs : undefined,
+      recentWorkAfterMs: request.countUnhosted ? startedReadingAt - stallAfterMs : undefined,
       limit,
       hostedPaths,
     };
@@ -1598,6 +1609,7 @@ async function livenessSnapshotWithin(
     ? Math.floor(request.evidenceDeadlineMs as number)
     : DEFAULT_EVIDENCE_DEADLINE_MS;
 
+  const refreshedMtimes = new Map<string, number>();
   const hydration = await hydrateWithBudget(
     hydratable,
     (entry) => Math.min(Number.isFinite(entry.sizeBytes) ? entry.sizeBytes as number : EVIDENCE_TAIL_BYTES, EVIDENCE_TAIL_BYTES),
@@ -1605,8 +1617,16 @@ async function livenessSnapshotWithin(
       if (flowsPending) return ANSWER_SPENT;
       const conversationId = conversationForPath(entry.path) ?? entry.conversationId;
       if (unresolvedCurrentWriters.has(conversationId ?? entry.path)) return null;
-      if (hostedEvidence.has(entry.path)) return hostedEvidence.get(entry.path)!;
-      return readEntry(entry, hydrationSignal);
+      const evidence = hostedEvidence.has(entry.path) ? hostedEvidence.get(entry.path)! : await readEntry(entry, hydrationSignal);
+      if (evidence === ANSWER_SPENT) return evidence;
+      // Only selected, indeterminate tails need a fresh file clock. The
+      // completed generation may predate an append or even a deletion.
+      if (!evidence || evidence.lastRecordTs === null || unknownBoundary(evidence.turn, evidence.activityFacts)) {
+        const file = await answer.within(stat(entry.path).catch(() => null));
+        if (file === ANSWER_SPENT) return ANSWER_SPENT;
+        refreshedMtimes.set(entry.path, file?.isFile() ? file.mtimeMs : -Infinity);
+      }
+      return evidence;
     },
     {
       concurrency: Number.isFinite(request.evidenceConcurrency)
@@ -1623,6 +1643,7 @@ async function livenessSnapshotWithin(
       now: sources.now,
     },
   );
+  const now = sources.now();
   const evidenceReadMs = phaseClock() - evidenceStartedAt;
   if (signal?.aborted) throw livenessAbortError(signal.reason);
 
@@ -1647,20 +1668,24 @@ async function livenessSnapshotWithin(
     const evidence = read === ANSWER_SPENT ? null : read ?? null;
     if (attempted) answered += 1;
     if (attempted && evidence === null) unreadable += 1;
-    /* Freshness is the newest RECORD, tool traffic included. Reading it off the
-       last assistant prose message reports a live agent in a long tool stretch
-       as stalled — the exact question this surface exists to answer. */
-    const lastRecordMs = evidence?.lastRecordTs ?? null;
-    const silentForMs = lastRecordMs !== null ? Math.max(0, now - lastRecordMs) : null;
     const conversationId = conversationForPath(entry.path) ?? entry.conversationId;
     const registryEntry = entryAtPath(entry.path)
       ?? (conversationId ? ownerRows().entries.find(candidate => candidate.artifactPath && conversationForPath(candidate.artifactPath) === conversationId && hostEvidence(candidate, sources.probe).state === "alive") ?? null : null);
     const reviewerHost = headlessHostEvidence(flows, entry.path, conversationId, sources.probe, registry);
     const registeredHost = hostEvidence(registryEntry, sources.probe);
-    const receiptHost = receiptHostEvidence(registry, conversationId, sources.probe, entry.path);
+    const { host: receiptHost, admitted } = receiptHostEvidence(registry, conversationId, sources.probe, entry.path);
     // A current replacement host wins over the previous reviewer's death.
     const host = registeredHost.state === "alive" ? registeredHost : receiptHost?.state === "alive" ? receiptHost
       : reviewerHost ?? receiptHost ?? registeredHost;
+    const exitProcess = registryEntry?.hostExitProcess ?? registryEntry?.structuredHost?.exitProcess ?? registryEntry?.structuredHost?.process;
+    const unhosted = (host.state === "gone" || (!registryEntry && !admitted && !reviewerHost))
+      && host.kind === "none" && !exitProcess && !receiptHost
+      && !unresolvedCurrentWriters.has(conversationId ?? entry.path);
+    // A future record must not hide the actual age of external work.
+    const newest = evidence?.lastRecordTs ?? null;
+    const lastRecordMs = unhosted && newest !== null && newest > now
+      ? evidence?.activityFacts?.lastRecordAt ?? newest : newest;
+    const silentForMs = lastRecordMs !== null ? Math.max(0, now - lastRecordMs) : null;
     const requestAt = evidence?.claudeApiRequest?.at;
     const hostStartedAt = requestAt !== undefined && host.state === "alive"
       ? processLaunchedAt(registryEntry?.structuredHost?.process?.startIdentity ?? null) : null;
@@ -1698,9 +1723,6 @@ async function livenessSnapshotWithin(
           canonicalConversationId(registry, stageConversationId) as `conversation_${string}`)).some(delivery => delivery.state !== "delivered"));
     const workProcesses = evidence !== null && lastRecordMs !== null && host.state === "alive" && turnState !== "idle" && host.pid !== null
       ? processes(host.pid) : [];
-    const exitProcess = registryEntry?.hostExitProcess ?? registryEntry?.structuredHost?.exitProcess ?? registryEntry?.structuredHost?.process;
-    const unhosted = host.state === "gone" && host.kind === "none" && !exitProcess && !receiptHost
-      && !unresolvedCurrentWriters.has(conversationId ?? entry.path);
     const verdict = evaluateActivityLiveness({
       unhosted,
       host,
@@ -1713,7 +1735,7 @@ async function livenessSnapshotWithin(
       activityFacts: evidence?.activityFacts,
       workProcesses,
       unresolvedActivityOwnership: unresolvedCurrentWriters.has(conversationId ?? entry.path),
-      launchAgeMs: now - entry.mtimeMs,
+      launchAgeMs: now - (unhosted ? refreshedMtimes.get(entry.path) ?? entry.mtimeMs : entry.mtimeMs),
       // A recorded PID with an unreadable identity is held until proof of
       // death or replacement; it is not an unbound launch aging through grace.
       startingGraceMs: reviewerHost?.state === "unknown" ? Infinity : undefined,
