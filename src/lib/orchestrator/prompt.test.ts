@@ -277,7 +277,7 @@ const PROMPT_FINGERPRINTS: Readonly<Record<number, string>> = {
   // v82 adds its line to main's mandate.
   82: "c7b63f0f002649b1cf7fdc2194b0a25e0ad480fcc326ac592c2422d53a6dfe1b",
   83: "fd09075a4411fca34d209ea1bd94e7859790931889d381a22f2ae7eea5da10f1",
-  84: "0eace5a6366ad238af71882d7972cd8604d237fdfbb86a70ff2017d8990afcdb",
+  84: "865c69a38e994246c50bcc3fa22732102157d29cb3c0dda6ce775915685c7357",
 };
 
 /* v30: a proactive seat keeps accepted work moving, so the greeting says what
