@@ -2498,6 +2498,47 @@ test("full activity evidence retains the exit and stop source of a gone structur
   expect(snapshot.conversations[0]!.previousHostExit).toEqual(entry.previousHostExit);
 });
 
+async function observeExternalTurn(registry: RegistryFile, row: import("./liveness").AgentLivenessRecord) {
+  const { observeSpawnedTurn } = await import("@/lib/agent/autonomousConversation");
+  return observeSpawnedTurn({ clientAttemptId: "fixture", claimedAt: new Date(NOW - 5000).toISOString() }, {
+    now: () => NOW, liveness: async () => [row],
+    registry: () => ({ spawnReceiptForClientAttempt: () => registry.receipts.launch }) as never,
+  }, () => ({ text: "done", error: null }));
+}
+
+test("process and exit evidence outrank bare rows in either order and a verified replacement wins", async () => {
+  const transcript = path.join(sandbox(), "replaced.jsonl");
+  const bare = structuredEntry(transcript, 1);
+  bare.status = "unhosted";
+  bare.structuredHost = null;
+  const dead = structuredEntry(transcript, 2);
+  dead.key.sessionId = "dead";
+  dead.updatedAt = new Date(NOW - 1000).toISOString();
+  const replacement = structuredEntry(transcript, 3);
+  replacement.key.sessionId = "replacement";
+  const exit = { ...dead, structuredHost: null, hostExitProcess: dead.structuredHost!.process!, status: "dead" as const };
+  fs.writeFileSync(transcript, ["task_started", "function_call"].map(type => JSON.stringify({
+    type: type === "task_started" ? "event_msg" : "response_item", timestamp: new Date(NOW - 604).toISOString(),
+    payload: { type, call_id: "one", name: "check" },
+  })).join("\n") + "\n");
+  for (const owner of [dead, exit]) for (const entries of [{ bare, owner }, { owner, bare }]) {
+    const registry = { entries, conversations: {}, receipts: {}, conversationAliases: {} } as unknown as RegistryFile;
+    const inputs = sources({
+      registrySnapshot: () => registry, pipelines: () => [],
+      listFiles: async () => [fileEntry({ path: transcript })],
+      probe: { now: () => NOW, pidAlive: pid => pid === 3, processIdentity: () => replacement.structuredHost!.process!.startIdentity },
+      transcriptEvidence: readLivenessTranscriptEvidence,
+    });
+    const snapshot = await agentLivenessSnapshot({}, inputs);
+    expect(snapshot.stalledConfirmedCount).toBe(1);
+    const row = snapshot.conversations[0]!;
+    expect(row.reason).toBe("host_gone_turn_open");
+    expect(projectLivenessEvents([row], new Map([[row.conversationId!, "stalled"]])).map(event => event.type)).toEqual(["agent_stalled"]);
+    registry.entries.replacement = replacement;
+    expect((await agentLivenessSnapshot({}, inputs)).conversations[0]).toMatchObject({ host: { state: "alive", pid: 3 } });
+  }
+});
+
 test("unhosted native work survives a torn tail without granting process liveness", async () => {
   const transcript = path.join(sandbox(), "external.jsonl");
   const entry = structuredEntry(transcript, 4242);
@@ -2549,16 +2590,37 @@ test("unhosted native work survives a torn tail without granting process livenes
       verified: false, silentForMs: null, stalledForMs: null });
   }
   const clipped = JSON.stringify({ ...JSON.parse(record("function_call_output")), output: "x".repeat(300_000) });
-  const uncertain = await read(clipped, record("token_count", 1000));
-  expect(uncertain).toMatchObject({ reason: "unhosted_transcript_unverified", verified: false, silentForMs: null });
-  expect(projectLivenessEvents([uncertain], new Map([[uncertain.conversationId!, "stalled"]]))).toEqual([]);
-  const { observeSpawnedTurn } = await import("@/lib/agent/autonomousConversation");
-  const observation = await observeSpawnedTurn({ clientAttemptId: "fixture", claimedAt: new Date(NOW - 5000).toISOString() }, {
-    now: () => NOW, liveness: async () => [uncertain],
-    registry: () => ({ spawnReceiptForClientAttempt: () => ({ state: "completed", conversationId: uncertain.conversationId }) }) as never,
-  }, () => { throw new Error("no terminal evidence"); });
-  expect(observation.state).toBe("running");
-  expect(await read(clipped, record("task_complete"))).toMatchObject({ reason: "host_gone_turn_settled", verified: true });
+  registry.receipts.launch = { launchId: "launch", state: "completed", conversationId: "conversation_zombie",
+    artifactPath: transcript } as SpawnReceipt;
+  expect(await observeExternalTurn(registry, await read(start, call))).toMatchObject({ state: "running" });
+  const undated = (timestamp?: string) => JSON.stringify({ ...JSON.parse(call), timestamp });
+  for (const records of [[clipped, record("token_count", 1000)], [record("session_meta"), record("token_count")],
+    [start, undated()], [clipped, undated("invalid"), record("token_count")]]) {
+    const uncertain = await read(...records);
+    expect(uncertain).toMatchObject({ reason: "unhosted_transcript_unverified", verified: false, silentForMs: null });
+    expect(projectLivenessEvents([uncertain], new Map([[uncertain.conversationId!, "stalled"]]))).toEqual([]);
+    expect((await observeExternalTurn(registry, uncertain)).state).toBe("running");
+    age = 600_000;
+    expect(await read(...records)).toMatchObject({ lifecycle: "gone", verified: false });
+    age = 604;
+  }
+  const expired = await read(record("agent_message", 900_000), record("token_count"));
+  expect(expired).toMatchObject({ lifecycle: "gone", verified: false });
+  expect(projectLivenessEvents([expired], new Map([[expired.conversationId!, "stalled"]]))).toEqual([]);
+  const terminal = await read(clipped, record("task_complete"));
+  expect(terminal).toMatchObject({ reason: "host_gone_turn_settled", verified: true });
+  expect((await observeExternalTurn(registry, terminal)).state).toBe("ended");
+  const closed = registry.receipts.launch!;
+  registry.receipts.launch = { ...closed, hostExit: { process: managed!.process!, stop: null,
+    exit: { at: new Date(NOW - 604).toISOString(), code: 1, signal: null } } };
+  expect(await read(start, call)).toMatchObject({ reason: "host_gone_turn_open" });
+  registry.receipts.launch = { ...closed, verifiedHost: { agent: managed!.process } } as unknown as SpawnReceipt;
+  for (const work of [call, undated()]) {
+    const dead = await read(start, work);
+    expect(dead).toMatchObject({ lifecycle: "stalled", reason: "host_gone_turn_open" });
+    expect((await observeExternalTurn(registry, dead)).state).toBe("failed");
+  }
+  delete registry.receipts.launch;
   expect(await read(record("function_call_output"))).toMatchObject(progress);
   expect(await read(start, record("function_call_output"), record("function_call", -1000))).toMatchObject({ ...progress, silentForMs: 604 });
   expect(await read(start, call, record("task_complete"))).toMatchObject({ lifecycle: "gone", reason: "host_gone_turn_settled" });
@@ -2606,6 +2668,10 @@ test("external work written during a poll is counted without extending launch gr
   age = 360_000;
   registry.receipts.launch = { launchId: "launch", conversationId, state: "starting", artifactPath: transcript } as SpawnReceipt;
   expect((await agentLivenessSnapshot({}, inputs)).conversations[0]?.reason).toBe("launch_unproven_expired");
+  age = 90_000;
+  const launching = (await agentLivenessSnapshot({}, inputs)).conversations[0]!;
+  expect(launching.reason).toBe("launch_unproven");
+  expect(livenessRecordIsLive(launching)).toBe(true);
   delete registry.receipts.launch;
   age = 660_000;
   expect((await agentLivenessSnapshot({}, inputs)).conversations[0]?.lifecycle).toBe("gone");
@@ -2616,8 +2682,11 @@ test("Claude tool blocks with a message-level stop reason keep the current work 
   const entry = structuredEntry(transcript, 4242);
   entry.status = "unhosted";
   entry.structuredHost = null;
+  const registry = { entries: { worker: entry }, conversations: {}, conversationAliases: {}, receipts: {
+    launch: { launchId: "launch", conversationId: "conversation_zombie", state: "completed", artifactPath: transcript },
+  } } as unknown as RegistryFile;
   const inputs = sources({
-    registrySnapshot: () => ({ entries: { worker: entry }, conversations: {} }), pipelines: () => [],
+    registrySnapshot: () => registry, pipelines: () => [],
     listFiles: async () => [fileEntry({ path: transcript, engine: "claude" })],
     transcriptEvidence: readLivenessTranscriptEvidence,
   });
@@ -2631,9 +2700,29 @@ test("Claude tool blocks with a message-level stop reason keep the current work 
     content: [{ type: "tool_use", id: "one", name: "check", input: {} }] } };
   const result = { type: "user", timestamp: stamp(400), message: { content: [{ type: "tool_result", tool_use_id: "one" }] } };
   const end = { type: "assistant", timestamp: stamp(200), message: { stop_reason: "end_turn", content: [{ type: "text", text: "done" }] } };
-  for (const tail of [[call], [call, result]]) {
-    expect(await read(prompt, ...tail)).toMatchObject({ reason: "unhosted_transcript_progress", host: { state: "gone" } });
+  const { assignmentClosure } = await import("@/lib/boardMaintenance/closure");
+  const text = { ...end, timestamp: call.timestamp, message: { ...end.message, id: "split" } };
+  const tool = { ...call, message: { ...call.message, id: "split" } };
+  for (const prefix of [prompt, { type: "progress", padding: "x".repeat(300_000) }]) {
+    for (const blocks of [[call], [tool, text], [text, tool]]) {
+      const parts = blocks.map((block, apiBlockIndex) => ({ ...block, apiBlockIndex }));
+      for (const tail of [parts, [...parts, result]]) {
+        const row = await read(prefix, ...tail);
+        expect(row).toMatchObject({ reason: "unhosted_transcript_progress", turnState: "busy", host: { state: "gone" } });
+        expect((await observeExternalTurn(registry, row)).state).toBe("running");
+        expect(assignmentClosure({ path: transcript, panePid: null, state: "linked", error: null, at: stamp(0) },
+          row, registry, inputs.probe, true).unresolved).toBeDefined();
+      }
+      const settled = await read(prefix, ...parts, result, end);
+      expect(settled.reason).toBe("host_gone_turn_settled");
+      expect((await observeExternalTurn(registry, settled)).state).toBe("ended");
+    }
   }
-  expect((await read(prompt, call, result, end)).reason).toBe("host_gone_turn_settled");
-  expect((await read(prompt, call, result, end, { ...prompt, timestamp: stamp(100) })).reason).toBe("host_gone_turn_open");
+  for (const timestamp of [end.timestamp, stamp(500), stamp(100)]) {
+    const next = { ...prompt, timestamp };
+    const row = await read(prompt, end, next);
+    expect(row.reason).toBe("host_gone_turn_open");
+    expect(projectLivenessEvents([row], new Map([[row.conversationId!, "stalled"]])).map(event => event.type)).toEqual(["agent_stalled"]);
+    expect((await read(prompt, end, next, call)).reason).toBe("unhosted_transcript_progress");
+  }
 });

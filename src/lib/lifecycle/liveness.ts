@@ -530,9 +530,17 @@ function entryForPath(
   probe: LivenessProbe,
 ): AgentRegistryEntry | null {
   let first: AgentRegistryEntry | null = null;
+  let priority = -1;
   for (const entry of registryRowsMatching(snapshot as RegistryFile, "entries", "artifactPath", transcriptPath)) {
-    if (hostEvidence(entry, probe).state === "alive") return entry;
-    first ??= entry;
+    const host = hostEvidence(entry, probe);
+    if (host.state === "alive") return entry;
+    // A bare transcript row must never hide a recorded process or exit.
+    const rank = host.pid !== null || entry.hostExitProcess || entry.structuredHost?.exitProcess ? 2
+      : host.state === "unknown" ? 1 : 0;
+    if (!first || rank > priority || (rank === priority && entry.updatedAt > first.updatedAt)) {
+      first = entry;
+      priority = rank;
+    }
   }
   return first;
 }
@@ -686,10 +694,15 @@ export function evaluateLiveness(input: {
       return { lifecycle: "running", reason: "unhosted_transcript_progress" };
     }
     // File age can defer a verdict on a torn tail, never verify work or silence.
-    if (input.turnVerified === false && (input.silentForMs === null || input.turnState === "unknown")
+    if (input.turnVerified === false && input.silentForMs === null
       && input.launchAgeMs != null && input.launchAgeMs >= 0 && input.launchAgeMs < input.stallAfterMs) {
       return { lifecycle: "running", reason: "unhosted_transcript_unverified" };
     }
+  }
+  // An external transcript has no launch to which starting grace can apply.
+  if (input.unhosted && input.host.state === "unknown") {
+    return { lifecycle: input.turnVerified !== false && input.turnState === "busy" ? "stalled" : "gone",
+      reason: "launch_unproven_expired" };
   }
   if (input.turnVerified === false) {
     if (input.host.state === "gone") return { lifecycle: "gone", reason: "host_gone_turn_unverified" };
@@ -722,8 +735,9 @@ export function evaluateLiveness(input: {
   return { lifecycle: "running", reason: "host_alive_turn_active" };
 }
 
-function unknownBoundary(turn: LifecycleTurnState, facts?: AgentActivityFacts | null): boolean {
-  return turn === "unknown" && facts?.turnBoundaryVerified === false && facts.lastAgentWorkAt == null;
+function indeterminateWork(turn: LifecycleTurnState, facts?: AgentActivityFacts | null): boolean {
+  return (turn === "unknown" && facts?.lastAgentWorkAt == null)
+    || (turn !== "idle" && facts?.undatedWork === true);
 }
 
 /** The activity-aware verdict shared by agent activity and automatic waiting.
@@ -750,18 +764,22 @@ export function evaluateActivityLiveness(input: Parameters<typeof evaluateLivene
     && !input.activityFacts?.background?.length && !input.unresolvedActivityOwnership && activity?.state !== "checking";
   // A clock on bookkeeping after a clipped output proves neither work
   // nor completion. A real terminal marker still supplies an idle turn.
-  const indeterminate = input.unhosted && unknownBoundary(input.turnState, input.activityFacts);
-  const verified = input.turnVerified !== false && !indeterminate
+  const indeterminate = input.unhosted && indeterminateWork(input.turnState, input.activityFacts);
+  const workAt = input.activityFacts?.lastAgentWorkAt;
+  // Aged output without a boundary no longer proves activity. It cannot
+  // substitute for an affirmative terminal record either.
+  const expiredUnknown = input.unhosted && input.turnState === "unknown"
+    && workAt != null && input.now - workAt >= input.stallAfterMs;
+  const verified = input.turnVerified !== false && !indeterminate && !expiredUnknown
     && !(input.host.state === "alive" && input.turnState !== "idle" && input.activityFacts?.backgroundVerified === false && !requestVisible
       && activity?.state !== "checking" && silent)
     && !((input.activityFacts?.turnBoundaryVerified === false && !goneOverOpenCall && !requestVisible || input.unresolvedActivityOwnership)
       && activity?.state !== "checking" && silent);
-  const workAt = input.activityFacts?.lastAgentWorkAt;
   const verdict = evaluateLiveness({ ...input, turnVerified: verified,
     workAgeMs: workAt == null ? undefined : input.now - workAt,
     apiRequestAgeMs: requestVisible ? input.apiRequestAgeMs : null,
     settledStage: input.settledStage && activity?.state !== "checking" && !input.activityFacts?.openCall,
-    silentForMs: activity?.state === "checking" ? null : input.silentForMs });
+    silentForMs: indeterminate || activity?.state === "checking" ? null : input.silentForMs });
   return { ...verdict, verified,
     activity: verified && (verdict.lifecycle === "running" || verdict.lifecycle === "stalled") ? activity : undefined };
 }
@@ -804,6 +822,7 @@ function receiptHostEvidence(registry: LivenessRegistrySnapshot, conversationId:
   const ownerId = conversationId ? canonicalConversationId(registry, conversationId) : null;
   let alive: { state: "alive"; kind: "structured"; pid: number; turnPending: boolean } | null = null;
   let gone = false;
+  let recordedDeath = false;
   let unresolved = false;
   const candidates = new Map<string, RegistryFile["receipts"][string]>();
   for (const receipt of registryRowsMatching(registry as RegistryFile, "receipts", "conversationId", ownerId ? [ownerId, conversationId!] : [])) candidates.set(receipt.launchId, receipt);
@@ -816,14 +835,16 @@ function receiptHostEvidence(registry: LivenessRegistrySnapshot, conversationId:
       const candidate = { state: "alive" as const,
         kind: "structured" as const, pid: evidence.process.pid,
         turnPending: receiptIsLive(registry as RegistryFile, receipt, probe) };
-      if (candidate.turnPending) return { host: candidate, admitted: true };
+      if (candidate.turnPending) return { host: candidate, admitted: true, recordedDeath: false };
       alive ??= candidate;
     }
-    if (evidence?.state === "gone") gone = true;
-    else unresolved = true;
+    if (evidence?.state === "gone") {
+      gone = true;
+      recordedDeath ||= evidence.recordedProcess || !!receipt.hostExit;
+    } else unresolved = true;
   }
   return { host: alive ?? (gone && !unresolved ? { state: "gone" as const, kind: "none" as const, pid: null } : null),
-    admitted: candidates.size > 0 };
+    admitted: candidates.size > 0, recordedDeath };
 }
 
 /** A live open receipt keeps launch setup in flight even when another host is
@@ -1621,7 +1642,7 @@ async function livenessSnapshotWithin(
       if (evidence === ANSWER_SPENT) return evidence;
       // Only selected, indeterminate tails need a fresh file clock. The
       // completed generation may predate an append or even a deletion.
-      if (!evidence || evidence.lastRecordTs === null || unknownBoundary(evidence.turn, evidence.activityFacts)) {
+      if (!evidence || evidence.lastRecordTs === null || evidence.lastRecordTs > sources.now() || indeterminateWork(evidence.turn, evidence.activityFacts)) {
         const file = await answer.within(stat(entry.path).catch(() => null));
         if (file === ANSWER_SPENT) return ANSWER_SPENT;
         refreshedMtimes.set(entry.path, file?.isFile() ? file.mtimeMs : -Infinity);
@@ -1673,18 +1694,18 @@ async function livenessSnapshotWithin(
       ?? (conversationId ? ownerRows().entries.find(candidate => candidate.artifactPath && conversationForPath(candidate.artifactPath) === conversationId && hostEvidence(candidate, sources.probe).state === "alive") ?? null : null);
     const reviewerHost = headlessHostEvidence(flows, entry.path, conversationId, sources.probe, registry);
     const registeredHost = hostEvidence(registryEntry, sources.probe);
-    const { host: receiptHost, admitted } = receiptHostEvidence(registry, conversationId, sources.probe, entry.path);
+    const { host: receiptHost, admitted, recordedDeath } = receiptHostEvidence(registry, conversationId, sources.probe, entry.path);
     // A current replacement host wins over the previous reviewer's death.
     const host = registeredHost.state === "alive" ? registeredHost : receiptHost?.state === "alive" ? receiptHost
-      : reviewerHost ?? receiptHost ?? registeredHost;
+      : reviewerHost ?? (registeredHost.kind === "structured" ? registeredHost : receiptHost ?? registeredHost);
     const exitProcess = registryEntry?.hostExitProcess ?? registryEntry?.structuredHost?.exitProcess ?? registryEntry?.structuredHost?.process;
     const unhosted = (host.state === "gone" || (!registryEntry && !admitted && !reviewerHost))
-      && host.kind === "none" && !exitProcess && !receiptHost
+      && host.kind === "none" && registeredHost.kind === "none" && !exitProcess && !recordedDeath
       && !unresolvedCurrentWriters.has(conversationId ?? entry.path);
     // A future record must not hide the actual age of external work.
     const newest = evidence?.lastRecordTs ?? null;
     const lastRecordMs = unhosted && newest !== null && newest > now
-      ? evidence?.activityFacts?.lastRecordAt ?? newest : newest;
+      ? evidence?.activityFacts?.lastRecordAt ?? null : newest;
     const silentForMs = lastRecordMs !== null ? Math.max(0, now - lastRecordMs) : null;
     const requestAt = evidence?.claudeApiRequest?.at;
     const hostStartedAt = requestAt !== undefined && host.state === "alive"

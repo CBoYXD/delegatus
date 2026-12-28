@@ -3,6 +3,8 @@ export interface AgentActivityFacts {
   lastRecordAt: number | null;
   /** Latest assistant or tool work in the current turn, in epoch milliseconds. */
   lastAgentWorkAt?: number | null;
+  /** The latest work has no usable timestamp of its own. */
+  undatedWork?: boolean;
   turnStartedAt?: number | null;
   openCall?: { name: string; input: Record<string, unknown>; startedAt?: number } | null;
   recentWait?: { finishedAt: number; command: string | null } | null;

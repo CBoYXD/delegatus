@@ -83,7 +83,7 @@ export async function maintenanceWorkEvidence(project: string, now: number, sour
       if (!id || workers.some(w => w.conversationId === id && w.via === via)) return;
       const r = byId.get(id);
       workers.push({ conversationId: id, via, pipelineId, stageId, lifecycle: r?.lifecycle ?? "unknown",
-        lastRecordAt: r?.reason === "unhosted_transcript_unverified" ? null : r?.lastRecordAt ?? null });
+        lastRecordAt: r?.lastRecordAt ?? null, ...(r?.reason === "unhosted_transcript_unverified" ? { unverified: true } : {}) });
     };
     task.assignments.forEach(a => add(a.conversationId ?? (a.path ? byPath.get(a.path)?.conversationId : null), "assignment"));
     lanes.forEach(p => p.runs.forEach(r => r.attempts.forEach(a => add(a.conversationId, "stage", p.id, r.stageId))));

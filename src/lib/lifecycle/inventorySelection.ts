@@ -147,7 +147,7 @@ export function selectConversationEntries(
     if (extra) {
       if (request.recentWorkAfterMs == null || entry.activityReason === "jsonl_turn_completed"
         || !((entry.lastAgentWorkAt ?? 0) > request.recentWorkAfterMs
-          || (entry.activityReason === "mtime_recent" && entry.mtime * 1000 > request.recentWorkAfterMs))) continue;
+          || ((entry.activityReason === "mtime_recent" || entry.activityReason === "mtime_old") && entry.mtime * 1000 > request.recentWorkAfterMs))) continue;
     }
     if (request.projectMatches ? !request.projectMatches(entry) : request.project && entry.project !== request.project) continue;
     if (query && !`${entry.title}\n${entry.project}\n${entry.path}`.toLocaleLowerCase().includes(query)) continue;

@@ -649,7 +649,47 @@ test("scanner candidates reach compact and full activity counts and the maintena
     liveness: async (query: import("@/lib/lifecycle/liveness").AgentLivenessRequest) =>
       (await agentLivenessSnapshot({ ...query, liveOnly: true }, inputs)).conversations,
   } as never, null);
+  for (const minutes of [14, 16, 31]) {
+    const age = minutes * 60_000;
+    row = scan(age, record("function_call_output", age, "x".repeat(300_000)), record("token_count", age));
+    expect(row.activityReason).toBe(minutes < 15 ? "mtime_recent" : "mtime_old");
+    for (const full of [true, false]) for (const target of [{}, { conversationId }]) {
+      expect(await bindings.agent_activity({ liveOnly: true, full, stallAfterMs: 30 * 60_000, ...target })).toMatchObject({
+        count: 0, excludedProgressCount: 0, excludedUnverifiedCount: minutes < 30 ? 1 : 0,
+        excludedGoneCount: minutes > 30 && "conversationId" in target ? 1 : 0,
+      });
+    }
+    const evidence = await maintenance();
+    if (minutes > 30) expect(evidence).toEqual([]);
+    else {
+      expect(evidence).toMatchObject([{ verdict: "quiet", lastWorkAt: null }]);
+      expect(workEvidenceLines(evidence, now)[0]).toContain(`unverified), transcript ${minutes} min ago`);
+    }
+  }
   const start = record("task_started", 2_000_000);
+  for (const { records, stallAfterMs, uncertain, futureOnly } of [
+    { records: [record("function_call", 90_000)], stallAfterMs: 60_000 },
+    { records: [start, record("function_call", 900_000), record("token_count", 604)] },
+    { records: [start, record("task_complete", 604)] },
+    { records: [record("function_call", -1000)], uncertain: true, futureOnly: true },
+    { records: [record("token_count", 604)], uncertain: true },
+  ]) {
+    row = scan(604, ...records);
+    // A stale generation can still select the path after the turn has ended.
+    row.activity = "live";
+    for (const full of [true, false]) for (const target of [{}, { conversationId }]) {
+      expect(await bindings.agent_activity({ liveOnly: true, full, ...target, stallAfterMs })).toMatchObject({
+        count: 0, excludedProgressCount: 0, excludedGoneCount: uncertain ? 0 : 1, excludedUnverifiedCount: uncertain ? 1 : 0,
+      });
+    }
+    if (futureOnly) {
+      expect((await agentLivenessSnapshot({}, inputs)).conversations[0]).toMatchObject({ lastRecordAt: null, silentForMs: null });
+    }
+  }
+  row = scan(604, record("task_started", 3_000_000), record("function_call", 2_400_000), record("token_count", 604));
+  const stalled = await maintenance();
+  expect(stalled).toMatchObject([{ verdict: "quiet", lastWorkAt: null }]);
+  expect(workEvidenceLines(stalled, now)[0]).toContain("stalled, transcript 0 min ago");
   row = scan(240_000, start, record("function_call_output", 240_000));
   expect(row.activityReason).toBe("jsonl_turn_stalled");
   await counts(1, 0, 0);
