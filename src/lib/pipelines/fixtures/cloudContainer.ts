@@ -20,6 +20,8 @@ export type ContainerState = {
   dropCommands: boolean;
   /** A container command runs into the provider's own deadline. */
   timeoutCommands: boolean;
+  /** The provider answers every command with its own RPC refusal. */
+  refuseCommands: boolean;
   /** The thread record stops answering its item list. */
   dropItems: boolean;
   message: string;
@@ -28,8 +30,10 @@ export type ContainerState = {
 };
 
 export function hostedContainer(directory: string, initial: Partial<ContainerState> = {}, edit = EDIT) {
-  const state: ContainerState = { status: "completed", offline: false, dropCommands: false, timeoutCommands: false, dropItems: false, message: PASS_MESSAGE, ...initial };
+  const state: ContainerState = { status: "completed", offline: false, dropCommands: false, timeoutCommands: false, refuseCommands: false, dropItems: false, message: PASS_MESSAGE, ...initial };
   const calls = { exports: 0, polls: 0, commands: 0 };
+  /* Each refusal carries its own request number, as the provider's do. */
+  let refusals = 0;
   const environment = { environmentId: "ccarenv_fixture", environmentConfigId: null, cwd: directory };
   const answer = async (method: string, params: Record<string, unknown>) => {
     if (method === "thread/read") return { model: MODEL, thread: { id: CONTAINER_TASK, ephemeral: false, environments: [environment] } };
@@ -69,7 +73,9 @@ export function hostedContainer(directory: string, initial: Partial<ContainerSta
         if (script.includes("python3") && state.dropCommands || frame.method === "thread/items/list" && state.dropItems) { this.terminate(); return; }
         const reply = frame.method === "command/exec" && state.offline
           ? { error: { code: -32602, message: "environment registry connect returned 409 Conflict: environment_offline" } }
-          : { result: await answer(frame.method, frame.params ?? {}) };
+          : frame.method === "command/exec" && state.refuseCommands
+            ? { error: { code: -32603, message: `fixture refusal of the ${script.includes("intent-to-add") ? "export" : "head check"}, request ${++refusals}` } }
+            : { result: await answer(frame.method, frame.params ?? {}) };
         this.emit("message", Buffer.from(JSON.stringify({ id: frame.id, ...reply })));
       });
     }
