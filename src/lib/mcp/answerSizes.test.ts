@@ -533,3 +533,46 @@ test("real service uses keyed reads and replays only changed selection rows on a
   console.log(`Indexed 10000-card service: keyed task reads remain one per requested ID; list_tasks skips task BoardSelection`);
   } finally { BoardSelection.prototype.page = originalPage; process.env.LLV_STATE_DIR = previousState; }
 }, 90_000);
+
+test("agent_activity accounts separately for unhosted progress, unreadable tails and abandoned turns", async () => {
+  const now = Date.parse("2026-01-02T00:00:00Z");
+  const files = ["active", "torn", "stale", "managed"].map(name => ({
+    name, path: `/fixtures/${name}.jsonl`, conversationId: `conversation_${name}`, project: "activity-board",
+    engine: "codex", title: name, kind: "session", mtime: now / 1000, size: 100,
+    activity: name === "active" ? "stalled" : "live", lastAgentWorkAt: name === "active" ? now - 240_000 : null,
+  }));
+  const entries = Object.fromEntries(files.map(file => [file.name, {
+    key: { engine: "codex", sessionId: file.name }, artifactPath: file.path,
+    status: file.name === "managed" ? "live" : "unhosted", host: null,
+    structuredHost: file.name === "managed" ? { process: { pid: 100, startIdentity: "fixture" } } : null,
+  }]));
+  const active = files[0]!;
+  const conversations = { [active.conversationId]: { id: active.conversationId, generations: [{ path: active.path }] } };
+  const bindings = viewerMcpBindings(undefined, undefined, {
+    ...productionDomainDependencies,
+    livenessSources: () => ({
+      now: () => now, probe: { now: () => now, pidAlive: () => true, processIdentity: () => "fixture" },
+      registrySnapshot: () => ({ entries, conversations }), pipelines: () => [],
+      listFiles: async () => files,
+      describeTranscript: async (file: string) => file === active.path ? { ...active, mtimeMs: now } : null,
+      transcriptEvidence: async (_engine: string, file: string) => {
+        if (file.endsWith("/torn.jsonl")) return null;
+        const lastRecordTs = now - (file.endsWith("/stale.jsonl") ? 600_000 : 240_000);
+        return { turn: "busy", lastRecordTs, activityFacts: { lastRecordAt: lastRecordTs, lastAgentWorkAt: lastRecordTs } };
+      },
+    }), refreshLifecycleJournal: () => ({ appended: 0, skipped: 0, throttled: false }),
+  } as never);
+  for (const full of [true, false]) {
+    const targeted = await bindings.agent_activity({ conversationId: active.conversationId, liveOnly: true, full });
+    expect(targeted).toMatchObject({ count: 0, excludedGoneCount: 0, excludedProgressCount: 1, excludedUnverifiedCount: 0 });
+    const live = await bindings.agent_activity({ liveOnly: true, full });
+    expect(live).toMatchObject({ count: 1, excludedGoneCount: 1, excludedProgressCount: 1, excludedUnverifiedCount: 1,
+      stalledCount: 0, stalledConfirmedCount: 0, conversations: [{ conversationId: "conversation_managed" }] });
+    const all = await bindings.agent_activity({ liveOnly: true, includeGone: true, full });
+    expect(all).toMatchObject({ count: 4, excludedGoneCount: 0, excludedProgressCount: 0, excludedUnverifiedCount: 0,
+      stalledCount: 1, stalledConfirmedCount: 1, conversations: expect.arrayContaining([
+        expect.objectContaining({ reason: "unhosted_transcript_progress", verified: true, lifecycle: "running" }),
+        expect.objectContaining({ reason: "unhosted_transcript_unverified", verified: false, lifecycle: "running" }),
+      ]) });
+  }
+});

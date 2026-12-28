@@ -2497,3 +2497,66 @@ test("full activity evidence retains the exit and stop source of a gone structur
   expect(snapshot.conversations[0]!.hostExit).toMatchObject({ stop: { path: "idle-retirement-sweep", operationId: "sweep-fixture-operation" }, exit: { code: null, signal: "SIGTERM" } });
   expect(snapshot.conversations[0]!.previousHostExit).toEqual(entry.previousHostExit);
 });
+
+test("unhosted native work survives a torn tail without granting process liveness", async () => {
+  const transcript = path.join(sandbox(), "external.jsonl");
+  const entry = structuredEntry(transcript, 4242);
+  const managed = entry.structuredHost;
+  entry.structuredHost = null;
+  entry.status = "unhosted";
+  const registry = { entries: { worker: entry }, conversations: {}, receipts: {}, conversationAliases: {} } as unknown as RegistryFile;
+  const { assignmentClosure } = await import("@/lib/boardMaintenance/closure");
+  let age = 604;
+  const read = async (...records: string[]) => {
+    fs.writeFileSync(transcript, records.join("\n") + "\n");
+    const inputs = sources({
+      listFiles: async () => [fileEntry({ path: transcript, mtime: (NOW - age) / 1000 })],
+      registrySnapshot: () => registry,
+      pipelines: () => [],
+      transcriptEvidence: readLivenessTranscriptEvidence,
+    });
+    const snapshot = await agentLivenessSnapshot({}, inputs);
+    const row = snapshot.conversations[0]!;
+    expect(livenessRecordIsLive(row)).toBe(false);
+    if (row.lifecycle === "running") {
+      expect(snapshot).toMatchObject({ stalledCount: 0, stalledConfirmedCount: 0 });
+      expect(projectLivenessEvents([row])).toEqual([]);
+      expect(assignmentClosure({ path: transcript, panePid: null, state: "linked", error: null, at: new Date(NOW).toISOString() },
+        row, registry, inputs.probe, true).unresolved).toBeDefined();
+    }
+    return row;
+  };
+  const record = (type: string, ms = age) => JSON.stringify({
+    type: type.startsWith("function_") ? "response_item" : "event_msg",
+    timestamp: new Date(NOW - ms).toISOString(), payload: { type, call_id: "check", name: "check" },
+  });
+  const start = record("task_started", 900_000);
+  const call = record("function_call");
+  const progress = { lifecycle: "running", reason: "unhosted_transcript_progress", verified: true,
+    host: { state: "gone", kind: "none", pid: null }, stalledForMs: null };
+  expect(await read(start, record("agent_message"))).toMatchObject(progress);
+  const active = await read(start, call);
+  expect(active).toMatchObject({ ...progress, silentForMs: 604 });
+  const { taskWorkEvidence, workEvidenceLines } = await import("@/lib/boardMaintenance/evidence");
+  const work = taskWorkEvidence({ id: "fixture", status: "assigned" }, [{
+    conversationId: active.conversationId!, via: "assignment", lifecycle: active.lifecycle, lastRecordAt: active.lastRecordAt,
+  }], [], NOW);
+  expect(work.verdict).toBe("working");
+  expect(workEvidenceLines([work], NOW)[0]).toContain("running, transcript 0 min ago");
+  for (const tail of ["{", JSON.stringify({ output: "x".repeat(150_000) })]) {
+    expect(await read(start, call, tail)).toMatchObject({ lifecycle: "running", reason: "unhosted_transcript_unverified",
+      verified: false, silentForMs: null, stalledForMs: null });
+  }
+  expect(await read(record("function_call_output"))).toMatchObject(progress);
+  expect(await read(start, call, record("task_complete"))).toMatchObject({ lifecycle: "gone", reason: "host_gone_turn_settled" });
+  for (const records of [[start, record("token_count")], [start, record("function_call", -1)],
+    [start, call, record("task_complete"), record("task_started")]]) {
+    expect(await read(...records)).toMatchObject({ lifecycle: "stalled", reason: "host_gone_turn_open" });
+  }
+  entry.structuredHost = managed;
+  expect(await read(start, call)).toMatchObject({ lifecycle: "stalled", host: { kind: "structured" } });
+  entry.structuredHost = null;
+  age = 600_000;
+  expect(await read(start, record("function_call"))).toMatchObject({ lifecycle: "stalled", verified: true });
+  expect(await read("{")).toMatchObject({ lifecycle: "gone", reason: "host_gone_turn_unverified", verified: false });
+});

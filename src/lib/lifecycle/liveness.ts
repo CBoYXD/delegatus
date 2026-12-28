@@ -68,6 +68,8 @@ export type AgentLivenessReason =
   /** A live host with a turn that is still moving. */
   | "evidence_unverified"
   | "host_gone_turn_unverified"
+  | "unhosted_transcript_progress"
+  | "unhosted_transcript_unverified"
   | "host_alive_turn_active"
   /** A live host with a settled turn — the agent is awaiting input. */
   | "host_alive_turn_idle"
@@ -85,7 +87,7 @@ export type AgentLivenessReason =
   | "permission_request"
   /** A live structured host is blocked on an operator question. */
   | "question"
-  /** The zombie: an open turn whose host is gone. Nothing will ever finish it. */
+  /** An open turn stranded after host loss. */
   | "host_gone_turn_open"
   /** The host exited after its turn settled — a finished or killed stage. */
   | "host_gone_turn_settled"
@@ -245,6 +247,8 @@ export interface AgentLivenessRequest {
   /** Restrict to conversations the scan still projects as live or stalled, or
       that the registry projection currently hosts. */
   liveOnly?: boolean;
+  /** Include scan candidates for agent_activity's separate unhosted counts. */
+  countUnhosted?: boolean;
   stallAfterMs?: number;
   limit?: number;
   /** The caller's lifetime. Cancelling it stops the generation read and starts
@@ -632,11 +636,8 @@ function hostProviderRetry(
  * The whole decision table, pure and injectable so the zombie can be replayed
  * as a test instead of described in a comment.
  *
- * The case that matters: `host_gone_turn_open`. A pane-less structured attempt
- * whose transcript ends mid-turn while its host process is gone is reported
- * `stalled` immediately and unconditionally — no silence threshold, because the
- * turn has no process left that could ever advance it. The pipeline record for
- * that same attempt keeps claiming `running`; this surface refuses to echo it.
+ * A recorded host death over an open turn still stalls immediately. Absence
+ * of a managed process alone cannot disprove recent native work (#5702).
  *
  * `unknown` host evidence is aged. Reporting `starting` on it regardless of age
  * makes an orphaned transcript from last week look like a launch in progress —
@@ -648,6 +649,9 @@ export function evaluateLiveness(input: {
   silentForMs: number | null;
   stallAfterMs: number;
   turnVerified?: boolean;
+  /** No recorded process, exit or receipt proving a managed host died. */
+  unhosted?: boolean;
+  workAgeMs?: number;
   apiRequestAgeMs?: number | null;
   launchAgeMs?: number | null;
   startingGraceMs?: number;
@@ -675,6 +679,15 @@ export function evaluateLiveness(input: {
     && input.providerProgressAt > input.providerThrottleAt;
   if (input.host.state === "alive" && input.turnState === "busy" && input.providerRetryAt && !progressSupersedesThrottle) {
     return { lifecycle: "waiting", reason: "provider_throttled", retryAt: input.providerRetryAt };
+  }
+  if (input.unhosted && input.host.state === "gone" && input.turnState !== "idle") {
+    if (input.turnVerified !== false && input.workAgeMs != null && input.workAgeMs >= 0 && input.workAgeMs < input.stallAfterMs) {
+      return { lifecycle: "running", reason: "unhosted_transcript_progress" };
+    }
+    // File age can defer a verdict on a torn tail, never verify work or silence.
+    if (input.turnVerified === false && input.silentForMs === null && input.launchAgeMs != null && input.launchAgeMs >= 0 && input.launchAgeMs < input.stallAfterMs) {
+      return { lifecycle: "running", reason: "unhosted_transcript_unverified" };
+    }
   }
   if (input.turnVerified === false) {
     if (input.host.state === "gone") return { lifecycle: "gone", reason: "host_gone_turn_unverified" };
@@ -734,7 +747,9 @@ export function evaluateActivityLiveness(input: Parameters<typeof evaluateLivene
       && activity?.state !== "checking" && silent)
     && !((input.activityFacts?.turnBoundaryVerified === false && !goneOverOpenCall && !requestVisible || input.unresolvedActivityOwnership)
       && activity?.state !== "checking" && silent);
+  const workAt = input.activityFacts?.lastAgentWorkAt;
   const verdict = evaluateLiveness({ ...input, turnVerified: verified,
+    workAgeMs: workAt == null ? undefined : input.now - workAt,
     apiRequestAgeMs: requestVisible ? input.apiRequestAgeMs : null,
     settledStage: input.settledStage && activity?.state !== "checking" && !input.activityFacts?.openCall,
     silentForMs: activity?.state === "checking" ? null : input.silentForMs });
@@ -1459,6 +1474,7 @@ async function livenessSnapshotWithin(
         return projectSelection.matches(hostedDescriptions.get(entry.path) ?? entry);
       },
       liveOnly: request.liveOnly,
+      recentWorkAfterMs: request.countUnhosted ? now - stallAfterMs : undefined,
       limit,
       hostedPaths,
     };
@@ -1682,7 +1698,11 @@ async function livenessSnapshotWithin(
           canonicalConversationId(registry, stageConversationId) as `conversation_${string}`)).some(delivery => delivery.state !== "delivered"));
     const workProcesses = evidence !== null && lastRecordMs !== null && host.state === "alive" && turnState !== "idle" && host.pid !== null
       ? processes(host.pid) : [];
+    const exitProcess = registryEntry?.hostExitProcess ?? registryEntry?.structuredHost?.exitProcess ?? registryEntry?.structuredHost?.process;
+    const unhosted = host.state === "gone" && host.kind === "none" && !exitProcess && !receiptHost
+      && !unresolvedCurrentWriters.has(conversationId ?? entry.path);
     const verdict = evaluateActivityLiveness({
+      unhosted,
       host,
       turnState,
       silentForMs: streamingAgeMs === null ? silentForMs : Math.min(silentForMs ?? Infinity, streamingAgeMs),
@@ -1713,7 +1733,7 @@ async function livenessSnapshotWithin(
       lastRecordMs,
       silentForMs: verdict.verified ? silentForMs : null,
       host,
-      hostExit: host.state === "gone" ? readHostExit(registryEntry?.hostExitProcess ?? registryEntry?.structuredHost?.exitProcess ?? registryEntry?.structuredHost?.process) : null,
+      hostExit: host.state === "gone" ? readHostExit(exitProcess) : null,
       previousHostExit: registryEntry?.previousHostExit,
       pipeline,
       evidenceSource: (!attempted ? "projection" : evidence !== null ? "transcript" : "unreadable") as AgentLivenessRecord["evidenceSource"],

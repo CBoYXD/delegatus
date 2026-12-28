@@ -1,6 +1,6 @@
 import { emptyBackgroundTaskLedger, foldBackgroundTaskRecords, pendingBackgroundTasks } from "@/lib/pipelines/backgroundTasks";
 import { recordValue, recordsValue } from "@/lib/scanner/json";
-import { lastTurnFromRecords } from "@/lib/scanner/turnDuration";
+import { isAgentWorkRecord, lastTurnFromRecords } from "@/lib/scanner/turnDuration";
 import { turnStateFromRecords } from "@/lib/accounts/migration/turnState";
 import { checkCommand, waitShapedCall, type AgentActivityFacts } from "./agentActivity";
 
@@ -60,8 +60,10 @@ export function activityFactsFromRecords(records: Record<string, unknown>[], now
     }
     calls.delete(id);
   };
+  let lastAgentWorkAt: number | null = null;
   for (const record of currentRecords) {
     const at = Date.parse(String(record.timestamp ?? ""));
+    if (Number.isFinite(at) && isAgentWorkRecord(record, codex)) lastAgentWorkAt = Math.max(lastAgentWorkAt ?? at, at);
     const payload = recordValue(record.payload);
     if (payload?.type === "function_call" || payload?.type === "custom_tool_call") {
       let input: Record<string, unknown> = {};
@@ -81,5 +83,5 @@ export function activityFactsFromRecords(records: Record<string, unknown>[], now
   }
   const openCall = [...calls.values()].sort((a,b) => b.at - a.at).find(p => waitShapedCall(p.call))?.call ?? [...calls.values()].at(-1)?.call ?? null;
   const background = pendingBackgroundTasks(foldBackgroundTaskRecords(emptyBackgroundTaskLedger(), currentRecords), nowMs).filter(t => t.kind !== "wakeup").map(task => ({ id: task.id, description: taskLabels.get(task.id) ?? null }));
-  return { lastRecordAt, turnStartedAt, turnBoundaryFound, openCall, recentWait, background };
+  return { lastRecordAt, lastAgentWorkAt, turnStartedAt, turnBoundaryFound, openCall, recentWait, background };
 }
