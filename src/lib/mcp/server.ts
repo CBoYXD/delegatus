@@ -39,6 +39,7 @@ import { textLengthError } from "@/lib/textLimits";
 import { codePointText, normalizedUtf16Text, storedUtf16Text, utf16Text } from "@/lib/textLimitSchema";
 import { recordedCheckInput } from "@/lib/recordedChecks/input";
 import { pipelineResumeConditionSchema } from "@/lib/pipelines/pauseMetadata";
+import { CLOUD_LIMIT_MAX_MINUTES, CLOUD_LIMIT_MIN_MINUTES, CLOUD_TURN_LIMIT_MS } from "@/lib/pipelines/cloudStage";
 import { prototypePublishSchema } from "@/lib/prototypeReview/input";
 import { safeTelegramPost } from "@/lib/prototypeReview/telegramPostFailure";
 import type { LegatusHistoryProjection } from "@/lib/prototypeReview/legatusHistory";
@@ -3254,7 +3255,7 @@ export function createMcpToolService(
       if (!requestId || !scope) return null;
       const permit = () => policy?.permit(tool, effective);
       const verdict = permit();
-      if (verdict && !verdict.allowed) return failure(tool, requestId, verdict.code, verdict.error, false);
+      if (verdict && !verdict.allowed) return failure(tool, requestId, verdict.code, verdict.error, verdict.retryable === true);
       let record: McpReceiptRecord | null;
       try { record = await receipts.lookup(receiptKey(tool, requestId, scope)); }
       catch { return failure(tool, requestId, "receipt_unavailable", "the caller's receipt could not be read", true, false, { check: "receipt-store" }); }
@@ -3421,7 +3422,7 @@ export function createMcpToolService(
         const responseRequestId = keyedLiveRead || liveHistory ? requestId : null;
         if (keyedLiveRead && !requestId) return finish(failure(typedTool, null, "invalid_request", "clientRequestId is required", false), "failure");
         const verdict = permit();
-        if (verdict && !verdict.allowed) return finish(failure(typedTool, responseRequestId, verdict.code, verdict.error, false), "failure");
+        if (verdict && !verdict.allowed) return finish(failure(typedTool, responseRequestId, verdict.code, verdict.error, verdict.retryable === true), "failure");
         try {
           await measure("caller", async () => bindings[typedTool].authorizeReceipt?.(effectiveArgs));
           context.boardRead?.assert();
@@ -3444,13 +3445,31 @@ export function createMcpToolService(
       const recoveryStore = recoverable && supportsMcpRecovery(receipts) ? receipts : null;
       if (recoverable && !recoveryStore) throw new Error(`MCP receipt store cannot recover ${typedTool}`);
 
+      /* A replaced seat may have lost the answer to its own rotation, and the
+         seat record names that rotation only until the next one (#5490). The
+         answer this caller was given under this key, for these arguments, is
+         read back; nothing is claimed or dispatched, and any other receipt
+         answers with the refusal alone. */
+      const finishedRotationReceipt = async (): Promise<McpToolResult | null> => {
+        const lookup = (receipts as Partial<McpRecoveryReceiptStore>).lookup;
+        if (!lookup || receiptIdentity === undefined) return null;
+        try {
+          const digest = callerBoundDigest(requestDigest(typedTool, binding.canonicalizeReceiptArgs?.(effectiveArgs) ?? effectiveArgs), receiptIdentity);
+          const record = await lookup.call(receipts, receiptKey(typedTool, requestId, null));
+          return record?.digest === digest && record.result?.ok && !rotationOutcomeOpen(effectiveArgs, record.result)
+            && runWithMcpCallerResolution(() => binding.receiptIdentity?.()) === receiptIdentity ? { ...record.result, replayed: true } : null;
+        } catch { return null; }
+      };
+
       /* Refused before the receipt is claimed, on purpose. A refusal is a
          property of who is calling, not of the operation, so it must not burn the
          clientRequestId — the same call becomes legitimate the moment the operator
          grants the tool, and a spent receipt would answer it with a stale no. */
       const verdict = permit();
       if (verdict && !verdict.allowed) {
-        return finish(failure(typedTool, requestId, verdict.code, verdict.error, false), "failure");
+        const recorded = verdict.code === "orchestrator_seat_revoked" && typedTool === "rotate_orchestrator" ? await finishedRotationReceipt() : null;
+        return recorded ? finish(recorded, "replay")
+          : finish(failure(typedTool, requestId, verdict.code, verdict.error, verdict.retryable === true), "failure");
       }
       if (typedTool === "start_project") {
         const parsed = startProjectInput.safeParse(effectiveArgs);
@@ -4698,7 +4717,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   conversation_deliverability: "Read whether one conversation currently has a deliverable host from the durable registry record. An accepted resume stays synchronizing until the current generation records a claimed process; reclaimed, orphaned (the engine runs but its recorded owner process is gone), synchronizing, superseded, and unknown are distinct conditions. `queue` lists accepted sends that are not settled; a deliverable host can still have sends waiting behind an unclaimed `headOperationId`.",
   conversation_messages: "Read one conversation newest-first as engine-normalized records; Claude and Codex return the same shape, while hook attachments and usage envelopes are omitted. Identity accepts conversationId, transcriptPath, or selectedContext and resolves through the same bounded paths as get_conversation. kinds is a non-empty subset of message | reasoning | tool_call | tool_result | trace (default message). roles is a non-empty subset of user | assistant | system | tool (default all). since is an inclusive ISO timestamp lower bound. limit clamps to 1..200 (default 20); maxChars clamps to 1..16000 (default 4000), and truncated marks cut text after secret redaction. Records are newest-first. Pass the opaque cursor unchanged with an omitted or fresh clientRequestId for each next-older page while hasMore is true; cursors are bound to the transcript and filters. A normal empty page returns records: []. File work is bounded by the page, so a 100 MB rollout is never parsed in full.",
   deploy_exact_sha: "Deploy the serving Delegatus application by commit SHA or unique prefix of at least 7 characters on the tracked branch. Never a branch name. Its server-attributed designated seat can deploy. A deployer launched by the seat or by the operator’s session can deploy its approved SHA while its launch and grant are active. Idempotent by clientRequestId; deployments serialize at admission. Green means the tracked branch's required checks passed on the requested SHA. A not-green refusal gives outcome:not-executed, the green state and check names; retry the same key once green. A permanently closed key gives outcome:not-executed and nextAction:new-request-permitted. Checkout admission has a ten-second work budget plus admission-lock settlement, and waits up to one second for a transient holder at each custody observation. Busy names a live deployment, retention, update or pending restart, without a finished deployment id; it is not executed and the same key can be retried after its holder settles. A control timeout gets a separate five-second admission reconciliation budget: accepted names the deployment id; a fenced absence gives not-executed. If the reconciliation source itself is unavailable, preserve the original key for recovery. A matching SHA already deploying joins that deployment; a different SHA stays busy. An accepted seat deploy records wakeOnSettle:true. End the turn and the next wake reports the terminal phase and paused lanes. A deployer receives wakeOnSettle:false and polls deployment_status.",
-  get_pipeline: "Read one pipeline by durable id, with stageDigests and graphDigest for a guarded graph edit. Use full:true for delivery ownership, closeReport, work links and retained bodies. Compact by default; full:true or compact:false returns the whole record, prompts, role scaffolds and attempt transcripts included. `stageId` narrows the answer to that stage and one attempt (the latest by default, or `attempt`): its verdict, findings, reported summary, conversation and error, with no prompts or transcripts. `compact: true` answers the list_pipelines compact row plus the digests.",
+  get_pipeline: "Read one pipeline by durable id, with stageDigests and graphDigest for a guarded graph edit. Use full:true for delivery ownership, closeReport, work links and retained bodies. Compact by default; full:true or compact:false returns the whole record, prompts, role scaffolds and attempt transcripts included. `stageId` narrows the answer to that stage and one attempt (the latest by default, or `attempt`): its verdict, findings, reported summary, conversation and error, with no prompts or transcripts. A cloud stage also answers cloudLimit, the observation limit in minutes its next attempt takes, and a held cloud task answers remoteTurn: limitAt, when its observation ends, and limitMinutes, the limit in force. `compact: true` answers the list_pipelines compact row plus the digests.",
   board_snapshot: "Read a bounded, redacted snapshot of the Delegatus board, durable placement, and the selected project's hidden conversation count.",
   list_pipelines: "Accepts a project key, display name or repository folder in any letter case; omission uses the caller's existing board scope. List durable pipelines newest-created first, compact by default, with cursor pagination and a 24 KB page budget. Follow nextCursor with the same filters. full:true reads complete records; compact:false restores the previous bounded board cards: id, task, project, branch/worktree, state and stateDetail, cursor stage, task links, and a per-stage summary (role, engine, attempt count, latest attempt's state and verdict). Deliberately carries no bodies — the spec, stage prompts, role scaffolds and every attempt's input/output transcript are read with get_pipeline, which still returns the whole record. hasSpec tells you a spec exists; long free text is truncated. `state: \"open\"` selects every state a lane can still move from (everything but completed and closed). `compact: true` shrinks each row to id, the title's first line, state, cursor, a clamped stateDetail and per stage its id and latest attempt {n, state, verdict}; get_pipeline with `stageId` then reads one stage's conclusion.",
   conversation_action: "Control or archive Delegatus conversations. speed applies serviceTier in place without cutting a turn; stage conversations use the stage runtime switch. interrupt, kill, resume, compact and permission accept one conversation by id, transcript path, or selected-card reference. An interrupt answers once its receipt settles, usually within seconds: `interrupted` stopped the running turn, including a running tool call, and `failed` carries its reason (`no-running-turn` when the host was idle); `settled: false` means read message_receipt with its operationId. Messages queued for that conversation then start its next turn. A host's tool permission requests are answered with permission and decision allow (once) or deny, optionally naming requestId, and its native question or plan with answer, requestId (the question's reason id) and answers, text, or approve. archive and unarchive also accept up to 100 targets; they update the existing board hidden placement without requiring a live host or readable transcript. Each archive or unarchive target expands to every registered generation path while preserving an exact transcriptPath and a spawn:<launchId> placeholder. Each per-target outcome lists the paths actually written by this call; already-archived means the full expanded set was already hidden. Archive execution requires the operator root or a designated orchestrator seat and retains conversation_action's existing cross-project reach.",
@@ -4924,10 +4943,14 @@ const snapshotScopeSchema = z.discriminatedUnion("kind", [
 const agentMemoryMaxSchema = z.number().int().min(2 ** 30).max(2 ** 40).nullable().optional()
   .describe("Agent memory cap in bytes, 1 GiB through 1 TiB; null inherits. Launch clamps to the shared machine budget.");
 
+const cloudLimitMinutesSchema = z.number().int().min(CLOUD_LIMIT_MIN_MINUTES).max(CLOUD_LIMIT_MAX_MINUTES).nullable().optional()
+  .describe(`How long a submitted Codex Cloud or Claude Cloud turn of this stage is observed, in minutes from its task receipt, ${CLOUD_LIMIT_MIN_MINUTES} through ${CLOUD_LIMIT_MAX_MINUTES}; null or omitted takes the default of ${CLOUD_TURN_LIMIT_MS / 3_600_000} hours. Preparation and submission keep their own 30 minutes. Local runs ignore it.`);
+
 const pipelineStageSchema = z.object({
   runtime: z.enum(["local", "codex-cloud", "claude-cloud"]).optional()
     .describe("Stage execution location. Omitted inherits the project default. codex-cloud runs Codex reviewer, verifier and builder/fix stages and claude-cloud runs Claude reviewer, verifier, architect and builder/fix stages, each on the published lane branch. A Codex Cloud failure stops the stage with its reason; local execution requires an explicit override. Claude Cloud retains a visible local fallback with its cause."),
   agentMemoryMaxBytes: agentMemoryMaxSchema,
+  cloudLimitMinutes: cloudLimitMinutesSchema,
   /* Bounds here stay exactly as wide as the engine's: it trims before it
      checks, so a padded id it accepts must not be refused at the door. */
   id: z.string().regex(/^\s*[A-Za-z0-9_-]{1,64}\s*$/u)
@@ -5369,6 +5392,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     model: pipelineStageSchema.shape.model.describe("override-stage: runtime model, or null to inherit."),
     effort: pipelineStageSchema.shape.effort.describe("override-stage: reasoning effort, or null to inherit."),
     agentMemoryMaxBytes: agentMemoryMaxSchema,
+    cloudLimitMinutes: cloudLimitMinutesSchema.describe("override-stage: the stage's cloud observation limit in minutes, applied from the next attempt; null returns to the default. retry-stage of a held task grants the stage's current limit."),
     serviceTier: pipelineStageSchema.shape.serviceTier.describe("override-stage: Codex tier, null to inherit; default or standard opts out."),
     access: pipelineStageSchema.shape.access.describe("override-stage: repository mutation policy."),
     account: pipelineStageSchema.shape.account.describe("override-stage: account pin, or null to clear it."),
@@ -5807,6 +5831,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     clientRequestId: clientRequestIdSchema.optional(),
     project: z.string().min(1).describe("Project key, display name or repository name whose designated orchestrator to report on. Case and surrounding whitespace are ignored; lookup never waits for a completed catalog scan."),
     full: z.boolean().optional().describe("Compact by default: the seat without its mandate and role table, and counts for intentHistory and lineage. true returns every record whole."),
+    designation: z.string().trim().min(1).max(128).optional().describe("The request key a rotation handoff names. The answer adds designation.state: committed, pending with recheckAfterSeconds and giveUpAt, late, abandoned with its reason, or unknown while the seat record cannot be read."),
   }).passthrough(),
   create_orchestrator: z.object({
     clientRequestId: clientRequestIdSchema,
@@ -5883,7 +5908,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
       .describe("Automatic releases: off until enabled, 30 visible changes, 12-hour gap, six-hour production soak and screenshots every time. why is required from agents. requestNow skips amount/gap but keeps every blocker; hold names an incident, null clears it. Only the project seat or operator may turn askBeforePublish off, quoting the operator request. Read release status here."),
     problemId: z.string().trim().min(1).max(128).optional().describe("Read the full local problem report named by a wake, including after delivery. Undo or replacement returns null for the old identity."),
     autoRotate: z.object({ enabled: z.boolean().optional(), thresholdPercent: z.union([z.number(), z.string(), z.null()]).optional(), maxAgeHours: z.union([z.number(), z.string(), z.null()]).optional(), why: z.string().nullable().optional() }).optional()
-      .describe("Automatic seat rotation, off by default, always at an idle moment with a handoff. thresholdPercent is 50–90 (default 50; null restores it); once Claude has compacted a seat on its own, the seat rotates and the trigger moves under that compaction point. maxAgeHours rotates a seat conversation older than that, 0–168 (default 6; 0 off; null restores it). Every non-gateway change requires why, naming the request."),
+      .describe("Automatic seat rotation, off by default, always at an idle moment with a handoff. thresholdPercent is 50–90 (default 50; null restores it); once Claude has compacted a seat on its own, the seat rotates and the trigger moves under that compaction point, until a seat of the same model is measured past it without compacting. maxAgeHours rotates a seat conversation older than that, 0–168 (default 6; 0 off; null restores it). Every non-gateway change requires why, naming the request."),
     curation: z.object({ enabled: z.boolean().optional(), intervalHours: z.union([z.number(), z.string()]).nullable().optional() }).optional()
       .describe("Role memory curator: independent per-project timer, enabled by default, minimum gap 1–168 hours, default 6; null restores 6. Every trigger respects this gap. Needs no reason."),
     maintenance: z.object({ enabled: z.boolean().optional(), intervalHours: z.union([z.number(), z.string()]).nullable().optional(), window: z.object({ timeZone: z.string(), weekdays: z.array(z.number()), startHour: z.number(), endHour: z.number() }).nullable().optional() }).optional()

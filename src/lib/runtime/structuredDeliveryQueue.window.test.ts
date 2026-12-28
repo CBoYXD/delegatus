@@ -50,7 +50,7 @@ test.each(["viewer", "runtime"])("a waiting send wakes once after the %s process
     }
     expect(await read()).toEqual(queued);
     expect((await client.operationStatus(follower))?.receipt).toMatchObject({
-      status: "queued", reason: "input-window-full", revision: 2,
+      status: "queued", reason: "input-window-full", revision: 1,
     });
     const fenced = await client.transitionOperation(follower, "failed", { reason: "recipient gone" },
       { requirePristineAdmission: true, fromStatuses: ["queued"] });

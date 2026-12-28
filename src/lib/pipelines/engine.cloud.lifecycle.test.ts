@@ -887,7 +887,7 @@ test.each([true, false])("a refused connect removes binding readiness and never 
     let waits = 0;
     h.ports.cloudClient = createHostedCloudStageClient({ ...backend.dependencies, waitForEnvironment: async () => { waits++; } });
     for (let i = 0; i < 8 && lane().state !== "needs_decision"; i++) await step(h);
-    expect(waits).toBe(offline ? 40 : 0);
+    expect(waits).toBe(offline ? 400 : 0);
     expect(h.spawnInputs).toHaveLength(0);
     expect(attempt().cloud).toMatchObject({ phase: "failed", taskId: null, submissionUnresolved: false });
     expect(attempt().cloud?.fallback).toBeUndefined();
@@ -897,7 +897,7 @@ test.each([true, false])("a refused connect removes binding readiness and never 
     expect(backend.calls.filter(call => call.method === "thread/start")).toHaveLength(1);
     expect(backend.calls.some(call => call.method === "turn/start")).toBe(false);
   } finally { backend.stop(); }
-}, 15_000); // The offline case exercises all 40 connect waits and their authority checks.
+}, 180_000); // The offline case exercises all 400 connect waits and their authority checks.
 
 test("a stage with a ready binding survives deferred registry connect and passes in Cloud", async () => {
   const { h } = await fixture({ enabled: false, accountId: "connect-success" });

@@ -126,6 +126,9 @@ test("legacy release receipts survive the first rotation and expire with the run
     const itemsShown = alerts.map(alert => `${digest(["signal", alert.id])}@${digest([alert.label, null])}`);
     fs.writeFileSync(file, JSON.stringify({ version: 2, projects: { [PROJECT]: { seatEpoch: 6, itemsShown } } }));
     const old = seatTickStateForEpoch(readSeatTickState(PROJECT, file), 7);
+    // Upgraded on the same seat, the older receipts stay readable after a rollback.
+    const sameSeat = await gather({ pipelines: [], seatEpoch: 6 }, seatTickStateForEpoch(readSeatTickState(PROJECT, file), 6));
+    expect(sameSeat.state.itemsShown).toEqual([...itemsShown, ...alerts.map(alert => alert.id)]);
     const upgraded = await gather({ pipelines: [] }, old);
     expect(reasonsOf(seatTickDecision(upgraded))).not.toContain("release-settled");
     writeSeatTickState(PROJECT, upgraded.state, file);
@@ -135,6 +138,13 @@ test("legacy release receipts survive the first rotation and expire with the run
     const { verdict } = seatTickDecision(next);
     if (verdict.kind !== "wake") throw new Error("Missing new settlement");
     expect(verdict.items.map(item => item.id)).toEqual([`release-settled:${run.key}:${NOW}`]);
+    // A release before the run id knows only the signal digest of a delivered run.
+    const delivered = seatTickWakeCommit(next.state,
+      seatTickWakeCommitPlan(verdict, { fingerprint: next.changeFingerprint, eventsThrough: 0 })!, NOW);
+    const wakeId = `release-settled:${run.key}:${NOW}`;
+    const label = next.releaseAlerts!.find(alert => alert.id === wakeId)!.label;
+    expect(delivered.itemsShown).toContain(`${digest(["signal", wakeId])}@${digest([label, null])}`);
+    expect(delivered.itemsShown).toContain(wakeId);
   } finally { mutateReleaseProject(PROJECT, () => previous); }
 });
 

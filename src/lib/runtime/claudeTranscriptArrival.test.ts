@@ -428,10 +428,10 @@ test("the full window annotates the head and followers without claiming them", a
   const fence = (id: string) => f.journal.transitionOperation(id, "failed", { reason: "recipient gone" },
     { fromStatuses: ["pending", "queued"], requirePristineAdmission: true });
   for (const id of ["head", "follower", "raced"]) {
-    expect(f.receipt(id)).toMatchObject({ revision: 2, status: "queued", reason: "input-window-full" });
+    expect(f.receipt(id)).toMatchObject({ revision: 1, status: "queued", reason: "input-window-full" });
   }
   for (const id of ["head", "follower"]) {
-    expect(fence(id).receipt.status).toBe("failed");
+    expect(fence(id).receipt).toMatchObject({ status: "failed", revision: 2 });
     expect(() => f.journal.transitionOperation(id, "delivering")).toThrow();
   }
   f.journal.transitionOperation("raced", "delivering");

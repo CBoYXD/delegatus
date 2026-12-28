@@ -472,6 +472,9 @@ export async function runClaimedRequest(
           // The retained attempt records an unknown delivery. It must not hold
           // the slot or own the conversation once its execution has ended.
           ? { ...row, ...(delivery === "unconfirmed" && !ownerRunPending() && !ownerStopPending(row) ? { capacityReleased: true as const } : {}),
+            // A release without leaseLoss must not restart this turn or answer
+            // it. It keeps a retained attempt; otherwise it needs this mark.
+            ...(delivery === null || !row.ownerTurn.completionAttempt ? { completionAccepted: true as const } : {}),
             ownerTurn: { ...row.ownerTurn, leaseLoss, lateAnswer: undefined,
             ...(delivery === null ? { completionAttempt: undefined } : {}) } } : row;
         try {

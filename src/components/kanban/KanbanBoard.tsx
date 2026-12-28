@@ -3,7 +3,7 @@ import { taskBoardStatus } from "@/lib/tasks/boardStatus";
 import { openOlderTaskRecord, readBoardTasks, useMaterializedCreationIds } from "@/hooks/useFiles";
 import { finishedPastRetention } from "@/lib/tasks/boardVisibility";
 
-import { History, ListPlus, Maximize2, MessageSquarePlus, Minimize2, Pin, Workflow } from "lucide-react";
+import { Cloud, History, ListPlus, Maximize2, MessageSquarePlus, Minimize2, Pin, Workflow } from "lucide-react";
 import { Component, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
 
@@ -56,6 +56,7 @@ import { RemoteAgents, type RemoteAgentView } from "./RemoteAgents";
 import { remoteCardsFor, useRemoteFeed, type RemoteCard } from "./remoteFeed";
 import { MoreGlyph } from "./kanbanGlyphs";
 import { createKanbanModel, holdsOnlyDrafts, KANBAN_STATUSES, taskReasonFiltersOfCard, type KanbanCard as KanbanCardModel, type KanbanModel, type TaskReasonFilter } from "./kanbanModel";
+import { workFigures, workTitle, type WorkSplit } from "./workSplit";
 import { useStableCallback } from "./useStableCallback";
 import { BoardMenu } from "./compactMenu";
 import { KanbanPopover, useOverlay, type KanbanMenuItem } from "./kanbanMenus";
@@ -3307,12 +3308,16 @@ export function KanbanBoard(props: KanbanBoardProps) {
           (`barLead`, `barTrail`); the row's last item is the Viewer's attention island. */}
       <header ref={barRef} className="bar" data-bar="project" data-hidden-count={hiddenCount}>
         {props.barLead ? <div className="bar-slot bar-lead" data-bar-group="where">{props.barLead()}</div> : null}
-        {/* Who works is a dot and a number; the words are the tooltip's. */}
-        <span className="summary" data-bar-group="status" title={reachStatus ? undefined : t("kanban.summaryWorking", { count: model.totals.working })}>
+        {/* Who works is a mark and a number for each place; the words are the tooltip's. */}
+        <span className="summary" data-bar-group="status" title={reachStatus ? undefined : workTitle(t, model.totals.work) || undefined}>
           {reachStatus ?? (
             <>
-              <span className="dot" aria-hidden="true" />
-              <span className="num" data-bar-working="" aria-label={t("kanban.summaryWorking", { count: model.totals.working })}>{model.totals.working}</span>
+              {workFigures(t, model.totals.work).map((figure) => (
+                <span key={figure.place} className="work-figure" role="img" aria-label={figure.label} data-bar-work={figure.place} data-bar-working={figure.place === "local" ? "" : undefined}>
+                  {figure.place === "local" ? <span className="dot" aria-hidden="true" /> : <Cloud aria-hidden="true" />}
+                  <span className="num">{figure.count}</span>
+                </span>
+              ))}
               {props.updating ? <span className="bar-note" data-bar-updating="" data-bar-whole="">{t("dash.updating")}</span> : null}
             </>
           )}
@@ -3348,7 +3353,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
       {seatSide ? null : seatView}
       <div className="board-frame" id={boardId} tabIndex={-1} aria-label={t(timelineShown ? "timeline.title" : "kanban.columns")} data-walk-anchor="board">
       {timelineShown && loaded ? (
-        <BoardTimeline project={project} cards={timelineCards} members={timelineMembers}
+        <BoardTimeline project={project} cards={timelineCards} work={model.totals.work} members={timelineMembers}
           pipelines={pipelines} nowMs={props.now * 1000} preference={timeline.preference} onPreference={timeline.update}
           onOpenConversation={target => openRecorded({ path: target.agentPath, conversationId: target.conversationId })} />
       ) : null}
@@ -3578,6 +3583,24 @@ type CardHandlers = Pick<
   | "onSaveHold" | "onCancelHold"
 > & { holdEditingId?: string | null };
 
+/** The column head's working figures. Each keeps its words at every width: a
+    narrow head takes a second row for them. */
+function ColumnWork({ work }: { work: WorkSplit }) {
+  const { t } = useLocale();
+  const figures = workFigures(t, work);
+  if (!figures.length) return null;
+  return (
+    <span className="work">
+      {figures.map((figure) => (
+        <span key={figure.place} className={`${figure.place === "local" ? "live" : "in-cloud"} num`} data-work={figure.place} data-count={figure.count} title={figure.title}>
+          {figure.place === "cloud" ? <Cloud aria-hidden="true" /> : null}
+          <span className="ct">{figure.label}</span>
+        </span>
+      ))}
+    </span>
+  );
+}
+
 function KanbanColumnView({ status, model, mode, activeTab, filtering, emptyFiltered, collapsed, nowMs, remoteAgents, remoteAgentsByTask, remoteCards, pendingIds, editing, failedEdits, incomingEdits, onHideIdle, reading, agent, strip, menuOpen, widths, readerKeysByCard, draftsByCard, actingByCard, newTask, heldLaunches, onColumnMenu, cardProps }: {
   status: TaskStatus;
   /** Which column holds the wide share and the controls that move it (#1841);
@@ -3680,13 +3703,15 @@ function KanbanColumnView({ status, model, mode, activeTab, filtering, emptyFilt
       aria-labelledby={`kb-h-${status}`}
       role={mode === "tabs" ? "tabpanel" : "region"}
     >
-      <div className="col-head">
+      <div className={`col-head${column.work.local || column.work.cloud ? " has-work" : ""}`}>
         <h2 id={`kb-h-${status}`} title={label}>{label}</h2>
         <span className="n num">{filtering ? t("kanban.columnCount", { shown: shown.length, total: column.cards.length }) : column.cards.length}</span>
-        {column.working ? <span className="live num" data-count={column.working} title={t("kanban.columnWorking", { count: column.working })}><span className="ct">{t("kanban.columnWorking", { count: column.working })}</span></span> : null}
-        {column.needsYou ? <span className="needs num" data-count={column.needsYou} title={t("kanban.columnNeeds", { count: column.needsYou })}><span className="ct">{t("kanban.columnNeeds", { count: column.needsYou })}</span></span> : null}
-        {status === "assigned" && column.stopped ? <span className="stopped num" data-count={column.stopped} data-column-stopped={column.stopped} title={t("kanban.columnStopped", { count: column.stopped })}>{t("kanban.columnStopped", { count: column.stopped })}</span> : null}
-        {status === "blocked" && column.noReason ? <span className="no-reason num" data-count={column.noReason} data-column-no-reason={column.noReason} title={t("kanban.columnNoReason", { count: column.noReason })}>{t("kanban.columnNoReason", { count: column.noReason })}</span> : null}
+        <span className="marks">
+          <ColumnWork work={column.work} />
+          {column.needsYou ? <span className="needs num" data-count={column.needsYou} title={t("kanban.columnNeeds", { count: column.needsYou })}><span className="ct">{t("kanban.columnNeeds", { count: column.needsYou })}</span></span> : null}
+          {status === "assigned" && column.stopped ? <span className="stopped num" data-count={column.stopped} data-column-stopped={column.stopped} title={t("kanban.columnStopped", { count: column.stopped })}>{t("kanban.columnStopped", { count: column.stopped })}</span> : null}
+          {status === "blocked" && column.noReason ? <span className="no-reason num" data-count={column.noReason} data-column-no-reason={column.noReason} title={t("kanban.columnNoReason", { count: column.noReason })}>{t("kanban.columnNoReason", { count: column.noReason })}</span> : null}
+        </span>
         <span className="spacer" />
         {widths && widths.wide === status ? (
           <button

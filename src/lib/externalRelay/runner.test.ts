@@ -20,7 +20,7 @@ import { procBackend } from "@/lib/proc";
 import { processMatches, terminateHeadlessReviewerGroup } from "@/lib/agent/headless";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { createManagedClaudeAccount } from "@/lib/accounts/claude";
-import { advertisedSlots, completeRelayRequest, HANDOFF_DETAIL, memberLimitDetail, runClaimedRequest as runClaimedRequestWithLeaseWorker, runningCount } from "./runner";
+import { advertisedSlots, completeRelayRequest, HANDOFF_DETAIL, memberLimitDetail, relayRequestInFlight, runClaimedRequest as runClaimedRequestWithLeaseWorker, runningCount } from "./runner";
 import { relayActivity, relayOutcomeLabel } from "./activity";
 import { changeRun, dropRun, dropRunAsync, externalRelayFile, readRelayStore, readRunLedger, reserveRun, updateRelayStore, withFileLockAsync, type PairedRelay } from "./store";
 import { confirmRelayPairing } from "./pairing";
@@ -3563,13 +3563,16 @@ for (const trigger of ["hard_cap", "lease_lost"] as const) test(`owner ${trigger
   updateRelayStore(s => ({ ...s, relays: [paired] }));
   let stops = 0, working = true, recover = false, finished = false;
   let firstStop: { mode: string; cutoff: string | undefined; leaseLost: boolean } | undefined;
+  // The run row as a crash right after the cutoff would leave it on disk.
+  let crashRow: ReturnType<typeof readRunLedger>["runs"][number] | undefined;
   let reached!: () => void;
   const refused = new Promise<void>(r => { reached = r; });
   const ports = { launch: async () => ({ status: 202, body: { conversationId: `conversation_stop_${trigger}`, initialMessage: "delivered" } }),
     observe: async () => ({ state: "running" as const }), stopRetryMs: 1, pollMs: 1,
     stop: async (_conversationId: string, mode: "interrupt" | "kill") => {
       if (++stops === 1) {
-        const turn = readRunLedger().runs.find(row => row.requestId === requestId)?.ownerTurn;
+        crashRow = readRunLedger().runs.find(row => row.requestId === requestId);
+        const turn = crashRow?.ownerTurn;
         firstStop = { mode, cutoff: turn?.cancel, leaseLost: !!turn?.leaseLoss };
       }
       if (stops === 3) reached();
@@ -3603,6 +3606,32 @@ for (const trigger of ["hard_cap", "lease_lost"] as const) test(`owner ${trigger
         state: "finished", outcome: "lease_lost", delivery: null, finishedAt: expect.any(String) });
     } else expect(completion).toMatchObject({ outcome: "answered" });
     expect(stops).toBeGreaterThan(3); expect(working).toBe(false); expect(readRunLedger().runs).toEqual([]);
+    if (trigger === "lease_lost") {
+      // Roll back to a release that does not know leaseLoss, after the process
+      // died between the run write and the claim write.
+      const requests = externalRelayFile("requests");
+      const claims = JSON.parse(fs.readFileSync(requests, "utf8")) as { claims: { requestId: string }[] };
+      fs.writeFileSync(requests, JSON.stringify({ ...claims, claims: claims.claims.filter(claim => claim.requestId !== requestId) }));
+      const oldRow = structuredClone(crashRow!);
+      delete oldRow.ownerTurn!.leaseLoss;
+      delete oldRow.ownerTurn!.cancel;
+      delete oldRow.ownerTurn!.cancelledAt;
+      reserveRun({ ...oldRow, ownerPid: 2147483647, ownerIdentity: "gone" }, 1);
+      // A crash leaves the run directory the finished run has just removed.
+      fs.mkdirSync(oldRow.runDir, { recursive: true, mode: 0o700 });
+      let relaunches = 0;
+      const rollback = { ...ports, launch: async () => { relaunches++; return ports.launch(); },
+        observe: async () => ({ state: "ended" as const, finalText: relayReply("Again") }) };
+      for (let sweep = 0; sweep < 3; sweep++) {
+        await sweepExternalRelayOrphans(rollback);
+        // A restart retry runs beside the sweep; give it the turns to launch.
+        for (let i = 0; i < 2000 && !relaunches && readRunLedger().runs.length; i++) await fs.promises.stat(process.cwd());
+        while (relayRequestInFlight(requestId)) await fs.promises.stat(process.cwd());
+      }
+      expect(relaunches).toBe(0);
+      expect(deliveryRoutes).toEqual([]);
+      expect(readRunLedger().runs).toEqual([]);
+    }
   } finally { recover = true; await done; await service.close(); }
 });
 

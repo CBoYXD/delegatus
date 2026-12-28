@@ -405,6 +405,11 @@ export const AUTO_ROTATE_NUDGE_AFTER_MS = 15 * 60_000;
 /** Below a compaction point Claude is known to use, the rotation trigger sits at
     this share of it, so a seat between ticks still rotates before Claude compacts. */
 export const AUTO_ROTATE_COMPACTION_MARGIN = 0.9;
+/** A seat worked when its context grew by this share of its trigger since it
+    started. A successor that starts just under the trigger does not (#5490). */
+export const AUTO_ROTATE_WORK_SHARE = 0.5;
+/** Automatic replacements in a row of seats that did not work, before the next one waits for work. */
+export const AUTO_ROTATE_IDLE_REPLACEMENTS = 3;
 
 export function seatTurnProgressing(seat: SeatTickSeatInput): boolean {
   if (seat.turn !== "busy") return false;
@@ -2206,8 +2211,10 @@ function wakeItems(context: {
       deploy: { deploymentId: deploy.deploymentId, phase: deploy.phase, sha: deploy.sha, error: deploy.error },
     });
   }
+  // A settled run is also credited under the signal digest that releases before
+  // the run id read, so a rollback does not announce it again.
   for (const alert of context.releaseAlerts) items.push({ kind: "signal", id: alert.id, label: alert.label,
-    ...(alert.kind === "release-settled" ? { itemVersion: alert.id } : {}) });
+    ...(alert.kind === "release-settled" ? { itemVersion: alert.id, creditVersions: [releaseSettledSignalVersion(alert.id, alert.label)] } : {}) });
   for (const run of seatSettledMaintenance(input)) {
     const pageSize = 3;
     const entries = run.log.seat ?? [];
@@ -2735,6 +2742,12 @@ function childrenShown(before: readonly string[], shown: readonly string[]): str
   const replaced = new Set(shown.map(conversation));
   const merged = [...before.filter((token) => !replaced.has(conversation(token))), ...shown];
   return merged.slice(-SEAT_TICK_CHILDREN_SHOWN_LIMIT);
+}
+
+/** The receipt a release run had before its run id became the version. */
+export function releaseSettledSignalVersion(id: string, label: string): string {
+  const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  return `${hash(["signal", id])}@${hash([label, null])}`;
 }
 
 /** Stable per-item versions bind signals to the recipient that saw them and
