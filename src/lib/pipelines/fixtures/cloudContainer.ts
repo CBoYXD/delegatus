@@ -25,6 +25,8 @@ export type ContainerState = {
   /** The thread record stops answering its item list. */
   dropItems: boolean;
   message: string;
+  /** What the next turn reads answer, in order; `status` answers the rest. */
+  statuses?: ContainerState["status"][];
   /** Runs once, after the next export was requested and before it is answered. */
   duringExport?: () => Promise<void>;
 };
@@ -39,8 +41,9 @@ export function hostedContainer(directory: string, initial: Partial<ContainerSta
     if (method === "thread/read") return { model: MODEL, thread: { id: CONTAINER_TASK, ephemeral: false, environments: [environment] } };
     if (method === "thread/turns/list") {
       calls.polls++;
-      return { data: [{ id: TURN, model: MODEL, status: state.status,
-        ...(state.status === "failed" ? { error: { message: "Provider failure" } } : {}) }], nextCursor: null };
+      const status = state.statuses?.shift() ?? state.status;
+      return { data: [{ id: TURN, model: MODEL, status,
+        ...(status === "failed" ? { error: { message: "Provider failure" } } : {}) }], nextCursor: null };
     }
     if (method === "thread/items/list") {
       return { data: [{ turnId: TURN, item: { type: "commandExecution", command: edit, status: "completed" } },

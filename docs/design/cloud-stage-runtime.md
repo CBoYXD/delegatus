@@ -493,9 +493,12 @@ The creator, the project's current seat or the operator, with a proven identity,
 sends the reason in `answer` with `expectedStageId`, `expectedAttempt`,
 `expectedRevision` and a `clientRequestId`. One write records the reason, sets
 `cloud.submissionAbandoned` on attempt N and reserves attempt N+1 from the
-current stage definition. No second request is needed, so a `retry-stage` sent
-before the release can never start a paid submission: it names attempt N, or
-finds the lane already running. The old attempt keeps its task, stored result
+current stage definition. No second request is needed. A `retry-stage` sent
+before the release can arrive after attempt N+1 has parked, so from then on a
+retry that would start more work on that stage needs `expectedStageId` and
+`expectedAttempt` supplied by the caller; the MCP `stageId` shorthand does not
+fill the attempt in there. Re-collecting a held task needs neither. A repeated
+decision with a different `repeatReason` is refused. The old attempt keeps its task, stored result
 and export error, and nothing it produces is applied. A repeated request with
 the same `clientRequestId` answers from the record.
 
@@ -504,8 +507,12 @@ a read-only task stay held. `override-stage` to another runtime followed by
 `retry-stage` remains the way to give those up where `retry-stage` allows it,
 and it loses the changes of the old task.
 
+A collection read that finds the turn running again, or cannot tell that it
+ended, takes back the earlier terminal answer and counts as no export refusal.
 While a finished turn's export is outstanding, leave the lane parked: the
-background watcher either saves the diff or ends the export. A `retry-stage`
+background watcher either saves the diff or ends the export. It reads a task for
+24 hours past its deadline; after that, `retry-stage` renews the collection of
+the same task, with no new submission. A `retry-stage`
 keeps the export's refusal count. An outage never ends an export. The collector
 and the release share a per-lane kernel lock (`cloud-collect.lock` in the lane's
 artifacts), so an MCP action cannot release a task the Viewer is reading.

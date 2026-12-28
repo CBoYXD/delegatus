@@ -11,6 +11,7 @@ import { pendingCloudDiff } from "./cloudStagePatch";
 import { acquirePublicationFileLock, releasePublicationFileLock } from "./git";
 import { pipelineArtifactsDir } from "./store";
 import { CONTAINER_TASK } from "./fixtures/cloudContainer";
+import { failEdgeMaxRounds, failEdgeRoundsUsed } from "./failEdgeBudget";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { lane, attempt, step, fixture, submitted } from "./engine.cloud.fixture";
 import { builder, builderLane, type Lane, stepAfter, untilParked, parkStillRunning } from "./engine.cloud.collect.fixture";
@@ -210,8 +211,16 @@ test("concurrent decisions, retries and a restart release once and submit once",
     const first = decision(), second = decision({ clientRequestId: "give-up-2" });
     const guardedRetry: Request = { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 };
     const [one, two, late] = await Promise.all([send(f.h, first), send(f.h, second), send(f.h, guardedRetry)]);
-    expect([one, two].filter(result => !result.error)).toHaveLength(1);
+    const accepted = [one, two].filter(result => !result.error);
+    if (!late.error) {
+      // The retry won the lease: it re-collects and nothing is released.
+      expect(accepted).toHaveLength(0);
+      await expectHeld();
+      expect(f.submits).toHaveLength(1);
+      return;
+    }
     expect(late.status).toBe(409);
+    expect(accepted).toHaveLength(1);
     expect(lane().decisionAnswers).toHaveLength(1);
     const winner = one.error ? second : first;
     expect(await send(f.h, winner)).toMatchObject({ replayed: true });
@@ -267,7 +276,18 @@ test("an export that is still being retried keeps the task", async () => {
     const parked = await send(f.h, decision());
     expect(parked.status).toBe(409);
     expect(parked.error).toContain("retry-stage collects the result of Codex Cloud task");
+    expect(parked.error).toContain("run retry-stage to renew its collection");
+    expect(parked.error).not.toContain("leave the lane parked and");
     await expectHeld();
+    // The watcher no longer reads it, so a recovered container needs the retry.
+    f.container.state.dropCommands = false;
+    const commands = f.container.calls.commands;
+    await stepAfter(f, 10 * 60_000);
+    expect(f.container.calls.commands).toBe(commands);
+    expect((await retry(f.h)).error).toBeUndefined();
+    for (let i = 0; i < 10 && lane().state === "running"; i++) await stepAfter(f, 5_000);
+    expect(lane().state).toBe("completed");
+    expect(lane().runs[0]!.attempts).toHaveLength(1);
     expect(f.submits).toHaveLength(1);
   } finally { await f.cleanup(); }
 }, 180_000);
@@ -350,7 +370,14 @@ test("the HTTP route refuses an unproven release and accepts an authenticated on
   const token = process.env.LLV_TOKEN;
   try {
     const { PATCH } = await import("@/app/api/pipelines/[id]/route");
-    const request = decision();
+    const request = decision({ repeatReason: "host-lost" });
+    const replayAfterRestart = (body: Request) => {
+      const probe = path.join(process.cwd(), "src/lib/pipelines/fixtures/cloudStageRestart.ts");
+      const child = spawnSync(process.execPath, [probe, lane().id, "release-route", JSON.stringify(body)],
+        { env: { ...process.env, LLV_CLOUD_RESTART_PROBE: "1" }, encoding: "utf8" });
+      expect({ status: child.status, error: child.stderr }).toMatchObject({ status: 0 });
+      return JSON.parse(child.stdout) as { status: number; replayed: boolean | null };
+    };
     const call = async (headers: Record<string, string> = {}) => {
       const response = await PATCH(new NextRequest(`http://127.0.0.1/api/pipelines/${lane().id}`,
         { method: "PATCH", headers: { "content-type": "application/json", host: "127.0.0.1", ...headers }, body: JSON.stringify(request) }),
@@ -364,7 +391,17 @@ test("the HTTP route refuses an unproven release and accepts an authenticated on
     const proven = { cookie: `llv_auth=${process.env.LLV_TOKEN}` };
     expect(await call(proven)).toMatchObject({ status: 200, body: { replayed: false } });
     expect(await call(proven)).toMatchObject({ status: 200, body: { replayed: true } });
+    const released = structuredClone(lane());
+    expect(replayAfterRestart(request)).toEqual({ status: 200, replayed: true });
+    for (const repeatReason of ["operator-revision", undefined] as const) {
+      expect(replayAfterRestart({ ...request, repeatReason })).toEqual({ status: 409, replayed: null });
+    }
+    expect(lane()).toEqual(released);
     expect(lane().runs[0]!.attempts).toHaveLength(2);
+    expect(attempt().accounting!.repeatReason).toBe("host-lost");
+    // A receipt written without the field keeps replaying.
+    patchRecord(record => { delete record.decisionAnswers![0]!.releasedCloudTask; });
+    expect(await call(proven)).toMatchObject({ status: 200, body: { replayed: true } });
   } finally {
     if (token === undefined) delete process.env.LLV_TOKEN; else process.env.LLV_TOKEN = token;
     await f.cleanup();
@@ -557,3 +594,150 @@ test("a finished read-only task is read again, not given up", async () => {
   expect(submits).toHaveLength(1);
   await settlePipelineControllerJobs();
 }, 90_000);
+
+/** The finished turn, parked with its export refused four times. */
+async function fourRefusals() {
+  const f = await uncollectableLane();
+  patchRecord(record => {
+    record.runs[0]!.attempts[0]!.cloud!.save = { failures: 4, refusals: 4, completed: true, nextAt: f.h.ports.now() };
+  });
+  Object.assign(f.container.state, { offline: false, refuseCommands: true });
+  return f;
+}
+
+async function expectContradicted(f: Lane) {
+  const cloud = attempt().cloud!;
+  expect(cloud.observed!.state).toBe("pending");
+  expect(cloud.save!.refusals).toBe(4);
+  expect(cloud.save!.ended).toBeUndefined();
+  expect(cloud.save!.completed).toBeUndefined();
+  expect((await send(f.h, decision())).status).toBe(409);
+  await expectHeld();
+  expect(f.submits).toHaveLength(1);
+}
+
+test("an export read that finds the turn running again is no refusal and takes back the finished answer", async () => {
+  const f = await fourRefusals();
+  try {
+    // The watcher's poll still says finished; the export's own status read does not.
+    f.container.state.statuses = ["completed", "inProgress"];
+    await stepAfter(f, 10 * 60_000);
+    await expectContradicted(f);
+    // Fresh terminal and export evidence that agree end it, and only then.
+    await stepAfter(f, 10 * 60_000);
+    expect(attempt().cloud).toMatchObject({ observed: { state: "completed" }, save: { refusals: 5, ended: expect.any(String) } });
+    nextSubmission(f);
+    expect((await send(f.h, decision())).error).toBeUndefined();
+  } finally { await f.cleanup(); }
+}, 180_000);
+
+test("a final-message read that contradicts the poll takes back the refusal counted before it", async () => {
+  const f = await fourRefusals();
+  try {
+    // The message was not stored yet, so this pass reads it after the export.
+    patchRecord(record => { delete record.runs[0]!.attempts[0]!.cloud!.result; });
+    f.container.state.statuses = ["completed", "completed", "inProgress"];
+    f.container.state.status = "inProgress";
+    expect((await retry(f.h)).error).toBeUndefined();
+    await step(f.h);
+    expect(f.container.state.statuses).toEqual([]);
+    await expectContradicted(f);
+    expect(attempt().cloud!.result).toBeUndefined();
+    await parkStillRunning(f);
+    expect(attempt().cloud!.save?.ended).toBeUndefined();
+    expect((await send(f.h, decision())).status).toBe(409);
+    await expectHeld();
+  } finally { await f.cleanup(); }
+}, 180_000);
+
+test("a moved head without proof that the turn ended keeps the plain retry error", async () => {
+  const f = await uncollectableLane();
+  try {
+    const ended = "Codex Cloud reviewed head changed during export";
+    const moved = (state: "pending" | "completed") => patchRecord(record => {
+      const cloud = record.runs[0]!.attempts[0]!.cloud!;
+      cloud.observed = { state, at: f.h.ports.now() };
+      cloud.save = { failures: 1, nextAt: f.h.ports.now(), headChanged: true, ended };
+    });
+    moved("pending");
+    expect(await retry(f.h)).toMatchObject({ status: 409, error: ended });
+    const edit = await editPrompt(f.h);
+    const refused = await send(f.h, decision());
+    for (const text of [refused.error!, edit.graphEdit!.summary]) {
+      expect(text).toContain("retry-stage refuses to collect");
+      expect(text).toContain("override-stage to another runtime");
+      expect(text).not.toContain("send resolve-decision");
+    }
+    await expectHeld();
+    moved("completed");
+    expect((await retry(f.h)).error).toContain(`${ended}. To give the task up, send resolve-decision`);
+  } finally { await f.cleanup(); }
+}, 180_000);
+
+test("after a release only a retry naming the replacement attempt starts more work", async () => {
+  const f = await uncollectableLane();
+  const bare: Request = { action: "retry-stage" };
+  try {
+    Object.assign(f.h.ports.cloudClient!, { submit: async (input: (typeof f.submits)[number]) => {
+      f.submits.push(input);
+      return f.container.receipt;
+    } });
+    expect((await send(f.h, decision())).error).toBeUndefined();
+    Object.assign(f.container.state, { offline: false, message: "No verdict" });
+    await untilParked(f);
+    expect(attempt()).toMatchObject({ n: 2, cloud: { phase: "completed", result: { failureReason: expect.any(String) } } });
+    const before = structuredClone(lane());
+    const late: Request[] = [bare, { action: "retry-stage", expectedStageId: "build" },
+      { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }];
+    const { PATCH } = await import("@/app/api/pipelines/[id]/route");
+    const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
+    const { createMcpToolService, MemoryMcpReceiptStore } = await import("@/lib/mcp/server");
+    designate(lane().project, "conversation-late-seat");
+    const mcp = createMcpToolService(viewerMcpBindings(undefined, undefined, {
+      readPipelineRecord: () => lane(),
+      patchPipeline: (...args: Parameters<typeof patchPipeline>) => { args[2] = f.h.ports; return patchPipeline(...args); },
+      callerAttribution: () => ({ kind: "manager", conversationId: "conversation-late-seat", role: "orchestrator" }),
+    } as never), new MemoryMcpReceiptStore());
+    for (const [index, request] of late.entries()) {
+      const response = await PATCH(new NextRequest(`http://127.0.0.1/api/pipelines/${lane().id}`,
+        { method: "PATCH", headers: { "content-type": "application/json", host: "127.0.0.1" }, body: JSON.stringify(request) }),
+        { params: Promise.resolve({ id: lane().id }) });
+      expect(response.status).toBe(409);
+      expect(await mcp.callTool("pipeline_action", { pipelineId: lane().id, clientRequestId: `late-${index}`, ...request })).toMatchObject({ ok: false });
+    }
+    expect(await mcp.callTool("pipeline_action", { pipelineId: lane().id, clientRequestId: "late-shorthand", action: "retry-stage", stageId: "build" })).toMatchObject({ ok: false });
+    expect(lane()).toEqual(before);
+    expect(f.submits).toHaveLength(2);
+    expect((await send(f.h, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 2 })).error).toBeUndefined();
+    for (let i = 0; i < 6 && f.submits.length < 3; i++) await stepAfter(f, 5_000);
+    expect(attempt().n).toBe(3);
+    expect(f.submits).toHaveLength(3);
+  } finally { await f.cleanup(); }
+}, 180_000);
+
+test("releasing a fix attempt keeps its review activation and spends no round", async () => {
+  const fix = { ...builder, id: "fix" };
+  const review = { ...builder, id: "build", access: "read-only", role: { roleId: "reviewer" }, prompt: "Review {{task}}", onFail: { to: "fix", maxRounds: 1 } };
+  const f = await builderLane({ offline: true }, undefined, [review, fix]);
+  try {
+    await untilParked(f);
+    const stage = () => lane().stages.find(item => item.id === "build")!;
+    const fixes = () => lane().runs.find(run => run.stageId === "fix")!.attempts;
+    const budget = () => [failEdgeRoundsUsed(lane(), stage()), failEdgeMaxRounds(lane(), stage())];
+    const before = structuredClone(fixes()[0]!);
+    expect(before.activatedBy).toMatchObject({ edge: "fail", stageId: "build", attempt: 1 });
+    expect(before.input).toContain("Repair the finding");
+    expect(budget()).toEqual([1, 1]);
+    nextSubmission(f);
+    expect((await send(f.h, decision())).error).toBeUndefined();
+    await step(f.h);
+    // Read back by a new process, then check the durable record.
+    const probe = path.join(process.cwd(), "src/lib/pipelines/fixtures/cloudStageRestart.ts");
+    const child = spawnSync(process.execPath, [probe, lane().id], { env: { ...process.env, LLV_CLOUD_RESTART_PROBE: "1" }, encoding: "utf8" });
+    expect({ status: child.status, error: child.stderr }).toMatchObject({ status: 0 });
+    expect(fixes()).toHaveLength(2);
+    expect(fixes()[1]!.activatedBy).toEqual(before.activatedBy);
+    expect(fixes()[1]!.input).toBe(before.input);
+    expect(budget()).toEqual([1, 1]);
+  } finally { await f.cleanup(); }
+}, 180_000);
