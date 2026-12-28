@@ -53,7 +53,15 @@ export function terminalCloudResultRejected(attempt: PipelineStageAttempt): bool
 /** The attempt still owns Cloud execution custody: a known task that has not
  * been collected, given up or confirmed failed, or a submission that may have
  * started one. Shared by retry-stage, which resumes that execution instead of
- * paying for another, and by the publication of a failed stage's head. */
+ * paying for another, and by the publication of a failed stage's head.
+ *
+ * So after a park of a submitted stage, retry-stage reads the same task again
+ * while its end is unknown (the observation limit, failed or unreadable reads,
+ * a failed turn whose session still holds background work): it collects one that
+ * finished meanwhile and never runs a second writer beside one that may still
+ * run. Only a confirmed failure — a failed turn, a turn without the receipt, or
+ * an ended session, with no background work left — releases it, and only then
+ * does retry-stage submit again (#5648). */
 export function ownsCloudExecution(attempt: PipelineStageAttempt): boolean {
   const cloud = attempt.cloud;
   if (!cloud || cloud.submissionAbandoned || cloud.fallback || attempt.verdict || terminalCloudResultRejected(attempt)) return false;

@@ -52,6 +52,19 @@ async function step(h: ReturnType<typeof harness>) {
   await settlePipelineControllerJobs();
 }
 
+/** A submitted session never moves to this machine by itself (#5648): the lane
+ * parks with the reason and keeps the receipt. */
+function expectSubmittedPark(h: ReturnType<typeof harness>, reason: string) {
+  expect(lane().state).toBe("needs_decision");
+  expect(attempt().error).toContain(reason);
+  expect(attempt().error).toContain("retry-stage");
+  expect(attempt().error).toContain("select runtime local explicitly");
+  expect(attempt().cloud?.taskId).toBeTruthy();
+  expect(attempt().cloud?.fallback).toBeUndefined();
+  expect(attempt().executionRuntime).toBe("cloud");
+  expect(h.spawnInputs).toHaveLength(0);
+}
+
 test("a Claude cloud reviewer runs as one session on the account's login and settles through the shared verdict path", async () => {
   const { h, fake } = await fixture();
   try {
@@ -123,7 +136,7 @@ test("the session receipt survives a real process restart and the session comple
 test.each([
   ["a pass", '{"status":"pass","findings":[]}'],
   ["a fail with object findings", '{"status":"fail","findings":[{"severity":"P1","file":"src/a.ts","line":12,"summary":"a defect"}]}'],
-])("%s given without the receipt an earlier note carried falls back with that cause, never as a verdict", async (_name, payload) => {
+])("%s given without the receipt an earlier note carried parks with that cause, never as a verdict or a local run", async (_name, payload) => {
   const { h, fake } = await fixture({ onSend: (text, id) => {
     if (!text.startsWith("Input part")) return null;
     fake.push(id, { type: "user", uuid: "last", message: { role: "user", content: text } });
@@ -133,11 +146,10 @@ test.each([
     return { state: "queued" };
   } });
   try {
-    for (let i = 0; i < 10 && !h.spawnInputs.length && advancing(); i++) { h.advanceWallClock(30_000); await step(h); }
-    expect(attempt().cloud?.fallback?.reason).toContain("without the receipt of the last input part");
+    for (let i = 0; i < 10 && advancing(); i++) { h.advanceWallClock(30_000); await step(h); }
+    expectSubmittedPark(h, "without the receipt of the last input part");
     expect(attempt().cloud?.result).toBeUndefined();
     expect(attempt().verdict ?? null).toBeNull();
-    expect(h.spawnInputs).toHaveLength(1);
     expect(fake.runCalls()).toBe(1);
   } finally { fake.stop(); }
 });
@@ -685,8 +697,8 @@ test("a failed Claude cloud turn is counted before the stage moves on", async ()
     return { state: "queued" };
   } });
   try {
-    for (let i = 0; i < 8 && !h.spawnInputs.length; i++) await step(h);
-    expect(attempt().cloud?.fallback?.reason).toContain("tool exploded");
+    for (let i = 0; i < 8 && advancing(); i++) await step(h);
+    expectSubmittedPark(h, "tool exploded");
     expect(laneUsage()).toEqual(laneTotals(2));
   } finally { fake.stop(); }
 });
@@ -795,4 +807,169 @@ test("an Activity store that cannot be written never holds up the stage", async 
     expect(attempt().verdict).toMatchObject({ status: "pass" });
     expect(logged.mock.calls.flat().join("\n")).toContain("was not recorded");
   } finally { logged.mockRestore(); clear(); fake.stop(); }
+});
+
+/* #5648: the turn that read the last part ends while the session's background
+ * commands still run; a task notification wakes the turn that answers. */
+
+/** A lane whose session takes its whole assignment, then does what `turn` records. */
+async function submittedSession(turn: (fake: ReturnType<typeof fakeClaudeCloud>, id: string, token: string) => void) {
+  const options = { onSend: (text: string, id: string) => {
+    if (!text.startsWith("Input part")) return null;
+    fake.push(id, { type: "user", uuid: "last", message: { role: "user", content: text } });
+    turn(fake, id, /token ([a-f0-9]+),/.exec(text)![1]!);
+    return { state: "queued" as const };
+  } };
+  const { h, fake } = await fixture(options);
+  const stepAfter = async (ms = 30_000) => { h.advanceWallClock(ms); await step(h); };
+  const settle = async () => { for (let i = 0; i < 8 && advancing(); i++) await stepAfter(); };
+  const token = () => attempt().cloud!.thread!.turnId;
+  /** The task ends, the session wakes and answers on the receipt of the last part. */
+  const wake = () => {
+    const id = fake.sessionId;
+    fake.push(id, { type: "system", subtype: "task_notification", task_id: "task-a", status: "completed" });
+    fake.push(id, { type: "system", subtype: "background_tasks_changed", tasks: [] });
+    fake.push(id, { type: "user", uuid: "note-1", origin: { kind: "task-notification" }, message: { role: "user", content: "<task-notification>the checks ended</task-notification>" } });
+    fake.assistant(id, [{ type: "text", text: `Receipt ${token()}\nThe checks passed.\n\n\`\`\`json\n{"status":"pass","findings":[]}\n\`\`\`` }]);
+    fake.endTurn(id, "note-1");
+  };
+  return { h, fake, stepAfter, settle, wake };
+}
+const startsBackgroundWork = (fake: ReturnType<typeof fakeClaudeCloud>, id: string) => {
+  fake.push(id, { type: "system", subtype: "task_started", task_id: "task-a", task_type: "local_bash", is_backgrounded: true });
+  fake.push(id, { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "task-a", task_type: "local_bash" }] });
+};
+const endsWaiting = (fake: ReturnType<typeof fakeClaudeCloud>, id: string) => {
+  startsBackgroundWork(fake, id);
+  fake.assistant(id, [{ type: "text", text: "The checks run in the background. I will report when they end." }]);
+  fake.endTurn(id, "last");
+};
+
+test.each([
+  ["says it waits", endsWaiting],
+  ["gives a progress update with the receipt and no verdict", (fake: ReturnType<typeof fakeClaudeCloud>, id: string, token: string) => {
+    startsBackgroundWork(fake, id);
+    fake.assistant(id, [{ type: "text", text: `Receipt ${token}\nThe checks still run.` }]);
+    fake.endTurn(id, "last");
+  }],
+])("a session whose turn %s while background work runs is observed until its later turn answers, on one run", async (_name, turn) => {
+  const s = await submittedSession(turn);
+  try {
+    for (let i = 0; i < 8; i++) await s.stepAfter();
+    expect({ lane: lane().state, phase: attempt().cloud?.phase, error: attempt().error }).toEqual({ lane: "running", phase: "polling", error: null });
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, s.h.ports)).error).toBeDefined();
+    s.wake();
+    await s.settle();
+    expect(attempt().verdict).toMatchObject({ status: "pass", findings: [] });
+    expect(attempt().output).toBe("The checks passed.");
+    expect(attempt().n).toBe(1);
+    expect(s.fake.runCalls()).toBe(1);
+    expect(s.h.spawnInputs).toHaveLength(0);
+  } finally { s.fake.stop(); }
+});
+
+test("a session that never reports the end parks at the observation limit, and retry-stage collects it on the same run", async () => {
+  const s = await submittedSession(endsWaiting);
+  try {
+    for (let i = 0; i < 4; i++) await s.stepAfter();
+    expect(lane().state).toBe("running");
+    await s.stepAfter(Date.parse(attempt().cloud!.deadlineAt) - Date.parse(s.h.ports.now()));
+    await s.settle();
+    expect(lane().state).toBe("needs_decision");
+    expect(attempt().error).toContain("Claude Cloud stage");
+    expect(attempt().error).toContain("retry");
+    expect(attempt().cloud?.taskId).toBe(s.fake.sessionId);
+    expect(attempt().cloud?.fallback).toBeUndefined();
+    expect(attempt().cloud?.failureConfirmed).toBeUndefined();
+    expect(s.h.spawnInputs).toHaveLength(0);
+    s.wake();
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, s.h.ports)).error).toBeUndefined();
+    await s.settle();
+    expect(attempt().verdict).toMatchObject({ status: "pass" });
+    expect(attempt().n).toBe(1);
+    expect(s.fake.runCalls()).toBe(1);
+    expect(s.h.spawnInputs).toHaveLength(0);
+  } finally { s.fake.stop(); }
+});
+
+test.each([
+  ["a turn that ended with an error", "tool exploded", (fake: ReturnType<typeof fakeClaudeCloud>, id: string) => fake.endFailedTurn(id, "last", "tool exploded")],
+  ["a turn without the receipt and nothing running", "without the receipt", (fake: ReturnType<typeof fakeClaudeCloud>, id: string) => fake.endTurn(id, "last")],
+  ["a session archived before its result", "archived", (fake: ReturnType<typeof fakeClaudeCloud>, id: string) => { fake.sessions.get(id)!.status = "archived"; }],
+])("%s is a confirmed failure that parks, and only retry-stage starts another session", async (_name, reason, turn) => {
+  const s = await submittedSession(turn);
+  try {
+    await s.settle();
+    expectSubmittedPark(s.h, reason);
+    expect(attempt().error).toContain("retry-stage starts a new Claude Cloud session");
+    expect(attempt().cloud?.failureConfirmed).toBe(true);
+    await s.stepAfter();
+    expect(s.fake.runCalls()).toBe(1);
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, s.h.ports)).error).toBeUndefined();
+    for (let i = 0; i < 8 && s.fake.runCalls() < 2; i++) await s.stepAfter();
+    expect(s.fake.runCalls()).toBe(2);
+    expect(attempt().n).toBe(2);
+    expect(s.h.spawnInputs).toHaveLength(0);
+  } finally { s.fake.stop(); }
+});
+
+test("a parked session still runs on this machine when the operator moves the stage there", async () => {
+  const s = await submittedSession((fake, id) => fake.endTurn(id, "last"));
+  try {
+    await s.settle();
+    expect((await patchPipeline(lane().id, { action: "override-stage", stageId: "review", runtime: "local" }, s.h.ports)).error).toBeUndefined();
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, s.h.ports)).error).toBeUndefined();
+    for (let i = 0; i < 6 && !s.h.spawnInputs.length; i++) await s.stepAfter();
+    expect(s.h.spawnInputs).toHaveLength(1);
+    expect(s.fake.runCalls()).toBe(1);
+  } finally { s.fake.stop(); }
+});
+
+test("an errored turn whose session still holds work keeps custody: retry-stage reads it again and runs no second session", async () => {
+  const s = await submittedSession((fake, id) => {
+    startsBackgroundWork(fake, id);
+    fake.endFailedTurn(id, "last", "tool exploded");
+  });
+  try {
+    await s.settle();
+    expectSubmittedPark(s.h, "tool exploded");
+    expect(attempt().error).toContain("reads the same session again");
+    expect(attempt().cloud?.failureConfirmed).toBeUndefined();
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, s.h.ports)).error).toBeUndefined();
+    await s.settle();
+    expectSubmittedPark(s.h, "tool exploded");
+    expect(attempt().n).toBe(1);
+    expect(s.fake.runCalls()).toBe(1);
+    /* Once its work has ended the failure is confirmed, and a retry may start over. */
+    s.fake.push(s.fake.sessionId, { type: "system", subtype: "background_tasks_changed", tasks: [] });
+    expect((await patchPipeline(lane().id, { action: "retry-stage" }, s.h.ports)).error).toBeUndefined();
+    await s.settle();
+    expectSubmittedPark(s.h, "tool exploded");
+    expect(attempt().cloud?.failureConfirmed).toBe(true);
+    expect(s.fake.runCalls()).toBe(1);
+  } finally { s.fake.stop(); }
+});
+
+test.each([
+  ["a confirmed failure it had not acted on", false],
+  ["a saved move to this machine", true],
+])("a record an earlier version left with %s", async (_name, moved) => {
+  const s = await submittedSession(() => {});
+  try {
+    for (let i = 0; i < 6 && !attempt()?.cloud?.taskId; i++) await s.stepAfter();
+    const record = lane(), saved = record.runs[0]!.attempts.at(-1)!;
+    Object.assign(saved.cloud!, { phase: "failed", error: "Claude Cloud session ended its turn without the receipt of the last input part", fallbackEligible: true, failureConfirmed: true });
+    if (moved) {
+      saved.cloud!.fallback = { at: s.h.ports.now(), reason: saved.cloud!.error! };
+      Object.assign(saved, { executionRuntime: "cloud-then-local", accountId: null, state: "pending" });
+      record.cursor!.state = "pending";
+    }
+    savePipelines([record]);
+    for (let i = 0; i < 6 && !s.h.spawnInputs.length && advancing(); i++) await s.stepAfter();
+    if (moved) {
+      expect(s.h.spawnInputs).toHaveLength(1);
+      expect(attempt().executionRuntime).toBe("cloud-then-local");
+    } else expectSubmittedPark(s.h, "without the receipt");
+    expect(s.fake.runCalls()).toBe(1);
+  } finally { s.fake.stop(); }
 });

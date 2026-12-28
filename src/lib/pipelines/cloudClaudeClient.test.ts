@@ -15,7 +15,7 @@ afterAll(() => { for (const name of Object.keys(process.env)) if (!(name in save
 
 const { claudeCliSender, createClaudeCloudStageClient, sameClaudeModel } = await import("./cloudClaudeClient");
 const { CloudSubmissionNotStartedError } = await import("./cloudHostedClient");
-const { HostedCloudError, HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, HostedSubmitterUnknown } = await import("./cloudHostedErrors");
+const { HostedCloudError, HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, HostedSubmitterUnknown, HostedUnreadableReply } = await import("./cloudHostedErrors");
 const { fakeClaudeCloud, sessionShellEnvironment } = await import("./claudeCloud.fixture");
 const { setClaudeCloudTasks } = await import("@/lib/projects/settings");
 const { transcriptSteps } = await import("./cloudTranscript");
@@ -1284,4 +1284,287 @@ test("an oversized unauthorized transcript body is cancelled, and a short one st
     const refused = await answering(() => new Response(new ReadableStream({ cancel() { dropped = true; } }), { status }));
     expect([refused.message, dropped]).toEqual([`Claude Cloud read answered ${status}`, true]);
   }
+});
+
+/* #5648: a turn can end while the session's background commands still run; a
+ * task notification then wakes a later turn that carries the answer. */
+
+/** A session that holds its last part, with the harness records a live one writes around background work. */
+async function backgroundSession(before: (fake: ReturnType<typeof fakeClaudeCloud>, id: string) => void = () => {}) {
+  const fake = provider({ onSend: (text, id) => {
+    if (!text.startsWith("Input part")) return null;
+    before(fake, id);
+    fake.push(id, { type: "user", uuid: "last-part", message: { role: "user", content: text } });
+    return { state: "queued" };
+  } });
+  const client = createClaudeCloudStageClient(fake.dependencies);
+  const submitted = await client.submit(submitInput({ writable: true }));
+  const id = fake.sessionId, token = submitted.thread!.turnId, nonce = /nonce ([a-f0-9]{32}),/.exec(fake.sent.at(-1)!)![1]!;
+  const system = (payload: Record<string, unknown>) => fake.push(id, { type: "system", ...payload });
+  const task = (taskId: string) => ({ task_id: taskId, task_type: "local_bash", description: "the checks" });
+  let calls = 0;
+  return {
+    fake, client, bound: access(submitted), token, id, system,
+    started: (taskId: string, extra: Record<string, unknown> = {}) => system({ subtype: "task_started", ...task(taskId), is_backgrounded: true, ...extra }),
+    listed: (...taskIds: string[]) => system({ subtype: "background_tasks_changed", tasks: taskIds.map(task) }),
+    ended: (taskId: string) => system({ subtype: "task_notification", task_id: taskId, status: "completed", summary: "the checks ended" }),
+    woken: (uuid: string) => fake.push(id, { type: "user", uuid, origin: { kind: "task-notification" }, message: { role: "user", content: "<task-notification>the checks ended</task-notification>" } }),
+    say: (text: string, model?: string) => fake.assistant(id, [{ type: "text", text }], model),
+    answer: (summary: string, model?: string) => fake.assistant(id, [{ type: "text", text: answer(token, "pass", summary) }], model),
+    end: (...read: string[]) => fake.endTurn(id, ...read),
+    result: (extra: Record<string, unknown>) => fake.push(id, { type: "result", subtype: "success", is_error: false, result: "", ...extra }),
+    exportPatch: (patch: string) => {
+      const bytes = Buffer.from(patch), call = ++calls;
+      fake.bash(id, `export-${call}`, "git add -A", `DELEGATUS-DIFF ${nonce} ${bytes.length} ${createHash("sha256").update(bytes).digest("hex")}\n1`);
+      fake.bash(id, `blocks-${call}`, "awk", `DELEGATUS-DIFF-BLOCK ${nonce} 1 ${bytes.toString("base64")}`);
+    },
+  };
+}
+/** The first turn of #5648: two commands go to the background and the turn ends without the receipt. */
+function endsWithWorkRunning(s: Awaited<ReturnType<typeof backgroundSession>>) {
+  s.started("task-a"); s.listed("task-a");
+  s.say("The checks run in the background. I will report when they end.");
+  s.end("last-part");
+}
+const pending = { state: "pending", model: null } as const;
+
+test("a turn that ends while background tasks run is pending, and the turn a task notification wakes is the bound one", async () => {
+  const s = await backgroundSession();
+  s.exportPatch(patchOf("unfinished"));
+  endsWithWorkRunning(s);
+  expect(await s.client.poll(s.bound)).toEqual(pending);
+  await expect(s.client.readFinalMessage(s.bound)).rejects.toThrow("not bound");
+  await expect(s.client.readDiff(s.bound)).rejects.toThrow("not bound");
+
+  s.ended("task-a"); s.listed();
+  /* The task has ended and nothing has answered yet: the session has still to wake. */
+  expect(await s.client.poll(s.bound)).toEqual(pending);
+  s.woken("note-1");
+  s.exportPatch(patchOf("finished"));
+  s.answer("The checks passed.", "claude-sonnet-5-5");
+  expect(await s.client.poll(s.bound)).toEqual(pending);
+  s.fake.push(s.id, { type: "result", subtype: "success", is_error: false, result: "", user_message_uuid: "note-1", user_message_uuids: ["note-1"],
+    modelUsage: { "claude-sonnet-5-5": { inputTokens: 11, outputTokens: 7, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 } } });
+
+  expect(await s.client.poll(s.bound)).toMatchObject({ state: "completed", model: "claude-sonnet-5-5", usage: { models: [{ model: "claude-sonnet-5-5" }] } });
+  const usage: unknown[] = [];
+  const final = await s.client.readFinalMessage({ ...s.bound, onUsage: seen => usage.push(seen) });
+  expect(final).toEqual({ model: "claude-sonnet-5-5", message: `The checks passed.\n\n${verdict("pass")}` });
+  expect(usage).toMatchObject([{ models: [{ model: "claude-sonnet-5-5" }] }]);
+  expect(await s.client.readDiff(s.bound)).toBe(patchOf("finished"));
+});
+
+test.each([
+  ["a result that names no message", (s: Awaited<ReturnType<typeof backgroundSession>>) => { s.woken("note-1"); s.answer("Done."); s.result({}); }],
+  ["no message in front of it", (s: Awaited<ReturnType<typeof backgroundSession>>) => { s.answer("Done."); s.end(); }],
+  ["the notification's harness message marked as the worker's own", (s: Awaited<ReturnType<typeof backgroundSession>>) => {
+    s.fake.push(s.id, { type: "user", uuid: "note-1", isSynthetic: true, message: { role: "user", content: "A background command completed." } });
+    s.answer("Done."); s.end("note-1");
+  }],
+])("the woken turn binds with %s", async (_name, wake) => {
+  const s = await backgroundSession();
+  endsWithWorkRunning(s);
+  s.ended("task-a"); s.listed();
+  wake(s);
+  expect(await s.client.poll(s.bound)).toEqual({ state: "completed", model: "claude-opus-5-5" });
+});
+
+test("a turn's export never stands in for the bound turn's: an answer from a later turn without one has no diff", async () => {
+  const s = await backgroundSession();
+  s.exportPatch(patchOf("unfinished"));
+  endsWithWorkRunning(s);
+  s.ended("task-a"); s.listed(); s.woken("note-1"); s.answer("Done."); s.end("note-1");
+  await expect(s.client.readDiff(s.bound)).rejects.toThrow("export is missing");
+});
+
+test("each turn that ends with work still running waits for the next one", async () => {
+  const s = await backgroundSession();
+  s.started("task-a"); s.started("task-b"); s.listed("task-a", "task-b");
+  s.say("Waiting."); s.end("last-part");
+  s.ended("task-a"); s.listed("task-b"); s.woken("note-1"); s.say("One is done."); s.end("note-1");
+  expect(await s.client.poll(s.bound)).toEqual(pending);
+  s.ended("task-b"); s.listed(); s.woken("note-2"); s.answer("Both are done."); s.end("note-2");
+  expect((await s.client.readFinalMessage(s.bound)).message).toStartWith("Both are done.");
+});
+
+test("a woken turn that ends without the receipt and with nothing running is a confirmed failure", async () => {
+  const s = await backgroundSession();
+  endsWithWorkRunning(s);
+  s.ended("task-a"); s.listed(); s.woken("note-1"); s.say(`Receipt ${"f".repeat(32)}\n${verdict("pass")}`); s.end("note-1");
+  expect(await s.client.poll(s.bound)).toEqual({ state: "failed", model: null, error: expect.stringContaining("without the receipt") });
+  await expect(s.client.readFinalMessage(s.bound)).rejects.toThrow("not bound");
+});
+
+test("without a task list, a task that started and has not reported its end keeps the turn pending", async () => {
+  const s = await backgroundSession();
+  s.started("task-a");
+  s.say("Waiting."); s.end("last-part");
+  expect(await s.client.poll(s.bound)).toEqual(pending);
+  s.ended("task-a");
+  expect(await s.client.poll(s.bound)).toEqual(pending);
+  s.woken("note-1"); s.answer("Done."); s.end("note-1");
+  expect(await s.client.poll(s.bound)).toMatchObject({ state: "completed" });
+});
+
+test.each([
+  ["every task reported ended, with a list", (s: Awaited<ReturnType<typeof backgroundSession>>) => { s.started("task-a"); s.listed("task-a"); s.ended("task-a"); s.listed(); }],
+  ["every task reported ended, without a list", (s: Awaited<ReturnType<typeof backgroundSession>>) => { s.started("task-a"); s.ended("task-a"); }],
+  ["only the CLI's own ambient tasks", (s: Awaited<ReturnType<typeof backgroundSession>>) => { s.started("watch-a", { ambient: true }); s.system({ subtype: "background_tasks_changed", tasks: [{ task_id: "watch-a", ambient: true }] }); }],
+  ["only a foreground command, without a list", (s: Awaited<ReturnType<typeof backgroundSession>>) => { s.started("task-a", { is_backgrounded: false }); }],
+])("a turn that ends without the receipt after %s is a confirmed failure", async (_name, work) => {
+  const s = await backgroundSession();
+  work(s);
+  s.say("Nothing more."); s.end("last-part");
+  const polled = await s.client.poll(s.bound);
+  expect(polled).toEqual({ state: "failed", model: null, error: expect.stringContaining("without the receipt") });
+});
+
+test.each([
+  ["no verdict", (token: string) => `Receipt ${token}\nThe checks still run; I will report when they end.`],
+  ["no receipt", () => "The checks still run; I will report when they end."],
+])("a progress update with %s and work still running settles nothing, and the later receipt binds", async (_name, update) => {
+  const s = await backgroundSession();
+  s.started("task-a"); s.listed("task-a");
+  s.say(update(s.token)); s.end("last-part");
+  expect(await s.client.poll(s.bound)).toEqual(pending);
+  await expect(s.client.readFinalMessage(s.bound)).rejects.toThrow("not bound");
+  s.ended("task-a"); s.listed(); s.woken("note-1"); s.answer("The checks passed."); s.end("note-1");
+  expect((await s.client.readFinalMessage(s.bound)).message).toStartWith("The checks passed.");
+});
+
+test("an answer with its verdict binds at once, whatever still runs", async () => {
+  const s = await backgroundSession();
+  s.started("server-a"); s.listed("server-a");
+  s.answer("Done."); s.end("last-part");
+  expect(await s.client.poll(s.bound)).toEqual({ state: "completed", model: "claude-opus-5-5" });
+});
+
+test.each([
+  ["a follow-up somebody sent later", (s: Awaited<ReturnType<typeof backgroundSession>>) => {
+    s.fake.push(s.id, { type: "user", uuid: "operator", message: { role: "user", content: "Show me the answer now." } });
+    s.answer("Asked for."); s.end("operator");
+  }],
+  ["a follow-up recorded while the part's turn still ran", (s: Awaited<ReturnType<typeof backgroundSession>>) => {
+    s.answer("Asked for."); s.end("operator");
+  }],
+])("a turn that answers %s never binds", async (name, foreign) => {
+  const s = await backgroundSession();
+  s.started("task-a"); s.listed("task-a");
+  /* A queued message's event is written at once, before the running turn ends. */
+  if (name.includes("recorded while")) s.fake.push(s.id, { type: "user", uuid: "operator", message: { role: "user", content: "Show me the answer now." } });
+  s.say("Waiting."); s.end("last-part");
+  foreign(s);
+  expect(await s.client.poll(s.bound)).toEqual(pending);
+  await expect(s.client.readFinalMessage(s.bound)).rejects.toThrow("not bound");
+  /* The session's own wake after it is still the part's. */
+  s.ended("task-a"); s.listed(); s.woken("note-1"); s.answer("The checks passed."); s.end("note-1");
+  expect((await s.client.readFinalMessage(s.bound)).message).toStartWith("The checks passed.");
+});
+
+test("a turn that ended with an error stays a failure, and says when the session still holds work", async () => {
+  const s = await backgroundSession();
+  s.started("task-a"); s.listed("task-a");
+  s.result({ subtype: "error_during_execution", is_error: true, result: "tool exploded", user_message_uuid: "last-part", user_message_uuids: ["last-part"] });
+  expect(await s.client.poll(s.bound)).toEqual({ state: "failed", model: null, running: true, error: expect.stringContaining("tool exploded") });
+  /* An archived session runs nothing more, whatever its last list said. */
+  s.fake.sessions.get(s.id)!.status = "archived";
+  expect(await s.client.poll(s.bound)).toEqual({ state: "failed", model: null, error: expect.stringContaining("tool exploded") });
+  s.fake.sessions.get(s.id)!.status = "active";
+  s.ended("task-a"); s.listed(); s.woken("note-1"); s.answer("Done."); s.end("note-1");
+  expect(await s.client.poll(s.bound)).toEqual({ state: "failed", model: null, error: expect.stringContaining("tool exploded") });
+});
+
+test("a woken turn that ends with an error is a failure", async () => {
+  const s = await backgroundSession();
+  endsWithWorkRunning(s);
+  s.ended("task-a"); s.listed(); s.woken("note-1"); s.answer("Done.");
+  s.result({ subtype: "error_max_turns", is_error: true, result: "out of turns", user_message_uuid: "note-1", user_message_uuids: ["note-1"] });
+  expect(await s.client.poll(s.bound)).toEqual({ state: "failed", model: null, error: expect.stringContaining("error_max_turns") });
+});
+
+test("a session that never reports the end of its task stays pending, and an archived one is a failure", async () => {
+  const s = await backgroundSession();
+  endsWithWorkRunning(s);
+  for (let read = 0; read < 3; read++) {
+    s.fake.advance(60 * 60_000);
+    expect(await s.client.poll(s.bound)).toEqual(pending);
+  }
+  s.fake.sessions.get(s.id)!.status = "archived";
+  expect(await s.client.poll(s.bound)).toEqual({ state: "failed", model: null, error: expect.stringContaining("archived") });
+});
+
+test.each([
+  ["a task list", (s: (payload: Record<string, unknown>) => void) => s({ subtype: "background_tasks_changed", tasks: [{ task_id: "task-a" }] })],
+  ["a task start without a list", (s: (payload: Record<string, unknown>) => void) => s({ subtype: "task_started", task_id: "task-a", is_backgrounded: true })],
+])("%s older than the part is still read in a long session, by every reader", async (_name, record) => {
+  const filler = (fake: ReturnType<typeof fakeClaudeCloud>, id: string) => { for (let n = 0; n < 600; n++) fake.assistant(id, [{ type: "text", text: "A step." }]); };
+  const s = await backgroundSession((fake, id) => {
+    record(payload => fake.push(id, { type: "system", ...payload }));
+    filler(fake, id);
+  });
+  filler(s.fake, s.id);
+  s.say("Waiting."); s.end("last-part");
+  expect(await s.client.poll(s.bound)).toEqual(pending);
+  await expect(s.client.readFinalMessage(s.bound)).rejects.toThrow("not bound");
+  s.ended("task-a"); s.listed(); s.woken("note-1"); s.exportPatch(patchOf("finished")); s.answer("Done."); s.end("note-1");
+  filler(s.fake, s.id);
+  s.end();
+  expect(await s.client.poll(s.bound)).toMatchObject({ state: "completed" });
+  expect(await s.client.readDiff(s.bound)).toBe(patchOf("finished"));
+});
+
+/* #5649: a reply that cannot be read says which read it was and what came back, never what it said. */
+const PROSE = "a harmless sentence about gardens";
+const unreadableReplies: [string, () => Response, string][] = [
+  ["a body that fails to arrive", () => new Response(new ReadableStream({ start(stream) { stream.error(new Error(PROSE)); } })), "failed while reading its body (HTTP 200)"],
+  ["an empty body", () => new Response(""), "(HTTP 200, empty body)"],
+  ["a body that is not JSON", () => new Response(`<p>${PROSE}</p>`), "(HTTP 200, body is not JSON)"],
+  ["JSON that is no object", () => Response.json(PROSE), "(HTTP 200, JSON string)"],
+  ["a list", () => Response.json([PROSE]), "(HTTP 200, JSON array)"],
+  ["an object of another shape", () => Response.json({ queued: PROSE, notice: { text: PROSE } }), "(HTTP 200, JSON object with keys queued, notice)"],
+];
+
+test.each(unreadableReplies.flatMap(([name, reply, found]) => ["session", "events"].map(read => [read, name, reply, found] as const)))(
+  "an unreadable %s read of %s names the read, the status and only the keys", async (read, _name, reply, found) => {
+    const s = await backgroundSession();
+    const client = createClaudeCloudStageClient({ ...s.fake.dependencies, fetch: (async (target: string, init?: RequestInit) =>
+      (read === "events" ? /\/events\?/ : /\/sessions\/[^/?]+$/).test(String(target)) ? reply() : s.fake.dependencies.fetch!(target, init)) as typeof fetch });
+    const error = await client.poll(s.bound).catch(failure => failure);
+    expect(error).toBeInstanceOf(HostedUnreadableReply);
+    expect(error.message).toStartWith(`Claude Cloud ${read} read `);
+    expect(error.message).toContain(found);
+    expect(error.message).not.toContain(PROSE);
+    expect(error.message).not.toContain("gardens");
+  });
+
+test.each([
+  ["no status", { response_shape: { id: "cse_fixture0001", note: PROSE } }, "keys response_shape"],
+  ["a status that is no word", { status: 7 }, "keys status"],
+])("a session record with %s is unreadable, never a running session", async (_name, body, keys) => {
+  const s = await backgroundSession();
+  const client = createClaudeCloudStageClient({ ...s.fake.dependencies, fetch: (async (target: string, init?: RequestInit) =>
+    /\/sessions\/[^/?]+$/.test(String(target)) ? Response.json(body) : s.fake.dependencies.fetch!(target, init)) as typeof fetch });
+  const error = await client.poll(s.bound).catch(failure => failure);
+  expect(error).toBeInstanceOf(HostedUnreadableReply);
+  expect(error.message).toContain(keys);
+  expect(error.message).not.toContain(PROSE);
+});
+
+test("key names in a shape error are bounded, and a key that is no plain field name is only counted", async () => {
+  const s = await backgroundSession();
+  const names = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliett"];
+  const body = Object.fromEntries([["run-0007 of a garden", 1], ["z".repeat(200), 1], ...names.map(name => [name, PROSE])]);
+  const client = createClaudeCloudStageClient({ ...s.fake.dependencies, fetch: (async () => Response.json(body)) as unknown as typeof fetch });
+  const error = await client.poll(s.bound).catch(failure => failure);
+  expect(error.message).toBe("Claude Cloud events read returned an unreadable reply (HTTP 200, JSON object with keys alpha, bravo, charlie, delta, echo, foxtrot, golf, hotel and 4 more)");
+});
+
+test.each(unreadableReplies)("an interrupted submission whose list read meets %s stays unknown and starts nothing", async (_name, reply) => {
+  const fake = provider();
+  const client = createClaudeCloudStageClient({ ...fake.dependencies, fetch: (async (target: string, init?: RequestInit) =>
+    String(target).includes("/v1/code/sessions?") ? reply() : fake.dependencies.fetch!(target, init)) as typeof fetch });
+  const recovered = await client.recoverSubmission!(submitInput({ claudeSubmission: { nonce: "c".repeat(32), startedAt: fake.dependencies.now!(), sent: [] } }));
+  expect(recovered).toMatchObject({ state: "unknown" });
+  expect(fake.runCalls()).toBe(0);
+  expect(fake.sent).toEqual([]);
 });

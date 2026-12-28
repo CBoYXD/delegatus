@@ -22,7 +22,7 @@ import { cloudAccountVersion, recordCloudEnvironmentConnectFailure, cloudEnviron
 import { CLAUDE_SUBMISSION_FORMAT, CLOUD_CODEX_TURN_LIMIT_MS, cloudObserveRetryDelay, cloudTaskDeadlineMs, CLOUD_POLL_MAX_MS, CLOUD_SAVE_MAX_MS, CLOUD_SAVE_OFFLINE_LIMIT, CLOUD_SAVE_WINDOW_MS, cloudEngine, cloudLabel, cloudPollDelay, cloudSaveDelay, hasCloudDiff, cloudWaitLimit, cloudStageDeadlineMs, isCloudRuntime, type CloudRuntime, type CloudTaskAccess, cloudStageConfigurationError, cloudServiceTierError, cloudTransportError, validCloudTaskReference, validCloudThreadReference, type CloudStageClient, type CloudStageAttempt, type CloudStageSubmitInput } from "./cloudStage";
 import { hostedCloudStageClient, CloudSubmissionNotStartedError } from "./cloudHostedClient";
 import { claudeCloudStageClient, CLAUDE_SUBMISSION_RECOVERY_MS } from "./cloudClaudeClient";
-import { HostedCloudError, HostedEnvironmentOffline, HostedHeadChanged, HostedSessionTimeout } from "./cloudHostedErrors";
+import { HostedCloudError, HostedEnvironmentOffline, HostedHeadChanged, HostedSessionTimeout, HostedUnreadableReply } from "./cloudHostedErrors";
 import { prepareCloudPatch, applyCloudPatch, pendingCloudDiff, type PreparedCloudDiff } from "./cloudStagePatch";
 import { syncCloudTaskStart } from "./cloudTaskStart";
 import { FlowRetiredError, STAGE_RETIREMENT, hasRetiredStage } from "@/lib/flows/retirement";
@@ -13135,7 +13135,11 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
           timer = setTimeout(() => abort.abort(), 30_000);
           assertCurrent();
         }
-        if (observed.state === "failed") { cloud.phase = "failed"; cloud.fallbackEligible = true; cloud.failureConfirmed = true; cloud.error = hardenedRedact(observed.error).slice(0, 2000); }
+        if (observed.state === "failed") {
+          cloud.phase = "failed"; cloud.error = hardenedRedact(observed.error).slice(0, 2000);
+          // A session that may still run keeps custody, so no retry starts a second one beside it (#5648).
+          if (!observed.running) { cloud.fallbackEligible = true; cloud.failureConfirmed = true; }
+        }
         else if (observed.state === "completed") {
           // A retry that already holds the agent's final message keeps it: the
           // thread record is read once (#4797).
@@ -13213,13 +13217,14 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
       cloud.failures = Math.min(3, (original.failures ?? 0) + 1);
       const outage = unavailable && error.category === "unavailable";
       // A task with a receipt can always be read again. An outage, an aborted
-      // read, a session deadline or this controller's own store moving under the
-      // job says nothing about the remote turn (#4773, #5435). It goes back to
-      // polling, never to a phase that would submit it a second time.
+      // read, an unreadable reply, a session deadline or this controller's own
+      // store moving under the job says nothing about the remote turn (#4773,
+      // #5435, #5649). It goes back to polling, never to a phase that would
+      // submit it a second time.
       const held = !!cloud.taskId;
       const contended = error instanceof StateSnapshotChangedError || error instanceof FileTransactionBusyError;
       const retry = cloud.failures < 3 && (held
-        ? outage || contended || abort.signal.aborted || error instanceof HostedSessionTimeout
+        ? outage || contended || abort.signal.aborted || error instanceof HostedSessionTimeout || error instanceof HostedUnreadableReply
         : contended && !submissionDispatched && !recovering
           || outage && (expected.phase !== "submitting" || error instanceof CloudSubmissionNotStartedError) && !abort.signal.aborted);
       // A recovery that found the receipt stays found, whatever failed after it.
@@ -13400,6 +13405,8 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
   };
   const fallback = async (reason: string) => {
     if (runtime === "codex-cloud") return reject(`${label} required; Cloud execution failed: ${reason}. Select runtime local explicitly to run on this machine.`, reason);
+    // A submitted stage never moves to this machine by itself; only one that never started in the cloud does (#5648).
+    if (attempt.cloud?.taskId) return reject(`${label} required; Cloud execution failed: ${reason}. retry-stage starts a new ${label} session; select runtime local explicitly to run on this machine.`, reason);
     bindAttemptDefinition(stage, attempt, ports);
     attempt.cloud ??= { phase: "failed", environmentId: "", branch: pipeline.branch,
       headSha: pipeline.lastPassedCommit, deadlineAt: ports.now(), nextPollAt: ports.now(), polls: 0, taskId: null, taskUrl: null, model: null, error: reason };
@@ -13476,7 +13483,12 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
     // reserved its checkout but before the first task submission.
     cloud.headSha = acceptedSkipHead;
   }
-  if (cloud.phase === "failed") return cloud.fallbackEligible && (!cloud.taskId || cloud.failureConfirmed) ? fallback(cloud.error ?? `${label} task failed`) : reject(cloud.error ?? `${label} task failed`);
+  if (cloud.phase === "failed") {
+    const reason = cloud.error ?? `${label} task failed`;
+    if (cloud.fallbackEligible && (!cloud.taskId || cloud.failureConfirmed)) return fallback(reason);
+    // The submitted session is still held: say how to go on.
+    return reject(runtime === "claude-cloud" && cloud.taskId ? `${reason}. retry-stage reads the same session again and starts no second one; select runtime local explicitly to run on this machine` : reason, reason);
+  }
   const refusal = cloudDiffRefusal(cloud);
   if (refusal) return reject(refusal);
   if (cloud.phase === "completed" && cloud.patch?.source === "provider-record") {

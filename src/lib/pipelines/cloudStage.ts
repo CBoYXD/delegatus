@@ -166,7 +166,8 @@ export type CloudStageAttempt = {
   submissionAbandoned?: { at: string; reason: string };
   failures?: number;
   fallbackEligible?: boolean;
-  /** Only a terminal failed observation releases custody of a known task. */
+  /** Only a terminal failed observation releases custody of a known task, and
+   * never one that says the session may still run. */
   failureConfirmed?: boolean;
   fallback?: { at: string; reason: string };
   /** Older provider-record reconstructions can omit shell edits. Keep them as evidence only. */
@@ -184,7 +185,8 @@ export type CloudStageAttempt = {
 
 export type CloudTaskObservation = (
   | { state: "pending" | "completed"; model: string | null }
-  | { state: "failed"; error: string; model: string | null }
+  /** `running`: the turn failed while the session still holds background work, so it may run again. */
+  | { state: "failed"; error: string; model: string | null; running?: true }
 ) & { usage?: CloudSessionUsage };
 
 export type CloudTaskAccess = {
