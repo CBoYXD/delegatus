@@ -27,15 +27,38 @@ test("an ending without an outcome closes the admission as unknown and keeps the
 
 test.each([
   ["another submission", (cloud: CloudStageAttempt) => { cloud.claudeSubmission!.nonce = "d".repeat(32); }],
-  ["another admission", (cloud: CloudStageAttempt) => { cloud.submissionRecovery!.deadlineAt = "2026-11-01T00:00:21.000Z"; }],
+  ["another session binding", (cloud: CloudStageAttempt) => { cloud.claudeSubmission!.sessionId = "cse_other"; }],
+  ["a fallback already taken", (cloud: CloudStageAttempt) => { cloud.fallback = { reason: "moved", at: deadlineAt }; }],
   ["custody already given up", (cloud: CloudStageAttempt) => { cloud.submissionAbandoned = { at: deadlineAt, reason: "released" }; }],
   ["a receipt saved since", (cloud: CloudStageAttempt) => { cloud.taskId = "cse_saved"; cloud.taskUrl = "https://claude.ai/code/session_saved"; }],
 ])("an ending is refused for %s", (_name, change) => {
   const cloud = record(); change(cloud);
   const before = structuredClone(cloud);
-  const found = { ...record(), phase: "polling" as const, taskId: "cse_late", taskUrl: "https://claude.ai/code/session_late" };
+  const found = { ...record(), phase: "polling" as const, taskId: "cse_late", taskUrl: "https://claude.ai/code/session_late",
+    claudeSubmission: { ...record().claudeSubmission!, sessionId: "cse_late" } };
   expect(applyUnsavedSubmission(cloud, ending(found))).toBe(false);
   expect(cloud).toEqual(before);
+});
+
+test("another admission refuses an ending without a receipt and keeps one with a receipt", () => {
+  const cloud = record(); cloud.submissionRecovery!.deadlineAt = "2026-11-01T00:00:21.000Z";
+  const before = structuredClone(cloud);
+  expect(applyUnsavedSubmission(cloud, ending())).toBe(false);
+  expect(cloud).toEqual(before);
+  const found = { ...record(), phase: "polling" as const, taskId: "cse_late", taskUrl: "https://claude.ai/code/session_late" };
+  expect(applyUnsavedSubmission(cloud, { ...ending(found), deadlineAt: undefined })).toBe(true);
+  expect(cloud).toMatchObject({ phase: "polling", taskId: "cse_late", submissionRecovery: { state: "found" } });
+});
+
+test("a late first diagnostic on a settled record changes that field alone, once", () => {
+  const cloud: CloudStageAttempt = { ...record(), phase: "polling", taskId: "cse_saved", taskUrl: "https://claude.ai/code/session_saved", error: "current" };
+  delete cloud.submissionRecovery!.firstError;
+  const before = structuredClone(cloud);
+  const late: UnsavedSubmission = { nonce, deadlineAt: undefined, outcome: null, ended: "the lane changed", firstError: "first" };
+  expect(applyUnsavedSubmission(cloud, { ...late, nonce: "d".repeat(32) })).toBe(false);
+  expect(applyUnsavedSubmission(cloud, late)).toBe(true);
+  expect(cloud).toEqual({ ...before, submissionRecovery: { ...before.submissionRecovery!, firstError: "first" } });
+  expect(applyUnsavedSubmission(cloud, late)).toBe(false);
 });
 
 test("only a journal that proves nothing was sent is reported so", () => {

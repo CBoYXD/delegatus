@@ -21,7 +21,14 @@ export type UnsavedSubmission = {
  * an outcome saved since.
  */
 export function applyUnsavedSubmission(cloud: CloudStageAttempt, unsaved: UnsavedSubmission): boolean {
-  if (cloud.taskId || cloud.submissionAbandoned || cloud.claudeSubmission?.nonce !== unsaved.nonce) return false;
+  if (cloud.submissionAbandoned || cloud.claudeSubmission?.nonce !== unsaved.nonce) return false;
+  if (cloud.taskId) {
+    /* A later receipt settled the record: only the first diagnostic is still owed. */
+    const recovery = cloud.submissionRecovery;
+    if (!unsaved.firstError || !recovery || recovery.firstError) return false;
+    recovery.firstError = unsaved.firstError;
+    return true;
+  }
   const noted = !!unsaved.firstError && noteFirstError(cloud, unsaved.firstError);
   return applyEnding(cloud, unsaved) || noted;
 }
@@ -37,8 +44,12 @@ export function noteFirstError(cloud: CloudStageAttempt, firstError: string): bo
 
 function applyEnding(cloud: CloudStageAttempt, unsaved: UnsavedSubmission): boolean {
   const { outcome, ended } = unsaved, recovery = cloud.submissionRecovery;
-  if (recovery?.deadlineAt !== unsaved.deadlineAt) return false;
   if (outcome?.taskId) {
+    /* A receipt is identified by its submission, not by the lookup that runs
+       beside it: a peer's admission cannot turn it away. A record bound to
+       another session, or handed to a fallback, is left alone. */
+    const bound = cloud.claudeSubmission?.sessionId, found = outcome.claudeSubmission?.sessionId;
+    if (bound && found && bound !== found || cloud.fallback) return false;
     /* A receipt is kept even on a record that failed meanwhile, without reviving it. */
     cloud.taskId = outcome.taskId;
     cloud.taskUrl = outcome.taskUrl;
@@ -55,6 +66,7 @@ function applyEnding(cloud: CloudStageAttempt, unsaved: UnsavedSubmission): bool
     }
     return true;
   }
+  if (recovery?.deadlineAt !== unsaved.deadlineAt) return false;
   if (cloud.phase !== "submitting" || recovery && recovery.state !== "running") return false;
   if (outcome) {
     cloud.phase = outcome.phase;
@@ -78,9 +90,9 @@ function applyEnding(cloud: CloudStageAttempt, unsaved: UnsavedSubmission): bool
 /** What a submission's authority rests on. A first dispatch may add its error
  * to a record a recovery already runs on; that changes no intent. */
 export function cloudIntent(cloud: CloudStageAttempt | undefined): string | undefined {
-  if (cloud?.phase !== "submitting") return JSON.stringify(cloud);
+  if (!cloud) return JSON.stringify(cloud);
   const rest: Partial<CloudStageAttempt> = { ...cloud };
-  delete rest.error;
+  if (cloud.phase === "submitting") delete rest.error;
   if (rest.submissionRecovery) {
     rest.submissionRecovery = { ...rest.submissionRecovery };
     delete rest.submissionRecovery.firstError;

@@ -18,6 +18,7 @@ import { cloudStageRunning } from "@/components/kanban/stageIdentity";
 import { HostedCloudError } from "./cloudHostedErrors";
 import type { CloudSubmissionRecovery } from "./cloudStage";
 import * as recoveryStore from "./cloudSubmissionRecovery";
+import * as pipelineStore from "./store";
 import { injectStateWriteFaultForTests, stateWriteFaultsLeftForTests } from "@/lib/state/sqliteStateStore";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import type { PipelineStageInput } from "./types";
@@ -1137,6 +1138,173 @@ test("an error added during a running recovery neither supersedes it nor is lost
     expect(gate.seen.lookups).toBe(1);
     expect(fake.runCalls()).toBe(1);
   } finally { gate.release(); await settlePipelineControllerJobs(); fake.stop(); }
+});
+
+/** The final part was sent and saved as in flight; its answer never arrived. */
+async function finalInFlight(visible = true) {
+  const result = await interruptedSubmission();
+  const record = lane(), journal = record.runs[0]!.attempts.at(-1)!.cloud!.claudeSubmission!;
+  const digest = visible ? journal.sent.at(-1)! : "a".repeat(64);
+  journal.sent = journal.sent.slice(0, -1);
+  journal.sending = { digest, token: journal.lastToken!, final: true };
+  delete journal.lastToken; delete journal.complete;
+  savePipelines([record]);
+  return result;
+}
+
+/** Act around the journal write that records the last input, inside the real transport. */
+function onFinalJournal(h: ReturnType<typeof harness>, act: { before?: () => void; after?: () => Promise<void> }) {
+  const client = h.ports.claudeCloudClient!, lookup = client.recoverSubmission!;
+  const seen = { lookups: 0, finalWrites: 0 };
+  h.ports.claudeCloudClient = { ...client, recoverSubmission: input => {
+    seen.lookups++;
+    return lookup({ ...input, checkpointSubmission: async submission => {
+      if (!submission.complete) return input.checkpointSubmission!(submission);
+      seen.finalWrites++;
+      act.before?.();
+      await input.checkpointSubmission!(submission);
+      await act.after?.();
+    } });
+  } };
+  return seen;
+}
+
+test.each(["in flight", "sent by the recovery"] as const)("a refused journal write after proof of a last input %s keeps the receipt", async state => {
+  const { h, fake } = state === "in flight" ? await finalInFlight() : await interruptedSubmission();
+  if (state !== "in flight") {
+    const record = lane(), journal = record.runs[0]!.attempts.at(-1)!.cloud!.claudeSubmission!;
+    journal.sent = journal.sent.slice(0, -1); delete journal.lastToken; delete journal.complete;
+    savePipelines([record]);
+  }
+  const sends = fake.sent.length + (state === "in flight" ? 0 : 1);
+  const seen = onFinalJournal(h, { before: () => refuseNextWrite(new Error("disk I/O error fixture-raw-diagnostic")) });
+  try {
+    await step(h);
+    expect(refusalsLeft()).toBe(0);
+    expect(attempt().cloud).toMatchObject({ phase: "polling", taskId: fake.sessionId, submissionUnresolved: false,
+      claudeSubmission: { complete: true }, submissionRecovery: { state: "found" } });
+    expect(JSON.stringify(lane())).not.toContain("fixture-raw-diagnostic");
+    expect(seen).toEqual({ lookups: 1, finalWrites: 1 });
+    expect(fake.runCalls()).toBe(1);
+    expect(fake.sent).toHaveLength(sends);
+  } finally { injectStateWriteFaultForTests(null); fake.stop(); }
+});
+
+test.each(["pause", "close"] as const)("a %s right after the final journal write keeps the receipt and leaves the lane stopped", async action => {
+  const { h, fake } = await finalInFlight();
+  const seen = onFinalJournal(h, { after: async () => { expect((await patchPipeline(lane().id, { action }, h.ports)).error).toBeUndefined(); } });
+  try {
+    await step(h);
+    await step(h);
+    expect(lane().state).toBe(action === "pause" ? "paused" : "closed");
+    expect(attempt().verdict).toBeFalsy();
+    expect(attempt().cloud).toMatchObject({ taskId: fake.sessionId, submissionRecovery: { state: "found" } });
+    expect(seen).toEqual({ lookups: 1, finalWrites: 1 });
+    expect(fake.runCalls()).toBe(1);
+    expect(fake.sent).toHaveLength(3);
+  } finally { fake.stop(); }
+});
+
+test("an in-flight last input with no visible event stays unknown", async () => {
+  const { h, fake } = await finalInFlight(false);
+  const seen = onFinalJournal(h, {});
+  try {
+    await step(h);
+    expect(attempt().cloud).toMatchObject({ phase: "failed", taskId: null, submissionUnresolved: true, submissionRecovery: { state: "unknown" } });
+    expect(seen).toEqual({ lookups: 1, finalWrites: 0 });
+    expect(fake.runCalls()).toBe(1);
+    expect(fake.sent).toHaveLength(3);
+  } finally { fake.stop(); }
+});
+
+test("a first receipt survives a peer that admits recovery and is interrupted", async () => {
+  const { h, fake } = await fixture();
+  let entered!: () => void, release!: () => void;
+  const submitted = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const client = h.ports.claudeCloudClient!;
+  h.ports.claudeCloudClient = { ...client, submit: async input => { const receipt = await client.submit(input); entered(); await gate; return receipt; } };
+  try {
+    let reached = false;
+    void submitted.then(() => { reached = true; });
+    for (let i = 0; i < 6 && !reached; i++) {
+      await tickPipelines([], h.ports);
+      await Promise.race([submitted, settlePipelineControllerJobs()]);
+    }
+    await submitted;
+    expect(attempt().cloud).toMatchObject({ taskId: null, claudeSubmission: { complete: true } });
+    const peer = restartCloud("claude-recovery-interrupt", h);
+    expect(peer.status, peer.stderr).toBe(0);
+    expect(attempt().cloud?.submissionRecovery?.state).toBe("running");
+    release();
+    await settlePipelineControllerJobs();
+    expect(attempt().cloud).toMatchObject({ phase: "polling", taskId: fake.sessionId, submissionUnresolved: false, submissionRecovery: { state: "found" } });
+    for (let i = 0; i < 8 && !attempt().verdict; i++) await step(h);
+    expect(attempt().verdict).toMatchObject({ status: "pass" });
+    expect(fake.runCalls()).toBe(1);
+    expect(fake.sent).toHaveLength(3);
+    expect(h.spawnInputs).toHaveLength(0);
+  } finally { release(); await settlePipelineControllerJobs(); fake.stop(); }
+}, 30_000);
+
+test("a first error that arrives after a peer committed the task is still recorded", async () => {
+  let entered!: () => void, release!: () => void;
+  const running = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const { h, fake } = await fixture({ runAnswer: () => new Response("{}", { status: 503 }), beforeRun: async () => { entered(); await gate; } });
+  try {
+    let dispatched = false;
+    void running.then(() => { dispatched = true; });
+    for (let i = 0; i < 6 && !dispatched; i++) {
+      await tickPipelines([], h.ports);
+      await Promise.race([running, settlePipelineControllerJobs()]);
+    }
+    await running;
+    const peer = restartCloud("claude-recovery-found", h);
+    expect(peer.status, peer.stderr).toBe(0);
+    const before = attempt().cloud!;
+    expect(before).toMatchObject({ phase: "polling", submissionRecovery: { state: "found" } });
+    expect(before.submissionRecovery?.firstError).toBeUndefined();
+    release();
+    await settlePipelineControllerJobs();
+    expect(attempt().cloud).toEqual({ ...before, submissionRecovery: { ...before.submissionRecovery!, firstError: FIRST_ERROR } });
+    expect(fake.runCalls()).toBe(1);
+  } finally { release(); await settlePipelineControllerJobs(); fake.stop(); }
+}, 30_000);
+
+test.each(["refused", "committed"] as const)("a storage error on a %s recovery admission names no path and spends one lookup at most", async outcome => {
+  const { h, fake } = await unansweredRun();
+  const seen = onLookup(h, lookup => lookup());
+  const raw = ["disk I/O error at ", "fixture-private", "/state.sqlite"].join("/");
+  const warn = console.warn, logged: unknown[][] = [];
+  console.warn = (...line: unknown[]) => { logged.push(line); };
+  /* "committed": the admission is saved and its write still reports an error. */
+  const mutate = pipelineStore.withPipelineControllerMutation;
+  let thrown = 0;
+  const spy = outcome === "committed" ? spyOn(pipelineStore, "withPipelineControllerMutation").mockImplementation((async (...args: Parameters<typeof mutate>) => {
+    const result = await mutate(...args);
+    if (!thrown && attempt().cloud?.submissionRecovery?.state === "running") { thrown++; throw new Error(raw); }
+    return result;
+  }) as typeof mutate) : null;
+  try {
+    if (outcome === "refused") refuseNextWrite(new Error(raw));
+    await step(h);
+    if (outcome === "refused") expect(refusalsLeft()).toBe(0);
+    else expect(thrown).toBe(1);
+    if (outcome === "refused") {
+      expect(seen.lookups).toBe(0);
+      expect(attempt().cloud).toMatchObject({ phase: "submitting", submissionUnresolved: true });
+      expect(attempt().cloud?.submissionRecovery).toBeUndefined();
+      expect(attempt().cloud?.error).toContain("storage error stopped the recovery admission");
+      await step(h);
+    }
+    expect(seen.lookups).toBe(1);
+    await parked(h);
+    expect(seen.lookups).toBe(1);
+    expect(attempt().cloud?.error?.startsWith(FIRST_ERROR)).toBe(true);
+    expect(JSON.stringify(lane())).not.toContain("fixture-private");
+    expect(fake.runCalls()).toBe(1);
+  } finally { spy?.mockRestore(); console.warn = warn; injectStateWriteFaultForTests(null); fake.stop(); }
 });
 
 /** A session's running totals in the Agent SDK's `ModelUsage` field names; invented figures.

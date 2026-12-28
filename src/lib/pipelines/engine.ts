@@ -12910,7 +12910,21 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
       if (recovering) {
         cloud.submissionRecovery = { state: "running", deadlineAt: new Date(unixMs(ports.now()) + Math.min(CLAUDE_SUBMISSION_RECOVERY_MS, remaining)).toISOString(),
           owner: captureProcessIdentity(process.pid), ...(original.error ? { firstError: original.error } : {}) };
-        if (!await checkpoint(cloud)) return;
+        try {
+          if (!await checkpoint(cloud)) return;
+        } catch (error) {
+          if (storeBusy(error)) throw error;
+          /* The store reported an error, which does not say whether the
+             admission was committed: the record does. */
+          const saved = reader.read(), durable = saved && currentAttempt(saved, stageId)?.cloud;
+          if (durable?.submissionRecovery?.deadlineAt !== cloud.submissionRecovery.deadlineAt || durable.submissionRecovery.owner?.pid !== process.pid) {
+            const reason = "a storage error stopped the recovery admission from being saved; no lookup ran";
+            await checkpoint({ ...original, error: joinCloudDiagnostics(original.error, reason) }).catch(() => false);
+            ports.scheduleTick?.(1000);
+            return;
+          }
+          expected = structuredClone(durable);
+        }
         admitted = true;
       }
       const bound = attemptStage(stage, attempt);
@@ -13127,7 +13141,11 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
           account, ...(cloud.environmentPrincipal ? { environmentPrincipal: cloud.environmentPrincipal } : {}), signal: abort.signal, assertCurrent,
           ...(runtime === "claude-cloud" ? { claudeSubmission: cloud.claudeSubmission, checkpointSubmission: async submission => {
             assertCurrent(); cloud.claudeSubmission = submission;
-            if (!await checkpoint(cloud)) throw new Error("Claude Cloud submission journal was superseded");
+            const saved = await checkpoint(cloud).catch(error => {
+              // The store's own diagnostic can name private paths.
+              throw storeBusy(error) ? error : new Error("Claude Cloud submission journal could not be saved: storage error");
+            });
+            if (!saved) throw new Error("Claude Cloud submission journal was superseded");
             assertCurrent();
           } } : {}),
         });

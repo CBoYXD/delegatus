@@ -51,7 +51,16 @@ An ordinary storage error on the outcome write is not a provider answer. The
 decided outcome is kept, only its write is tried again, and
 `submissionRecovery.ended` names a storage error without the store's own text.
 
+Once a lookup has proof of the last input part, a refused or fenced journal
+write does not discard it: the transport hands the receipt over and the engine
+decides what the lane may do with it. A receipt is matched to its record by the
+submission nonce and session, not by the recovery deadline, so a peer's
+admission cannot turn it away. An admission write that fails with a storage
+error is read back: if it was not saved, no lookup ran, none is spent and the
+attempt names a storage error; if it was, its one lookup runs.
+
 The first dispatch's error is recorded on the matching journal even when a
+receipt has settled it (as `submissionRecovery.firstError` alone), when a
 pause, or a recovery admitted by another process, has taken the record over
 meanwhile. It advances nothing and authorizes no fallback; adding it does not
 supersede a running recovery.
