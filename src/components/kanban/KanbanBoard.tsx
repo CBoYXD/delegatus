@@ -563,6 +563,8 @@ export function KanbanBoard(props: KanbanBoardProps) {
   );
   /* The bar's cloud figure is drawn, and spoken for, only while some card's lane runs there. */
   const cloudWords = model.totals.cloud ? t("kanban.summaryCloud", { count: model.totals.cloud }) : null;
+  /* Beside a count of cards, the working number's words name the agents. */
+  const workingWords = t(cloudWords ? "nav.agentsWorking" : "kanban.summaryWorking", { count: model.totals.working });
   const cardsById = useMemo(() => {
     const map = new Map<string, KanbanCardModel>();
     for (const status of KANBAN_STATUSES) for (const card of model.columns[status].cards) map.set(card.id, card);
@@ -3335,12 +3337,13 @@ export function KanbanBoard(props: KanbanBoardProps) {
       <header ref={barRef} className="bar" data-bar="project" data-hidden-count={hiddenCount}>
         {props.barLead ? <div className="bar-slot bar-lead" data-bar-group="where">{props.barLead()}</div> : null}
         {/* Who works is a dot and a number, work in the cloud a mark and a number; the words are the tooltip's. */}
-        <span className="summary" data-bar-group="status" title={reachStatus ? undefined : [t("kanban.summaryWorking", { count: model.totals.working }), cloudWords].filter(Boolean).join(" · ")}>
+        <span className="summary" data-bar-group="status" title={reachStatus ? undefined : [workingWords, cloudWords].filter(Boolean).join(" · ")}>
           {reachStatus ?? (
             <>
               <span className="dot" aria-hidden="true" />
-              <span className="num" data-bar-working="" aria-label={t("kanban.summaryWorking", { count: model.totals.working })}>{model.totals.working}</span>
-              {cloudWords ? <span className="bar-cloud" role="img" aria-label={cloudWords} data-bar-cloud=""><Cloud aria-hidden="true" /><span className="num">{model.totals.cloud}</span></span> : null}
+              <span className="num" data-bar-working="" aria-label={workingWords}>{model.totals.working}</span>
+              {cloudWords ? <span className="bar-cloud" role="img" aria-label={cloudWords} data-bar-cloud=""><Cloud aria-hidden="true" /><span className="num">{model.totals.cloud}</span></span>
+                : <span className="bar-cloud" aria-hidden="true" data-bar-cloud-room="" />}
               {props.updating ? <span className="bar-note" data-bar-updating="" data-bar-whole="">{t("dash.updating")}</span> : null}
             </>
           )}

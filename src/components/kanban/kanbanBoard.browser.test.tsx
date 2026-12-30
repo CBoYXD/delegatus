@@ -58851,7 +58851,7 @@ describe("the board bar counts work in the cloud beside the working number", () 
    *
    * Frames and readings.json go to `$LLV_EVIDENCE_DIR/bar-cloud`.
    */
-  browserTest("the figure stands at three and is gone at zero, and the bar keeps its height", async () => {
+  browserTest("the figure stands at three and is gone at zero, and nothing in the bar moves", async () => {
     const { buildPipeline } = await import("@/lib/pipelines/store");
     const { resolvePipelineRole, pipelineRoleLookup } = await import("@/lib/pipelines/roles");
     const { boardSummaryLanes } = await import("@/lib/boardSummary");
@@ -58892,7 +58892,7 @@ describe("the board bar counts work in the cloud beside the working number", () 
     const readings: Array<Record<string, unknown>> = [];
     try {
       for (const width of [390, 640, 768, 1024, 1440]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
-        const heights: number[] = [];
+        const layouts: unknown[] = [];
         for (const clouds of [0, 3] as const) {
           payload = records(lang, clouds);
           const phone = width === 390;
@@ -58920,26 +58920,48 @@ describe("the board bar counts work in the cloud beside the working number", () 
                 const status = header.querySelector<HTMLElement>('[data-bar-group="status"]')!;
                 const boxes = [...header.children].map((child) => child.getBoundingClientRect()).filter((box) => box.width > 0);
                 const inside = status.getBoundingClientRect();
+                const place = (element: Element) => { const box = element.getBoundingClientRect(); return [Math.round(box.left * 10) / 10, Math.round(box.width * 10) / 10]; };
+                const number = status.querySelector("[data-bar-working]")!.getBoundingClientRect();
+                const marks = [...status.querySelectorAll("[data-bar-cloud] svg.lucide-cloud")].filter((mark) => {
+                  const box = mark.getBoundingClientRect(), style = getComputedStyle(mark);
+                  const count = status.querySelector("[data-bar-cloud] .num")!.getBoundingClientRect();
+                  return box.width >= 10 && box.height >= 10 && style.visibility === "visible" && style.display !== "none" && Number(style.opacity) > 0
+                    && box.left >= number.right - 0.5 && box.right <= count.left + 0.5 && box.top < count.bottom && box.bottom > count.top;
+                });
                 return {
                   height: header.getBoundingClientRect().height, overflow: header.scrollWidth - header.clientWidth, fit: header.dataset.fit ?? "",
                   offWindow: boxes.filter((box) => box.left < -0.5 || box.right > innerWidth + 0.5).length,
                   overlaps: boxes.filter((box, index) => index > 0 && box.left < boxes[index - 1]!.right - 0.5).length,
                   cut: [...status.querySelectorAll<HTMLElement>(".num, [data-bar-cloud] svg")].filter((part) => { const box = part.getBoundingClientRect(); return box.width < 1 || box.left < inside.left - 0.5 || box.right > inside.right + 0.5; }).length,
                   status: inside.width, title: status.title, name: header.querySelector("[data-bar-cloud]")?.getAttribute("aria-label") ?? null,
+                  marks: marks.length, clouds: status.querySelectorAll("svg.lucide-cloud").length,
+                  working: status.querySelector("[data-bar-working]")!.getAttribute("aria-label"),
+                  /* Every control of the row and every group inside it: [left, width]. */
+                  places: [...header.children, ...header.querySelectorAll("button, input, h1")].filter((element) => element.getBoundingClientRect().width > 0).map(place),
                 };
               });
-              const working = translate(lang, "kanban.summaryWorking", { count: 2 });
+              const working = translate(lang, clouds ? "nav.agentsWorking" : "kanban.summaryWorking", { count: 2 });
               const cloud = clouds ? translate(lang, "kanban.summaryCloud", { count: clouds }) : null;
-              expect([key, bar.title, bar.name]).toEqual([key, cloud ? `${working} · ${cloud}` : working, cloud]);
+              expect([key, bar.title, bar.name, bar.working]).toEqual([key, cloud ? `${working} · ${cloud}` : working, cloud, working]);
+              expect([key, bar.marks, bar.clouds]).toEqual([key, clouds ? 1 : 0, clouds ? 1 : 0]);
               expect([key, bar.overflow, bar.offWindow, bar.overlaps, bar.cut]).toEqual([key, 0, 0, 0, 0]);
-              heights.push(bar.height);
+              layouts.push({ height: bar.height, fit: bar.fit, places: bar.places });
               readings.push({ key, ...bar });
             }
             await page.screenshot({ path: path.join(out, `${key}.png`), clip: { x: 0, y: 0, width, height: phone ? 160 : 120 } });
+            if (!phone && clouds) {
+              /* The room kept at zero also holds two digits. */
+              expect([key, await page.evaluate(() => {
+                const figure = document.querySelector<HTMLElement>("[data-bar-cloud]")!, count = figure.querySelector(".num")!;
+                const one = figure.getBoundingClientRect().width;
+                count.textContent = "88";
+                return figure.getBoundingClientRect().width - one;
+              })]).toEqual([key, 0]);
+            }
             expect(pageErrors).toEqual([]);
           } finally { await context.close(); }
         }
-        if (heights.length) expect(heights[1]).toBe(heights[0]!);
+        if (layouts.length) expect([width, lang, theme, layouts[1]]).toEqual([width, lang, theme, layouts[0]]);
       }
       fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 1));
     } finally { await browser.close(); served.stop(); }

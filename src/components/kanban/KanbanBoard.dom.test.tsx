@@ -146,7 +146,12 @@ test("the bar names work in the cloud beside the working number, and draws nothi
 
   const quiet = mount([owner], noWrites, { pipelines: [lane] });
   expect(bar(quiet.host).querySelector("[data-bar-cloud]")).toBeNull();
+  expect(bar(quiet.host).querySelector(".lucide-cloud")).toBeNull();
+  // The room kept for the figure holds nothing and says nothing.
+  const room = bar(quiet.host).querySelector<HTMLElement>("[data-bar-cloud-room]")!;
+  expect([room.getAttribute("aria-hidden"), room.childNodes.length]).toEqual(["true", 0]);
   expect(bar(quiet.host).getAttribute("title")).toBe(working);
+  expect(bar(quiet.host).querySelector("[data-bar-working]")!.getAttribute("aria-label")).toBe(working);
 
   // The same lane, its build stage now running in the provider's cloud.
   const running = structuredClone(lane);
@@ -160,9 +165,13 @@ test("the bar names work in the cloud beside the working number, and draws nothi
   expect(figure.textContent).toBe("1");
   expect(figure.getAttribute("role")).toBe("img");
   expect(figure.getAttribute("aria-label")).toBe(cloud);
-  expect(bar(busy.host).getAttribute("title")).toBe(`${working} · ${cloud}`);
+  expect(figure.querySelectorAll("svg.lucide-cloud")).toHaveLength(1);
+  expect(bar(busy.host).querySelector("[data-bar-cloud-room]")).toBeNull();
+  // Beside a count of cards the working number says it counts agents.
+  const agents = translate("en", "nav.agentsWorking", { count: 0 });
+  expect(bar(busy.host).getAttribute("title")).toBe(`${agents} · ${cloud}`);
   expect(bar(busy.host).querySelector("[data-bar-working]")!.textContent).toBe("0");
-  expect(bar(busy.host).querySelector("[data-bar-working]")!.getAttribute("aria-label")).toBe(working);
+  expect(bar(busy.host).querySelector("[data-bar-working]")!.getAttribute("aria-label")).toBe(agents);
 });
 
 test.each(["completed", "needs_decision"] as const)("Timeline expands resumed work from a %s stage and keeps its completed bar", async state => {

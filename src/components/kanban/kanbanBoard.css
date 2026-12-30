@@ -76,8 +76,9 @@
 .kb .bar { border-bottom: 1px solid var(--border-default); background: var(--surface-card); }
 .kb .bar .summary { color: var(--color-secondary); font-size: var(--text-ui); display: inline-flex; gap: 6px; align-items: center; }
 .kb .bar .summary .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--color-success); display: inline-block; }
-/* The cloud mark and its number stay together and whole, a step apart from the working pair. */
-.kb .bar .summary .bar-cloud { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; margin-left: 4px; }
+/* The cloud mark and its number stay together and whole, a step apart from the working pair. Their room
+   (the mark and two digits) is kept, empty, at zero, so no neighbour moves when the figure comes or goes. */
+.kb .bar .summary .bar-cloud { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; margin-left: 4px; min-width: calc(17px + 2.25ch); }
 .kb .bar .summary .bar-cloud > svg { width: 13px; height: 13px; }
 .kb .bar .bar-alert { color: var(--color-danger); font-size: var(--text-ui); font-weight: 600; }
 /* A quiet word beside the count: a restored answer being confirmed, or a reconnect in progress (#2071). */
