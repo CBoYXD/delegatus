@@ -58883,6 +58883,33 @@ describe("local and cloud work read apart", () => {
     };
   }, status);
 
+  /* A reading waits for what it reads, never for a time: the elements are there and neither their boxes
+     nor their words moved for ten frames. A late first paint or search only makes this longer. */
+  const settled = (page: Page, selector: string) => page.waitForFunction((selector) => new Promise<boolean>((resolve) => {
+    const read = () => JSON.stringify([...document.querySelectorAll(selector)].map((node) => {
+      const box = node.getBoundingClientRect();
+      return [box.x, box.y, box.width, box.height, node.textContent];
+    }));
+    let last = read(), still = 0, frames = 0;
+    const step = () => {
+      const next = read();
+      still = next === last && next !== "[]" ? still + 1 : 0;
+      last = next;
+      if (still >= 10) resolve(true);
+      else if (++frames > 120) resolve(false);
+      else requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }), selector, { timeout: 20_000 });
+  const columnIs = (page: Page, width: number) => page.waitForFunction((width) =>
+    Math.abs((document.querySelector(".column[data-status='assigned']")?.getBoundingClientRect().width ?? 0) - width) <= 4, width, { timeout: 20_000 });
+  /* The phone's pager has arrived at a column, not only chosen it. */
+  const phoneColumn = (page: Page, status: string) => page.waitForFunction((status) => {
+    const pager = document.querySelector("[data-phone-kanban-pager]"), column = document.querySelector(`[data-phone-kanban-column='${status}']`);
+    return document.querySelector(`[data-phone-kanban-active='${status}']`) !== null && pager !== null && column !== null
+      && Math.abs(column.getBoundingClientRect().left - pager.getBoundingClientRect().left) < 1;
+  }, status, { timeout: 20_000 });
+
   /*
    * The working figures, on the board whose «In progress» column holds cards
    * working here, cards a cloud session runs, one that moved back here and one
@@ -58923,6 +58950,7 @@ describe("local and cloud work read apart", () => {
     const expectTimeline = async (page: Page, where: string, lang: "en" | "uk", frame: string) => {
       const counts = page.locator("[data-timeline-count]");
       await counts.waitFor();
+      await settled(page, "[data-timeline-count] *");
       const read = await counts.evaluate((node) => ({
         figures: [...node.querySelectorAll<HTMLElement>("[data-work]")].map((figure) => {
           const range = document.createRange();
@@ -58946,7 +58974,8 @@ describe("local and cloud work read apart", () => {
             try {
               await desk.page.waitForSelector(".column[data-status='assigned'] [data-work='cloud']", { timeout: 20_000 });
               if (column !== 624) await desk.page.locator("[data-col-width='inbox']").click();
-              await desk.page.waitForTimeout(500);
+              await columnIs(desk.page, column);
+              await settled(desk.page, ".col-head *, header.bar [data-bar-work]");
               const where = `${lang} ${theme} ${width}`;
               const read = await readHead(desk.page);
               if (Math.abs(read.column - column) > 4) failures.push(`${where}: the column is ${read.column}px, wanted ${column}px`);
@@ -58962,7 +58991,9 @@ describe("local and cloud work read apart", () => {
               await desk.page.locator(".column[data-status='assigned'] > .col-head").screenshot({ path: path.join(out, `${lang}-${theme}-${width}-head.png`) });
               /* A search narrows the rows and the column's card total; the two figures stay. */
               await desk.page.locator("[data-kanban-search]").fill("cloud-1");
-              await desk.page.waitForTimeout(400);
+              await desk.page.waitForFunction((total) => document.querySelector(".column[data-status='assigned'] > .col-head .n")?.textContent === total,
+                translate(lang, "kanban.columnCount", { shown: 3, total: Number(read.cards) }), { timeout: 20_000 });
+              await settled(desk.page, ".col-head *, header.bar [data-bar-work]");
               const filtered = await readHead(desk.page);
               same(`${where} filtered: total`, filtered.cards, translate(lang, "kanban.columnCount", { shown: 3, total: Number(read.cards) }));
               expectHead(`${where} filtered`, lang, filtered);
@@ -58980,7 +59011,7 @@ describe("local and cloud work read apart", () => {
             try {
               const tab = phone.page.locator("[data-phone-kanban-tab='assigned']");
               await phone.page.waitForSelector("[data-phone-kanban-tab='assigned'] [data-phone-tab-cloud]", { timeout: 20_000 });
-              await phone.page.waitForTimeout(400);
+              await settled(phone.page, "[data-phone-kanban-tabs] *");
               const read = await phone.page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-phone-kanban-tab]")].map((node) => {
                 const box = node.getBoundingClientRect();
                 const spans = [...node.querySelectorAll<HTMLElement>("[data-phone-tab-count], [data-phone-tab-working], [data-phone-tab-cloud], [data-phone-tab-needs]")].map((span) => span.getBoundingClientRect());
@@ -58998,8 +59029,10 @@ describe("local and cloud work read apart", () => {
               /* The empty «Waiting» column points to «In progress» with the same two figures. */
               await phone.page.locator("[data-phone-kanban-tab='blocked']").click();
               const chip = phone.page.locator("[data-phone-kanban-empty='blocked'] [data-phone-kanban-nearest]");
+              await phoneColumn(phone.page, "blocked");
               await chip.waitFor();
               await chip.scrollIntoViewIfNeeded();
+              await settled(phone.page, "[data-phone-kanban-empty='blocked'] *");
               const nearest = await chip.evaluate((node) => {
                 const box = node.getBoundingClientRect();
                 return { figures: [...node.querySelectorAll<HTMLElement>("[data-phone-nearest-work]")].map((part) => part.textContent), height: box.height, inside: box.left >= 0 && box.right <= window.innerWidth,
@@ -59042,7 +59075,8 @@ describe("local and cloud work read apart", () => {
           try {
             await desk.page.waitForSelector(".column[data-status='assigned'] [data-work='local']", { timeout: 20_000 });
             await desk.page.locator("[data-col-width='inbox']").click();
-            await desk.page.waitForTimeout(500);
+            await columnIs(desk.page, column);
+            await settled(desk.page, ".col-head *");
             const where = `${lang} ${theme} ${width}`;
             const read = await readHead(desk.page);
             const label = translate(lang, "kanban.work.local", { count: 1 });
@@ -59068,7 +59102,9 @@ describe("local and cloud work read apart", () => {
    * The four states of the figures (here only, in the cloud only, both,
    * neither) on every surface that draws them, which must agree: the column
    * heads and the top bar on the desktop, the tabs on the phone, the timeline
-   * on both. 390, 768, 1104 and 1440 px, English and Ukrainian, light and dark.
+   * on both. 390, 768, 1104 and 1440 px and one width between each pair, English
+   * and Ukrainian, light and dark. Every figure is checked for its number, its
+   * words or accessible name, and that nothing clips or covers it.
    *
    *   LLV_KANBAN_BROWSER_TEST=1 bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "four states"
    *
@@ -59080,37 +59116,47 @@ describe("local and cloud work read apart", () => {
     const server = await serveEvidenceFixture(out);
     const browser = await chromium.launch(LAUNCH);
     const failures: string[] = [];
-    const readings: Record<string, unknown>[] = [];
-    const states = [["local", "work-local"], ["cloud", "work-cloud"], ["both", "work-split"], ["none", "work-none"]] as const;
-    /* A figure's words are whole: inside the window, inside every ancestor that clips, and under nothing. */
+    const readings: string[] = [];
+    const STATUSES = ["inbox", "assigned", "blocked", "done"] as const;
+    type Counts = { local: number; cloud: number };
+    /* The fixtures' own numbers, by column; a column not named works nowhere. */
+    const states: [state: string, scenario: string, columns: Partial<Record<(typeof STATUSES)[number], Counts>>, both: number][] = [
+      /* «Inbox» of this board also holds four working conversations no task owns. */
+      ["local", "work-local", { inbox: { local: 4, cloud: 0 }, assigned: { local: 1, cloud: 0 } }, 0],
+      ["cloud", "work-cloud", { inbox: { local: 0, cloud: 1 }, assigned: { local: 0, cloud: 2 } }, 0],
+      ["both", "work-split", { inbox: { local: 0, cloud: 1 }, assigned: { local: 5, cloud: 11 }, done: { local: 1, cloud: 0 } }, 1],
+      ["none", "work-none", {}, 0],
+    ];
+    /* A figure's words are whole on both axes: inside the window, inside every ancestor that clips, and under nothing. */
     const readFigures = (page: Page, selector: string) => page.evaluate((selector) => [...document.querySelectorAll<HTMLElement>(selector)]
       .filter((node) => node.getClientRects().length > 0 && node.getBoundingClientRect().width > 0)
       .map((node) => {
         const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
-        let cut = false;
+        const faults: string[] = [];
+        let words = 0;
         for (let text = walker.nextNode(); text; text = walker.nextNode()) {
           if (!text.nodeValue?.trim()) continue;
           const range = document.createRange();
           range.selectNodeContents(text);
           for (const box of range.getClientRects()) {
-            if (box.left < -0.5 || box.right > window.innerWidth + 0.5) cut = true;
+            words += 1;
+            if (box.left < -0.5 || box.right > window.innerWidth + 0.5 || box.top < -0.5 || box.bottom > window.innerHeight + 0.5) faults.push("outside the window");
             for (let parent = text.parentElement; parent; parent = parent.parentElement) {
-              const style = getComputedStyle(parent);
-              if (style.overflowX === "visible" && style.overflowY === "visible") continue;
-              const frame = parent.getBoundingClientRect();
-              if (box.left < frame.left - 0.5 || box.right > frame.right + 0.5) cut = true;
+              if (parent === document.body || parent === document.documentElement) break;
+              const style = getComputedStyle(parent), frame = parent.getBoundingClientRect();
+              if (style.overflowX !== "visible" && (box.left < frame.left - 0.5 || box.right > frame.right + 0.5)) faults.push(`clipped across by ${parent.className}`);
+              if (style.overflowY !== "visible" && (box.top < frame.top - 1 || box.bottom > frame.bottom + 1)) faults.push(`clipped down by ${parent.className}`);
+            }
+            for (const x of [box.left + 1, box.left + box.width / 2, box.right - 1]) {
+              const hit = document.elementFromPoint(x, box.top + box.height / 2);
+              if (!hit || !node.contains(hit)) faults.push(`covered by ${hit ? hit.className || hit.tagName : "nothing"}`);
             }
           }
         }
+        if (!words) faults.push("no words");
         return { text: node.textContent ?? "", place: node.getAttribute("data-work") ?? node.getAttribute("data-bar-work")
-          ?? (node.hasAttribute("data-phone-tab-cloud") ? "cloud" : "local"), name: node.getAttribute("aria-label"), cut };
+          ?? (node.hasAttribute("data-phone-tab-cloud") ? "cloud" : "local"), name: node.getAttribute("aria-label"), faults: [...new Set(faults)] };
       }), selector);
-    type Figure = Awaited<ReturnType<typeof readFigures>>[number];
-    const totals = (figures: Figure[]) => {
-      const sum = { local: 0, cloud: 0 };
-      for (const figure of figures) sum[figure.place as "local" | "cloud"] += Number(figure.text.match(/\d+/)?.[0] ?? Number.NaN);
-      return sum;
-    };
     const shoot = async (page: Page, selector: string, file: string) => {
       const clip = await page.evaluate((selector) => {
         const boxes = [...document.querySelectorAll<HTMLElement>(selector)].map((node) => node.getBoundingClientRect()).filter((box) => box.width > 0 && box.right > 0 && box.left < window.innerWidth);
@@ -59120,43 +59166,83 @@ describe("local and cloud work read apart", () => {
       await page.screenshot({ path: path.join(out, file), clip });
     };
     try {
-      for (const [state, scenario] of states) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
-        for (const width of [390, 768, 1104, 1440]) {
+      for (const [state, scenario, columns, both] of states) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const of = (status: (typeof STATUSES)[number]): Counts => columns[status] ?? { local: 0, cloud: 0 };
+        const board = STATUSES.reduce((sum, status) => ({ local: sum.local + of(status).local, cloud: sum.cloud + of(status).cloud }), { local: 0, cloud: 0 });
+        const figuresOf = (counts: Counts) => (["local", "cloud"] as const).filter((place) => counts[place] > 0)
+          .map((place) => ({ place, count: counts[place], words: translate(lang, `kanban.work.${place}`, { count: counts[place] }) }));
+        const sentence = both ? translate(lang, "kanban.work.both", { count: both }) : null;
+        const spoken = new RegExp(`^(${(["local", "cloud"] as const).map((place) => translate(lang, `kanban.work.${place}`, { count: 987 }).replace("987", "\\d+")).join("|")})$`);
+        for (const width of [390, 600, 768, 900, 1104, 1280, 1440]) {
           const where = `${state} ${lang} ${theme} ${width}`, frame = `${state}-${lang}-${theme}-${width}`;
-          const fixture = await openFixture(browser, `${server.base}?scenario=${scenario}`, { width, height: width === 390 ? 844 : 900 }, theme, lang, "reduce", width === 390);
+          const fixture = await openFixture(browser, `${server.base}?scenario=${scenario}`, { width, height: width < 600 ? 844 : 900 }, theme, lang, "reduce", width < 768);
           const page = fixture.page;
+          const same = (what: string, read: unknown, wanted: unknown) => {
+            if (JSON.stringify(read) !== JSON.stringify(wanted)) failures.push(`${where}: ${what} ${JSON.stringify(read)}, wanted ${JSON.stringify(wanted)}`);
+          };
+          const surfaces: Record<string, string[]> = {};
+          const whole = (surface: string, figures: Awaited<ReturnType<typeof readFigures>>) => {
+            surfaces[surface] = [...(surfaces[surface] ?? []), ...figures.map((figure) => `${figure.place} ${figure.text}`)];
+            for (const figure of figures) if (figure.faults.length) failures.push(`${where}: ${surface} «${figure.text}» ${figure.faults.join(", ")}`);
+          };
           try {
-            await page.waitForSelector("[data-phone-kanban-tab], .column[data-status='assigned'] > .col-head", { timeout: 20_000 });
-            await page.waitForTimeout(500);
+            /* The board is mounted: the phone's tabs carry their counts, or «In progress» its cards. */
+            await page.waitForFunction(() => document.querySelectorAll("[data-phone-tab-count]").length === 4
+              || Number(document.querySelector(".column[data-status='assigned'] > .col-head .n")?.textContent ?? 0) > 0, null, { timeout: 20_000 });
             const phone = await page.locator("[data-phone-kanban]").count() > 0;
-            let surfaces: Record<string, Figure[]>;
+            await settled(page, phone ? "[data-phone-kanban-tabs] *" : ".col-head *, header.bar [data-bar-work]");
             if (phone) {
-              const tabs = await readFigures(page, "[data-phone-tab-working], [data-phone-tab-cloud]");
-              /* A tab's accessible name says the same figures in words. */
-              const names = await page.locator("[data-phone-kanban-tab]").evaluateAll((nodes) => nodes.map((node) => node.getAttribute("aria-label")));
-              readings.push({ where: `${where} tabs`, names });
-              surfaces = { tabs };
+              for (const status of STATUSES) {
+                const tab = `[data-phone-kanban-tab='${status}']`;
+                const figures = await readFigures(page, `${tab} [data-phone-tab-working], ${tab} [data-phone-tab-cloud]`);
+                whole("tabs", figures);
+                same(`${status} tab`, figures.map((figure) => [figure.place, figure.text]), figuresOf(of(status)).map((figure) => [figure.place, String(figure.count)]));
+                const { name, title, described } = await page.locator(tab).evaluate((node) => ({ name: node.getAttribute("aria-label") ?? "", title: node.getAttribute("title"),
+                  described: document.getElementById(node.getAttribute("aria-describedby") ?? "")?.textContent ?? null }));
+                same(`${status} tab name «${name}»`, name.split(", ").filter((part) => spoken.test(part)), figuresOf(of(status)).map((figure) => figure.words));
+                const explained = status === "assigned" ? sentence : null;
+                same(`${status} tab explanation`, [title, described], [explained, explained]);
+              }
+              /* Drawn under the column that has the card, and under the empty column's row that points to it. */
+              const drawn = await page.locator("[data-phone-work-both]").evaluateAll((nodes) => nodes.map((node) => [node.getAttribute("data-phone-work-both"), node.textContent]));
+              same("drawn explanation", drawn, sentence ? [["assigned", sentence], ["nearest", sentence]] : []);
               await shoot(page, "[data-phone-kanban-tabs]", `${frame}-tabs.png`);
               await page.screenshot({ path: path.join(out, `${frame}-board.png`) });
+              if (sentence) {
+                whole("column note", await readFigures(page, "[data-phone-work-both='assigned']"));
+                await page.locator("[data-phone-kanban-tab='blocked']").click();
+                await phoneColumn(page, "blocked");
+                await page.locator("[data-phone-work-both='nearest']").scrollIntoViewIfNeeded();
+                await settled(page, "[data-phone-kanban-empty='blocked'] *");
+                whole("nearest note", await readFigures(page, "[data-phone-work-both='nearest']"));
+                await page.screenshot({ path: path.join(out, `${frame}-nearest.png`) });
+              }
               await page.locator("[data-phone-kanban-tab='timeline']").click();
             } else {
               const bar = await readFigures(page, "header.bar [data-bar-work]");
+              whole("bar", bar);
+              same("top bar", bar.map((figure) => [figure.text, figure.name]), figuresOf(board).map((figure) => [String(figure.count), figure.words]));
+              await shoot(page, "header.bar", `${frame}-bar.png`);
+              const tabOf = (status: string) => page.locator(`.tabs-nav[role="tablist"] [data-tab="${status}"]`);
               /* Each column's head is read where the person reads it: behind its own tab on a narrow board,
                  scrolled into sight on a board wider than the window. */
-              const heads: Figure[] = [];
-              for (const status of ["inbox", "assigned", "blocked", "done"]) {
-                const tab = page.locator(`.tabs-nav[role="tablist"] [data-tab="${status}"]`);
-                if (await tab.count()) await tab.click();
-                await page.evaluate((status) => document.querySelector(`.column[data-status='${status}'] > .col-head`)?.scrollIntoView({ inline: "nearest", block: "center" }), status);
-                await page.waitForTimeout(200);
-                heads.push(...await readFigures(page, `.column[data-status='${status}'] > .col-head [data-work]`));
+              const show = async (status: string) => {
+                if (await tabOf(status).count()) await tabOf(status).click();
+                await page.locator(`.column[data-status='${status}'] > .col-head`).evaluate((node) => node.scrollIntoView({ inline: "nearest", block: "center" }));
+                await settled(page, `.column[data-status='${status}'] > .col-head, .column[data-status='${status}'] > .col-head *`);
+              };
+              for (const status of STATUSES) {
+                /* A folded empty column is a strip with no head; it has nothing to say. */
+                if (!await page.locator(`.column[data-status='${status}'] > .col-head`).isVisible() && !await tabOf(status).count()) {
+                  same(`${status} strip`, figuresOf(of(status)), []);
+                  continue;
+                }
+                await show(status);
+                const figures = await readFigures(page, `.column[data-status='${status}'] > .col-head [data-work]`);
+                whole("heads", figures);
+                same(`${status} head`, figures.map((figure) => [figure.place, figure.text]), figuresOf(of(status)).map((figure) => [figure.place, figure.words]));
               }
-              surfaces = { bar, heads };
-              await shoot(page, "header.bar", `${frame}-bar.png`);
-              const assigned = page.locator('.tabs-nav[role="tablist"] [data-tab="assigned"]');
-              if (await assigned.count()) await assigned.click();
-              await page.evaluate(() => document.querySelector(".column[data-status='assigned'] > .col-head")?.scrollIntoView({ inline: "nearest", block: "center" }));
-              await page.waitForTimeout(300);
+              await show("assigned");
               await page.screenshot({ path: path.join(out, `${frame}-board.png`) });
               await shoot(page, ".column > .col-head", `${frame}-heads.png`);
               /* A bar too narrow for the toggle keeps it under «More». */
@@ -59168,28 +59254,20 @@ describe("local and cloud work read apart", () => {
               }
             }
             await page.locator("[data-timeline-count]").waitFor({ timeout: 20_000 });
-            await page.waitForTimeout(300);
-            surfaces.timeline = await readFigures(page, "[data-timeline-count] [data-work]");
+            await settled(page, "[data-timeline-count], [data-timeline-count] *");
+            const timeline = await readFigures(page, "[data-timeline-count] [data-work]");
+            whole("timeline", timeline);
+            same("timeline", timeline.map((figure) => [figure.place, figure.text]), figuresOf(board).map((figure) => [figure.place, figure.words]));
             await shoot(page, "[data-timeline-count]", `${frame}-timeline-count.png`);
             await page.screenshot({ path: path.join(out, `${frame}-timeline.png`) });
-
-            const said = totals(surfaces.timeline);
-            const wanted = { local: state === "local" || state === "both", cloud: state === "cloud" || state === "both" };
-            if ((said.local > 0) !== wanted.local || (said.cloud > 0) !== wanted.cloud) failures.push(`${where}: the timeline says ${JSON.stringify(said)}`);
-            for (const [surface, figures] of Object.entries(surfaces)) {
-              if (figures.some((figure) => figure.cut)) failures.push(`${where}: ${surface} is cut ${JSON.stringify(figures)}`);
-              if (figures.some((figure) => /^0\b/.test(figure.text))) failures.push(`${where}: ${surface} draws a zero ${JSON.stringify(figures)}`);
-              const sum = totals(figures);
-              if (JSON.stringify(sum) !== JSON.stringify(said)) failures.push(`${where}: ${surface} says ${JSON.stringify(sum)}, the timeline ${JSON.stringify(said)}`);
-            }
             const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
             if (overflow > 0) failures.push(`${where}: the page is ${overflow}px too wide`);
-            readings.push({ where, layout: phone ? "phone" : "desktop", surfaces });
+            readings.push(JSON.stringify({ where, layout: phone ? "phone" : "desktop", surfaces }));
             expect(fixture.pageErrors).toEqual([]);
           } finally { await fixture.context.close(); }
         }
       }
-      fs.writeFileSync(path.join(out, "states.json"), `${JSON.stringify(readings, null, 2)}\n`);
+      fs.writeFileSync(path.join(out, "states.json"), `[\n${readings.join(",\n")}\n]\n`);
       expect(failures).toEqual([]);
     } finally { await browser.close(); server.stop(); }
   }, 900_000);

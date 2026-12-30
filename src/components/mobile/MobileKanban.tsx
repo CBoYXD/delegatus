@@ -23,7 +23,7 @@ import { EngineMark } from "@/components/EngineMark";
 import { ChevronRight } from "@/components/icons";
 import { Z } from "@/components/layers";
 import { KANBAN_STATUSES, type KanbanCard as KanbanCardModel } from "@/components/kanban/kanbanModel";
-import { workFigures } from "@/components/kanban/workSplit";
+import { workFigures, type WorkSplit } from "@/components/kanban/workSplit";
 import { subjectOf } from "@/components/kanban/cardDismissal";
 import { SeatActionWires } from "@/components/kanban/SeatActionWires";
 import { TaskMotionLine } from "@/components/kanban/TaskMotionLine";
@@ -688,6 +688,12 @@ function TabMeta({ column }: { column: PhoneColumn }) {
   );
 }
 
+/** A card working in both places stands in each figure. A phone has no hover, so the sentence that
+    says so is drawn, and describes the control whose figures it explains. */
+function bothWords(t: TFunction, work: WorkSplit): string | null {
+  return work.both ? t("kanban.work.both", { count: work.both }) : null;
+}
+
 function tabName(t: TFunction, column: PhoneColumn): string {
   return [
     t(STATUS_LABEL[column.status]),
@@ -711,6 +717,8 @@ function EmptyColumn({ project, column, columns, copy, onJump, onNewTask, onTell
   const nearest = nearestWithWork(columns, column.status);
   const target = nearest ? columns[nearest] : null;
   const said = copy?.(column.status, target !== null) ?? null;
+  const both = target ? bothWords(t, target.work) : null;
+  const bothId = useId();
   /* The orchestrator is the board's way in; a task by hand is the quieter
      one (#2166 §3.6): bordered, like the nearest-column chip under it, while
      "Tell the orchestrator" keeps the fill. */
@@ -744,6 +752,8 @@ function EmptyColumn({ project, column, columns, copy, onJump, onNewTask, onTell
         <button
           type="button"
           data-phone-kanban-nearest={target.status}
+          title={both ?? undefined}
+          aria-describedby={both ? bothId : undefined}
           className="mt-3 inline-flex min-h-11 max-w-full flex-wrap items-center justify-center gap-x-[5px] rounded-full border border-border bg-card px-4 py-1 text-ui tabular-nums text-secondary active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
           onClick={() => onJump(target.status)}
         >
@@ -763,6 +773,7 @@ function EmptyColumn({ project, column, columns, copy, onJump, onNewTask, onTell
           <ChevronRight aria-hidden className="ml-0.5 h-4 w-4 shrink-0 text-muted" />
         </button>
       ) : null}
+      {both ? <span id={bothId} data-phone-work-both="nearest" className="max-w-[300px] text-label text-secondary">{both}</span> : null}
     </div>
   );
 }
@@ -1486,6 +1497,7 @@ export function MobileKanban(props: MobileKanbanProps) {
         {KANBAN_STATUSES.map((status) => {
           const column = phone.columns[status];
           const selected = !timelineShown && status === active;
+          const both = bothWords(t, column.work);
           return (
             <button
               key={status}
@@ -1495,6 +1507,8 @@ export function MobileKanban(props: MobileKanbanProps) {
               aria-selected={selected}
               aria-controls={`${ids}-panel-${status}`}
               aria-label={onFirstScreen ? t(STATUS_LABEL[status]) : tabName(t, column)}
+              aria-describedby={both ? `${ids}-both-${status}` : undefined}
+              title={both ?? undefined}
               tabIndex={selected ? 0 : -1}
               data-phone-kanban-tab={status}
               className={`relative flex min-h-11 min-w-0 flex-col items-center justify-center gap-1 rounded-t-[10px] px-1 pb-2 pt-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40 ${selected ? "bg-card" : "active:bg-sunken"}`}
@@ -1533,6 +1547,7 @@ export function MobileKanban(props: MobileKanbanProps) {
       >
         {KANBAN_STATUSES.map((status) => {
           const column = phone.columns[status];
+          const both = bothWords(t, column.work);
           return (
             <section
               key={status}
@@ -1544,6 +1559,7 @@ export function MobileKanban(props: MobileKanbanProps) {
               className="h-full w-full min-w-full shrink-0 snap-start snap-always overflow-y-auto overflow-x-hidden overscroll-y-contain"
               onScroll={(event) => columnFill.scrolled(status, event.currentTarget.scrollTop)}
             >
+              {both ? <p id={`${ids}-both-${status}`} data-phone-work-both={status} className="px-4 pt-2 text-label text-secondary">{both}</p> : null}
               <PhoneColumnCards key={project} status={status} fill={columnFill} onFilled={columnFilled}>{(fill) => {
                 const whole = fill === "whole";
                 if (onFirstScreen && columnEmpty(column)) return null;
