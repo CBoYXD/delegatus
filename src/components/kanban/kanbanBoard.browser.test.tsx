@@ -58840,3 +58840,108 @@ describe("agent attention while writing", () => {
     } finally { await browser.close(); server.stop(); }
   }, 120_000);
 });
+
+describe("the board bar counts work in the cloud beside the working number", () => {
+  /*
+   * Two agents work on this machine; three lanes run in a provider's cloud (one on a card an agent also
+   * works on) or none does. The desktop bar is read at 640 (its narrowest), 768, 1024 and 1440 px, and the
+   * phone at 390, which draws no such figure. en and uk, light and dark.
+   *
+   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=… bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "counts work in the cloud"
+   *
+   * Frames and readings.json go to `$LLV_EVIDENCE_DIR/bar-cloud`.
+   */
+  browserTest("the figure stands at three and is gone at zero, and the bar keeps its height", async () => {
+    const { buildPipeline } = await import("@/lib/pipelines/store");
+    const { resolvePipelineRole, pipelineRoleLookup } = await import("@/lib/pipelines/roles");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "bar-cloud"); fs.mkdirSync(out, { recursive: true });
+    const now = Date.parse("2026-12-20T10:00:00Z");
+    const at = (secondsAgo: number) => new Date(now - secondsAgo * 1000).toISOString();
+    const records = (lang: "en" | "uk", clouds: 0 | 3) => {
+      const titles = lang === "uk" ? ["Експорт CSV на великих проєктах", "Зберегти фільтри пошуку", "Відновити оплату карткою", "Перевірити контраст підказок"]
+        : ["CSV export on large projects", "Keep the search filters", "Restore card payments", "Check tooltip contrast"];
+      const tasks: BoardTask[] = titles.map((title, index) => ({ id: `bar-cloud-${index}`, project: "atlas", text: title, status: "assigned", placement: "unplaced",
+        assignments: [], createdAt: at(6000), updatedAt: at(60) }));
+      const files: FileEntry[] = [0, 3].map((index) => {
+        const file = { path: `/fixture/bar-cloud-${index}.jsonl`, conversationId: `bar-cloud-agent-${index}`, project: "atlas", projectName: "Atlas", root: "codex-sessions",
+          name: `bar-cloud-${index}.jsonl`, title: titles[index], kind: "session", fmt: "codex", parent: null, engine: "codex", model: "gpt-6-astra", mtime: now / 1000, size: 100,
+          proc: "running", activity: "live", pendingQuestion: null, waitingInput: null, lastTurn: { startedAt: now - 60_000, endedAt: null },
+          agentActivity: { lastRecordAt: now, checking: false, check: null } } as unknown as FileEntry;
+        tasks[index]!.assignments.push({ path: file.path, conversationId: file.conversationId!, panePid: null, state: "linked", error: null, at: at(600) });
+        return file;
+      });
+      const pipelines: Pipeline[] = clouds ? [0, 1, 2].map((index) => {
+        const role = { roleId: "builder" as const };
+        const resolved = resolvePipelineRole({ role, engine: "codex", model: null, effort: "high", access: "read-write" }, "run", pipelineRoleLookup);
+        if (!resolved.role) throw new Error(resolved.error);
+        const lane = buildPipeline({ id: `bar-cloud-lane-${index}`, task: titles[index]!, taskIds: [tasks[index]!.id], project: "atlas", repoDir: "/fixture/atlas",
+          srcPath: null, srcConversationId: null, now: at(3600), stages: [{ id: "build", kind: "run", role, effectiveRole: resolved.role, next: null, prompt: "{{task}}" }] });
+        lane.state = "running";
+        lane.cursor = { stageId: "build", state: "running", input: null, activatedBy: null };
+        lane.runs[0]!.attempts.push({ n: 1, state: "running", effectiveRole: resolved.role, launchId: null, conversationId: null, sessionId: null, agentPath: null, paneId: null, flowId: null,
+          startedAt: at(300), completedAt: null, input: null, output: null, activatedBy: null, verdict: null, error: null, executionRuntime: "cloud",
+          cloud: { phase: "polling", taskId: `task_fixture_${index}`, taskUrl: `https://example.com/cloud/tasks/task_fixture_${index}` } } as unknown as Pipeline["runs"][number]["attempts"][number]);
+        return lane;
+      }) : [];
+      return { ...boardSummaryLanes([], pipelines), files, tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: files.length, smt: now / 1000 }], projectCwds: { atlas: "/fixture/atlas" } };
+    };
+    let payload = records("en", 0);
+    const served = await serveEvidenceFixture(out, undefined, { "/api/files": () => Response.json(payload), "/api/tasks": () => Response.json({ tasks: payload.tasks }) });
+    const browser = await chromium.launch({ ...LAUNCH, env: { ...process.env, TMPDIR: process.env.LLV_CHROME_TMPDIR ?? process.env.TMPDIR } });
+    const readings: Array<Record<string, unknown>> = [];
+    try {
+      for (const width of [390, 640, 768, 1024, 1440]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const heights: number[] = [];
+        for (const clouds of [0, 3] as const) {
+          payload = records(lang, clouds);
+          const phone = width === 390;
+          const key = `${width}-${lang}-${theme}-cloud${clouds}`;
+          const { context, page, pageErrors } = await openFixture(browser, "about:blank", { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 2);
+          try {
+            await context.addInitScript(({ lang, theme }) => {
+              localStorage.setItem("llv_lang", lang); localStorage.setItem("llv-theme", theme);
+              localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ collapsed: { atlas: true }, placement: "top", height: null, width: null }));
+            }, { lang, theme });
+            await page.clock.setFixedTime(new Date(now));
+            await page.goto(`${served.base}?scenario=board-timeline#p=atlas`);
+            await page.evaluate((theme) => document.documentElement.dataset.theme = theme, theme);
+            if (phone) {
+              await page.waitForSelector('[data-phone-kanban-tab="assigned"]');
+              expect(await page.locator("[data-bar-cloud]").count()).toBe(0);
+              expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
+            } else {
+              await page.waitForFunction((count) => document.querySelector("[data-bar-working]")?.textContent === "2"
+                && (document.querySelector("[data-bar-cloud]")?.textContent ?? "0") === String(count), clouds);
+              /* The bar's fit steps settle on a frame after the figures arrive. */
+              await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+              const bar = await page.evaluate(() => {
+                const header = document.querySelector<HTMLElement>('header[data-bar="project"]')!;
+                const status = header.querySelector<HTMLElement>('[data-bar-group="status"]')!;
+                const boxes = [...header.children].map((child) => child.getBoundingClientRect()).filter((box) => box.width > 0);
+                const inside = status.getBoundingClientRect();
+                return {
+                  height: header.getBoundingClientRect().height, overflow: header.scrollWidth - header.clientWidth, fit: header.dataset.fit ?? "",
+                  offWindow: boxes.filter((box) => box.left < -0.5 || box.right > innerWidth + 0.5).length,
+                  overlaps: boxes.filter((box, index) => index > 0 && box.left < boxes[index - 1]!.right - 0.5).length,
+                  cut: [...status.querySelectorAll<HTMLElement>(".num, [data-bar-cloud] svg")].filter((part) => { const box = part.getBoundingClientRect(); return box.width < 1 || box.left < inside.left - 0.5 || box.right > inside.right + 0.5; }).length,
+                  status: inside.width, title: status.title, name: header.querySelector("[data-bar-cloud]")?.getAttribute("aria-label") ?? null,
+                };
+              });
+              const working = translate(lang, "kanban.summaryWorking", { count: 2 });
+              const cloud = clouds ? translate(lang, "kanban.summaryCloud", { count: clouds }) : null;
+              expect([key, bar.title, bar.name]).toEqual([key, cloud ? `${working} · ${cloud}` : working, cloud]);
+              expect([key, bar.overflow, bar.offWindow, bar.overlaps, bar.cut]).toEqual([key, 0, 0, 0, 0]);
+              heights.push(bar.height);
+              readings.push({ key, ...bar });
+            }
+            await page.screenshot({ path: path.join(out, `${key}.png`), clip: { x: 0, y: 0, width, height: phone ? 160 : 120 } });
+            expect(pageErrors).toEqual([]);
+          } finally { await context.close(); }
+        }
+        if (heights.length) expect(heights[1]).toBe(heights[0]!);
+      }
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 1));
+    } finally { await browser.close(); served.stop(); }
+  }, 600_000);
+});
