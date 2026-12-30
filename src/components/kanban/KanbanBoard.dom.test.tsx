@@ -153,6 +153,10 @@ test("the bar names work in the cloud beside the working number, and draws nothi
   expect(bar(quiet.host).getAttribute("title")).toBe(working);
   expect(bar(quiet.host).querySelector("[data-bar-working]")!.getAttribute("aria-label")).toBe(working);
 
+  // A narrow row can give the «updating» note up, so the tooltip carries its words too.
+  const restoring = mount([owner], noWrites, { pipelines: [lane], updating: true });
+  expect(bar(restoring.host).getAttribute("title")).toBe(`${working} · ${translate("en", "dash.updating")}`);
+
   // The same lane, its build stage now running in the provider's cloud.
   const running = structuredClone(lane);
   running.state = "running";

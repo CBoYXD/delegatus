@@ -58844,24 +58844,27 @@ describe("agent attention while writing", () => {
 describe("the board bar counts work in the cloud beside the working number", () => {
   /*
    * Two agents work on this machine; three lanes run in a provider's cloud (one on a card an agent also
-   * works on) or none does. The desktop bar is read at 640 (its narrowest), 768, 1024 and 1440 px, and the
-   * phone at 390, which draws no such figure. en and uk, light and dark.
+   * works on), twelve do, or none does. The desktop bar is read at 640 (its narrowest), 660, 680, 768, 1024
+   * and 1440 px, and the phone at 390, which draws no such figure. en and uk, light and dark.
+   *
+   * The «updating…» note belongs to a board painted from a stored answer, which this fixture never has, so
+   * each desktop bar is read a second time with the note's own element added to the status group.
    *
    *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=… bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "counts work in the cloud"
    *
    * Frames and readings.json go to `$LLV_EVIDENCE_DIR/bar-cloud`.
    */
-  browserTest("the figure stands at three and is gone at zero, and nothing in the bar moves", async () => {
+  browserTest("the figure stands above zero and is gone at zero, nothing moves, and «updating» adds no overflow", async () => {
     const { buildPipeline } = await import("@/lib/pipelines/store");
     const { resolvePipelineRole, pipelineRoleLookup } = await import("@/lib/pipelines/roles");
     const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "bar-cloud"); fs.mkdirSync(out, { recursive: true });
     const now = Date.parse("2026-12-20T10:00:00Z");
     const at = (secondsAgo: number) => new Date(now - secondsAgo * 1000).toISOString();
-    const records = (lang: "en" | "uk", clouds: 0 | 3) => {
+    const records = (lang: "en" | "uk", clouds: 0 | 3 | 12) => {
       const titles = lang === "uk" ? ["Експорт CSV на великих проєктах", "Зберегти фільтри пошуку", "Відновити оплату карткою", "Перевірити контраст підказок"]
         : ["CSV export on large projects", "Keep the search filters", "Restore card payments", "Check tooltip contrast"];
-      const tasks: BoardTask[] = titles.map((title, index) => ({ id: `bar-cloud-${index}`, project: "atlas", text: title, status: "assigned", placement: "unplaced",
+      const tasks: BoardTask[] = Array.from({ length: Math.max(titles.length, clouds) }, (_, index) => ({ id: `bar-cloud-${index}`, project: "atlas", text: titles[index % titles.length]!, status: "assigned", placement: "unplaced",
         assignments: [], createdAt: at(6000), updatedAt: at(60) }));
       const files: FileEntry[] = [0, 3].map((index) => {
         const file = { path: `/fixture/bar-cloud-${index}.jsonl`, conversationId: `bar-cloud-agent-${index}`, project: "atlas", projectName: "Atlas", root: "codex-sessions",
@@ -58871,11 +58874,11 @@ describe("the board bar counts work in the cloud beside the working number", () 
         tasks[index]!.assignments.push({ path: file.path, conversationId: file.conversationId!, panePid: null, state: "linked", error: null, at: at(600) });
         return file;
       });
-      const pipelines: Pipeline[] = clouds ? [0, 1, 2].map((index) => {
+      const pipelines: Pipeline[] = Array.from({ length: clouds }, (_, index) => {
         const role = { roleId: "builder" as const };
         const resolved = resolvePipelineRole({ role, engine: "codex", model: null, effort: "high", access: "read-write" }, "run", pipelineRoleLookup);
         if (!resolved.role) throw new Error(resolved.error);
-        const lane = buildPipeline({ id: `bar-cloud-lane-${index}`, task: titles[index]!, taskIds: [tasks[index]!.id], project: "atlas", repoDir: "/fixture/atlas",
+        const lane = buildPipeline({ id: `bar-cloud-lane-${index}`, task: titles[index % titles.length]!, taskIds: [tasks[index]!.id], project: "atlas", repoDir: "/fixture/atlas",
           srcPath: null, srcConversationId: null, now: at(3600), stages: [{ id: "build", kind: "run", role, effectiveRole: resolved.role, next: null, prompt: "{{task}}" }] });
         lane.state = "running";
         lane.cursor = { stageId: "build", state: "running", input: null, activatedBy: null };
@@ -58883,7 +58886,7 @@ describe("the board bar counts work in the cloud beside the working number", () 
           startedAt: at(300), completedAt: null, input: null, output: null, activatedBy: null, verdict: null, error: null, executionRuntime: "cloud",
           cloud: { phase: "polling", taskId: `task_fixture_${index}`, taskUrl: `https://example.com/cloud/tasks/task_fixture_${index}` } } as unknown as Pipeline["runs"][number]["attempts"][number]);
         return lane;
-      }) : [];
+      });
       return { ...boardSummaryLanes([], pipelines), files, tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: files.length, smt: now / 1000 }], projectCwds: { atlas: "/fixture/atlas" } };
     };
     let payload = records("en", 0);
@@ -58891,9 +58894,9 @@ describe("the board bar counts work in the cloud beside the working number", () 
     const browser = await chromium.launch({ ...LAUNCH, env: { ...process.env, TMPDIR: process.env.LLV_CHROME_TMPDIR ?? process.env.TMPDIR } });
     const readings: Array<Record<string, unknown>> = [];
     try {
-      for (const width of [390, 640, 768, 1024, 1440]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+      for (const width of [390, 640, 660, 680, 768, 1024, 1440]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
         const layouts: unknown[] = [];
-        for (const clouds of [0, 3] as const) {
+        for (const clouds of [0, 3, 12] as const) {
           payload = records(lang, clouds);
           const phone = width === 390;
           const key = `${width}-${lang}-${theme}-cloud${clouds}`;
@@ -58949,7 +58952,38 @@ describe("the board bar counts work in the cloud beside the working number", () 
               readings.push({ key, ...bar });
             }
             await page.screenshot({ path: path.join(out, `${key}.png`), clip: { x: 0, y: 0, width, height: phone ? 160 : 120 } });
-            if (!phone && clouds) {
+            if (!phone) {
+              await page.evaluate((words) => {
+                const note = Object.assign(document.createElement("span"), { className: "bar-note", textContent: words });
+                note.setAttribute("data-bar-updating", ""); note.setAttribute("data-bar-whole", "");
+                document.querySelector('[data-bar-group="status"]')!.append(note);
+              }, translate(lang, "dash.updating"));
+              await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+              const updating = await page.evaluate(() => {
+                const header = document.querySelector<HTMLElement>('header[data-bar="project"]')!;
+                const note = header.querySelector<HTMLElement>("[data-bar-updating]")!;
+                const figure = header.querySelector<HTMLElement>("[data-bar-cloud]");
+                const room = header.querySelector<HTMLElement>("[data-bar-cloud-room]");
+                return {
+                  overflow: header.scrollWidth - header.clientWidth, fit: header.dataset.fit ?? "",
+                  note: note.getBoundingClientRect().width > 0, noteCut: note.scrollWidth - note.clientWidth,
+                  figure: figure?.getBoundingClientRect().width ?? 0, room: room?.getBoundingClientRect().width ?? 0,
+                  nameCut: [...header.querySelectorAll("h1")].filter((name) => name.scrollWidth > name.clientWidth + 0.5).length,
+                };
+              });
+              readings.push({ key: `${key}-updating`, ...updating });
+              /* A 640 px window in Ukrainian runs 14 px over without any of this; nothing may run further. */
+              const allowed = width === 640 && lang === "uk" ? 14 : 0;
+              expect([key, updating.overflow <= allowed, updating.noteCut <= 0, updating.nameCut]).toEqual([key, true, true, 0]);
+              /* At zero no empty room is kept and the note stays; above zero the figure stays, and the
+                 note gives way only in a row that is short. */
+              expect([key, updating.room, updating.figure > 0]).toEqual([key, 0, clouds > 0]);
+              expect([key, updating.note]).toEqual([key, clouds === 0 || updating.fit === ""]);
+              await page.screenshot({ path: path.join(out, `${key}-updating.png`), clip: { x: 0, y: 0, width, height: 120 } });
+              await page.evaluate(() => document.querySelector("[data-bar-updating]")!.remove());
+              await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            }
+            if (!phone && clouds === 3) {
               /* The room kept at zero also holds two digits. */
               expect([key, await page.evaluate(() => {
                 const figure = document.querySelector<HTMLElement>("[data-bar-cloud]")!, count = figure.querySelector(".num")!;
@@ -58961,9 +58995,9 @@ describe("the board bar counts work in the cloud beside the working number", () 
             expect(pageErrors).toEqual([]);
           } finally { await context.close(); }
         }
-        if (layouts.length) expect([width, lang, theme, layouts[1]]).toEqual([width, lang, theme, layouts[0]]);
+        if (layouts.length) expect([width, lang, theme, layouts.slice(1)]).toEqual([width, lang, theme, [layouts[0], layouts[0]]]);
       }
       fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 1));
     } finally { await browser.close(); served.stop(); }
-  }, 600_000);
+  }, 900_000);
 });

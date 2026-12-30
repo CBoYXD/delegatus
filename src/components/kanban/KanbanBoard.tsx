@@ -3337,7 +3337,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
       <header ref={barRef} className="bar" data-bar="project" data-hidden-count={hiddenCount}>
         {props.barLead ? <div className="bar-slot bar-lead" data-bar-group="where">{props.barLead()}</div> : null}
         {/* Who works is a dot and a number, work in the cloud a mark and a number; the words are the tooltip's. */}
-        <span className="summary" data-bar-group="status" title={reachStatus ? undefined : [workingWords, cloudWords].filter(Boolean).join(" · ")}>
+        <span className="summary" data-bar-group="status" title={reachStatus ? undefined : [workingWords, cloudWords, props.updating && t("dash.updating")].filter(Boolean).join(" · ")}>
           {reachStatus ?? (
             <>
               <span className="dot" aria-hidden="true" />
