@@ -385,7 +385,8 @@ export function clampChars(value: string | null | undefined, limit: number): str
   return value.length <= limit ? value : `${value.slice(0, limit)}…`;
 }
 
-export function pipelineCompactRow(record: Pipeline): PipelineCompactRow {
+/** Everything the compact row says about the lane itself. No stage is built. */
+export function pipelineStatusRow(record: Pipeline): Omit<PipelineCompactRow, "stages"> {
   const pipeline: Pipeline = record.runs ? record : { ...record, runs: [] };
   return {
     ...publicationRecoveryFields(pipeline),
@@ -400,6 +401,13 @@ export function pipelineCompactRow(record: Pipeline): PipelineCompactRow {
     stateDetail: clampChars(withMergeHoldDetail(withDeliveryPublicationDetail(pipeline)).stateDetail, COMPACT_DETAIL_CHARS),
     ...(pipeline.provisioningJob ? { provisioningStep: provisioningStepView(pipeline) } : {}),
     ...reviewField(pipeline),
+  };
+}
+
+export function pipelineCompactRow(record: Pipeline): PipelineCompactRow {
+  const pipeline: Pipeline = record.runs ? record : { ...record, runs: [] };
+  return {
+    ...pipelineStatusRow(pipeline),
     stages: (pipeline.stages ?? []).map((stage) => {
       const attempt = latestOperationalStageAttempt(pipeline, stage.id);
       return {

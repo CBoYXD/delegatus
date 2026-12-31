@@ -37,8 +37,6 @@ import { projectStartSeatOperation } from "@/lib/projects/startContract";
 import { readProjectStartLink } from "@/lib/projects/startReceipt";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { projectDirectoryFallbacks } from "@/lib/scanner/projectDirectories";
-import { pathAllowed } from "@/lib/scanner/roots";
-import { hasUserAuthoredMessage } from "@/lib/session/reader";
 import { resolveSpawnRole } from "@/lib/roles/registry";
 import { mappingRowRefusal, type LaunchRuntime } from "@/lib/roles/sizing";
 import { loadRoleDefinitionsOrDefaults } from "@/lib/roles/store";
@@ -52,6 +50,7 @@ import { captureSeatAuthCredentialBaselineAsync } from "@/lib/accounts/seatAuthC
 import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
 import { readTurboSettings } from "@/lib/monitor/seatTickSettings";
 import { turboActive } from "@/lib/monitor/turbo";
+import { predecessorReadCall, readablePredecessor, resolvedSeatConversation, type ResolvedConversation } from "./predecessor";
 import { saveSeatText } from "./seatText";
 import { recoveredReplacementHold } from "./seatTurnFence";
 import { SEAT_LAUNCH_STRANDED_REASON, SEAT_LAUNCH_UNADMITTED_REASON, type SeatTransitionBlocker } from "./seatRecords";
@@ -70,6 +69,7 @@ import {
   rotationSpawnRole,
   splitMandate,
   summarizeHandoffsHeadless,
+  TAKEOVER_READ_NOTE,
   type HandoffDigestOutcome,
   type HandoffDigestRequest,
   type HandoffParts,
@@ -272,17 +272,6 @@ export interface SeatCommandDependencies {
       stored, else one the local state knows — when it exists on disk. */
   projectRoot?(project: string): string | null;
   now(): string;
-}
-
-/** One conversation as the Viewer can actually resolve it (#1757). */
-export interface ResolvedConversation {
-  conversationId: string;
-  /** The transcript generation `conversation_messages` would page. */
-  path: string;
-  /** Whether that transcript records at least one turn to hand over. */
-  holdsTurns: boolean;
-  /** The launch checkout, when it is still on disk; null is not a defect. */
-  cwd: string | null;
 }
 
 export type LaunchSettlement =
@@ -511,23 +500,7 @@ export const productionSeatCommandDependencies: SeatCommandDependencies = {
     return await agentRegistry().deliveryWriteOrBusy({ label: "registry.retireStrandedSpawn" },
       () => agentRegistry().retireStrandedSpawn(clientRequestId, reason));
   },
-  resolvedConversation: (conversationId) => {
-    if (!conversationId) return null;
-    const conversation = agentRegistry().conversation(conversationId as `conversation_${string}`);
-    if (!conversation) return null;
-    const transcriptPath = conversation.generations.at(-1)?.path?.trim();
-    /* `pathAllowed` resolves the real path before comparing it with the scanner
-       roots, so a transcript that has been removed fails here too — the same
-       two refusals `conversation_messages` answers with, and no others. */
-    if (!transcriptPath || !pathAllowed(transcriptPath)) return null;
-    const cwd = conversation.generations.at(-1)?.launchProfile?.cwd?.trim();
-    return {
-      conversationId: conversation.id,
-      path: transcriptPath,
-      holdsTurns: hasUserAuthoredMessage(transcriptPath, conversation.engine),
-      cwd: cwd && isDirectory(cwd) ? cwd : null,
-    };
-  },
+  resolvedConversation: resolvedSeatConversation,
   runtimeIdentity: (conversationId) => {
     const conversation = agentRegistry().conversation(conversationId as `conversation_${string}`);
     const conversationModel = conversation
@@ -545,14 +518,6 @@ export const productionSeatCommandDependencies: SeatCommandDependencies = {
   projectRoot: recordedProjectRoot,
   now: () => new Date().toISOString(),
 };
-
-function isDirectory(candidate: string): boolean {
-  try {
-    return fs.statSync(candidate).isDirectory();
-  } catch {
-    return false;
-  }
-}
 
 const CLIENT_REQUEST_ID = /^[A-Za-z0-9_-]{8,128}$/;
 
@@ -1886,70 +1851,6 @@ async function runOrchestratorSeatRequest(
   };
 }
 
-/** How far back a handover will walk a lineage looking for turns. A seat that
-    rotated this many times with nothing readable behind it has no story to
-    hand over, and the walk costs a transcript read per hop. */
-const HANDOFF_LINEAGE_CAP = 8;
-
-/** The one bounded read the successor is told to make, spelled the same way
-    wherever the handover names a conversation. */
-function predecessorReadCall(conversationId: string): string {
-  return `conversation_messages({"clientRequestId":"rotation-predecessor-recent-turns-${conversationId}","conversationId":"${conversationId}","roles":["user","assistant"],"limit":40})`;
-}
-
-/**
- * The newest conversation in this seat's lineage that ACTUALLY HOLDS TURNS
- * (#1757), starting at the incumbent and walking back through the revocations.
- *
- * The incident: a rotation seated a conversation whose launch died before its
- * transcript existed, and the next rotation's handover told the successor to
- * read that conversation's recent turns. `conversation_messages` answered that
- * the transcript was outside the scanner roots, `get_conversation` answered
- * «conversation not found», and the successor was left with a lineage of one
- * dead link and no way to know the real predecessor was one hop further back.
- *
- * Each hop is judged by WHAT THE CALL THE HANDOVER PRESCRIBES NEEDS, and by
- * nothing else: `conversation_messages` wants a registry row and a transcript
- * generation under a scanner root, so those are the two facts asked for, plus
- * the one question a handover cares about — does it hold turns? A stillborn
- * link answers no to all three and is skipped, never followed.
- *
- * What is deliberately NOT asked is whether the launch cwd still exists. An
- * orchestrator that ran in a worktree somebody has since deleted reads its own
- * transcript perfectly well, and dropping it from the handover would lose the
- * story for the same reason the incident did.
- */
-function readablePredecessor(
-  project: string,
-  incumbent: OrchestratorSeat,
-  dependencies: SeatCommandDependencies,
-): { conversationId: string; cwd: string | null } | null {
-  const holdsTurns = (conversationId: string | null): { conversationId: string; cwd: string | null } | null => {
-    if (!conversationId) return null;
-    const resolved = dependencies.resolvedConversation(conversationId);
-    return resolved?.holdsTurns ? { conversationId: resolved.conversationId, cwd: resolved.cwd } : null;
-  };
-  const incumbentHolds = holdsTurns(incumbent.conversationId);
-  if (incumbentHolds) return incumbentHolds;
-  /* Newest-first: each revocation names the seat that ended and the successor
-     that replaced it, so following `successorConversationId` backwards from the
-     incumbent walks the lineage without trusting any single seat row to carry
-     more than its own predecessor. */
-  const lineage = orchestratorRevocations().filter((revocation) => revocation.project === project);
-  const seen = new Set<string>([incumbent.conversationId ?? ""]);
-  let current = incumbent.conversationId;
-  for (let hop = 0; hop < HANDOFF_LINEAGE_CAP && current; hop += 1) {
-    const link = [...lineage].reverse().find((revocation) => revocation.successorConversationId === current);
-    const candidate = link?.conversationId ?? null;
-    if (!candidate || seen.has(candidate)) return null;
-    seen.add(candidate);
-    current = candidate;
-    const held = holdsTurns(candidate);
-    if (held) return held;
-  }
-  return null;
-}
-
 /**
  * THE shared entry point for `POST /api/orchestrator/rotate` (#1402).
  *
@@ -2217,15 +2118,17 @@ async function runOrchestratorRotation(
      one, and when a rotation seated a conversation that never drew a breath
      they are not: the handover named that stillborn link anyway, and the
      successor's one instruction was to read a transcript that does not exist. */
-  const readable = readablePredecessor(project, incumbent, dependencies);
+  const readable = readablePredecessor(project, incumbent.conversationId, dependencies.resolvedConversation);
   const notes = typeof rawBody.handoffNotes === "string" ? rawBody.handoffNotes : "";
   /* This prompt reaches the successor before the designation commits, and a
      failed launch leaves the incumbent in charge (#5490). The request's own key
-     asks the seat record which of the two happened (`designationStanding`). */
-  const confirmCall = `get_orchestrator(${JSON.stringify({ project, designation: clientRequestId })})`;
+     asks the seat record which of the two happened (`designationStanding`).
+     The same call then carries the takeover read (docs/design/seat-takeover-read.md);
+     a server without it ignores the option and answers as before. */
+  const confirmCall = `get_orchestrator(${JSON.stringify({ project, designation: clientRequestId, takeover: true })})`;
   const rechecks = `every ${DESIGNATION_RECHECK_SECONDS} s, ${DESIGNATION_WAIT_MS / 1000 / DESIGNATION_RECHECK_SECONDS} times at most`;
   const handoff: HandoffParts = {
-    designation: `Your designation is pending: ${incumbent.conversationId} keeps the seat until yours commits. Change nothing until ${confirmCall} answers designation.state committed; on pending or unknown ask again ${rechecks}; otherwise end your turn. A later commit wakes you.`,
+    designation: `Your designation is pending: ${incumbent.conversationId} keeps the seat until yours commits. Change nothing until ${confirmCall} answers designation.state committed; on pending or unknown ask again ${rechecks}; otherwise end your turn. A later commit wakes you. ${TAKEOVER_READ_NOTE}`,
     header: [
       isLegatusProject(project)
         ? `You are taking over the Legatus seat from ${incumbent.conversationId}.`
@@ -2233,8 +2136,8 @@ async function runOrchestratorRotation(
       ...(readable
         ? [
           readable.conversationId === incumbent.conversationId
-            ? `Your predecessor's recent turns — decisions, blockers, in-flight work — are one call away: ${predecessorReadCall(readable.conversationId)}. Records are newest first; pass the returned cursor with a fresh clientRequestId for each older page. Read them before acting, and never open the transcript file. If the call reports that the conversation has no transcript, reconstruct state from the board.`
-            : `The seat you are replacing holds no readable turns, so it is not what you read. The last predecessor in this lineage that does is ${readable.conversationId}: ${predecessorReadCall(readable.conversationId)}. Records are newest first; pass the returned cursor with a fresh clientRequestId for each older page. Read them before acting, and never open the transcript file.`,
+            ? `Unless the takeover's handoff is complete, read your predecessor's recent turns (decisions, blockers, in-flight work) before acting: ${predecessorReadCall(readable.conversationId)}. Newest first; for older pages pass the cursor with a fresh clientRequestId. Never open the transcript file. No transcript: reconstruct state from the board.`
+            : `The seat you are replacing holds no readable turns, so it is not what you read. The last predecessor in this lineage that does is ${readable.conversationId}. Unless the takeover's handoff is complete, read it before acting: ${predecessorReadCall(readable.conversationId)}. Newest first; for older pages pass the cursor with a fresh clientRequestId. Never open the transcript file.`,
         ]
         : [
           `No conversation in this seat's lineage holds readable turns — the seat you are replacing has none, and neither does any predecessor on record. There is no handover transcript to read: reconstruct state from the board maintenance report and from the notes in this mandate, and do not go looking for the predecessor's transcript file.`,
@@ -2243,7 +2146,7 @@ async function runOrchestratorRotation(
     compactHeader: [
       `You replace ${incumbent.conversationId} for ${project}.`,
       readable
-        ? `Read the last available predecessor before acting via ${predecessorReadCall(readable.conversationId)}. Follow cursors with fresh keys. Never open the transcript file.`
+        ? `Takeover handoff incomplete: first read ${predecessorReadCall(readable.conversationId)}. Follow cursors with fresh keys. Never open the transcript file.`
         : "No predecessor has readable turns. Reconstruct state from the board and these notes.",
     ],
     tasks: isLegatusProject(project) ? "Resume the installation agenda with the current project seats." : HANDOFF_BOARD_REPORT_POINTER,

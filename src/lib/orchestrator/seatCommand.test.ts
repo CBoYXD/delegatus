@@ -1202,7 +1202,7 @@ test("rotation composes a bounded handoff, switches designation atomically, and 
   const spawnedPrompt = String(recorded2[0]!.prompt);
   expect(orchestratorSeatFor("proj-a").active?.promptVersion).toBe(ORCHESTRATOR_PROMPT_VERSION);
   expect(spawnedPrompt).toContain(NEW_ID);
-  expect(spawnedPrompt).toContain(`conversation_messages({"clientRequestId":"rotation-predecessor-recent-turns-${NEW_ID}","conversationId":"${NEW_ID}","roles":["user","assistant"],"limit":40})`);
+  expect(spawnedPrompt).toContain(`conversation_messages({"conversationId":"${NEW_ID}","roles":["user","assistant"],"limit":40})`);
   expect(spawnedPrompt).not.toContain(`/tmp/${NEW_ID.slice(-4)}.jsonl`);
   /* The open-task list moved into the board maintenance report (§5.5). */
   expect(spawnedPrompt).toContain(HANDOFF_BOARD_REPORT_POINTER);

@@ -476,17 +476,29 @@ test("REGRESSION (#1757): a THROW out of the seat transition is recorded and ans
 
 /** The answer to the confirmation call the handover itself names, asked of the
     real binding. Only the call is taken from the text; what it means is the
-    answer's own `designation`. */
-async function confirmedBy(prompt: string): Promise<Record<string, unknown> & { state: string }> {
+    answer's own `designation`. The named call is the takeover read, and a
+    successor it refuses, or a server that has none, asks again without the
+    option: wherever both answer, they must agree. */
+async function confirmedBy(prompt: string, successor = SUCCESSOR_ID): Promise<Record<string, unknown> & { state: string }> {
   const named = /get_orchestrator\((\{[^)]*\})\)/.exec(prompt)?.[1];
   if (!named) throw new Error("the handover names no way to confirm its designation");
-  return confirmation(JSON.parse(named));
+  const { takeover, ...older } = JSON.parse(named) as Record<string, unknown>;
+  const standing = await confirmation(older);
+  if (takeover === undefined) return standing;
+  expect(takeover).toBe(true);
+  const read = await confirmation({ ...older, takeover }, successor).catch((refusal: { details?: { code?: string } }) => refusal.details?.code);
+  if (typeof read === "string") expect(standing.state).not.toMatch(/^(committed|pending)$/);
+  else {
+    expect(standing).toMatchObject(read!);
+    expect(read).not.toHaveProperty("reason");
+  }
+  return standing;
 }
-async function confirmation(args: Record<string, unknown>): Promise<Record<string, unknown> & { state: string }> {
+async function confirmation(args: Record<string, unknown>, caller: string | null = null): Promise<Record<string, unknown> & { state: string }> {
   const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
   const refuse = async () => { throw new Error("a confirmation must stay a read"); };
   const bindings = viewerMcpBindings(undefined, { post: refuse }, { operatorLocale: () => "en", livenessSources: () => { throw new Error("no liveness here"); },
-    attentionAuthority: () => ({ kind: "unidentified" }) } as never);
+    attentionAuthority: () => caller ? { kind: "worker", conversationId: caller, role: "orchestrator" } : { kind: "unidentified" } } as never);
   return (await bindings.get_orchestrator(args) as { designation: Record<string, unknown> & { state: string } }).designation;
 }
 
@@ -647,8 +659,9 @@ describe("a pre-upgrade pending rotation", () => {
     const admitted = new Promise<void>(resolve => { release = resolve; });
     spawnAnswer = async () => {
       // The intent is hours old and its launch is new: the wait is counted from the launch.
-      registry.beginSpawnRequest({ engine: "claude", cwd: sandbox, clientAttemptId: KEY, explicitProject: PROJECT, launchProfile: { cwd: sandbox, title: "Successor fixture seat", role: "worker" } });
-      during = await confirmedBy(lastSpawnPrompt()).catch(error => ({ state: String(error) }));
+      const begun = registry.beginSpawnRequest({ engine: "claude", cwd: sandbox, clientAttemptId: KEY, explicitProject: PROJECT, launchProfile: { cwd: sandbox, title: "Successor fixture seat", role: "worker" } });
+      // The conversation this launch reserved is the one the key answers.
+      during = await confirmedBy(lastSpawnPrompt(), begun.kind === "created" ? begun.receipt.conversationId : "").catch(error => ({ state: String(error) }));
       settlement = { kind: "unknown", admitting: true };
       await admitted;
       return { status: 202, body: { ok: true, conversationId: SUCCESSOR_ID, launchId: "launch_successor" } };
@@ -765,7 +778,7 @@ describe("a pre-upgrade pending rotation", () => {
     const next = lastSpawnPrompt();
     expect(next).toContain(`- Earlier handoff\n${replaces}${replaces.endsWith(".") ? "" : "."}\n\nRead them before acting.\n\n${notes}`);
     expect(next).not.toContain(`"designation":"${KEY}"`);
-    expect(await confirmedBy(next)).toEqual({ state: "committed" });
+    expect(await confirmedBy(next, SECOND_SUCCESSOR_ID)).toEqual({ state: "committed" });
   });
 });
 

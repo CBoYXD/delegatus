@@ -3336,11 +3336,13 @@ export function createMcpToolService(
       // These keyed reads depend on current authority, even when the request key repeats.
       const keyedLiveRead = (typedTool === "recorded_check" && effectiveArgs.action === "read")
         || (typedTool === "voice_tools" && (effectiveArgs.action === "status" || effectiveArgs.action === "list"));
+      // One caller's current seat, never a saved answer (docs/design/seat-takeover-read.md).
+      const takeover = typedTool === "get_orchestrator" && effectiveArgs.takeover !== undefined;
       const liveHistory = Boolean(context.workspaceTranscript)
         && (typedTool === "get_conversation" || typedTool === "conversation_messages" || typedTool === "search_transcripts");
       const dismissalTarget = typedTool === "dismiss_attention" && isRecord(effectiveArgs.target) ? effectiveArgs.target : null;
       const bypassReceipt = liveHistory || RECEIPT_FREE_READ_TOOLS.has(typedTool) || (typedTool === "curate_rules" && effectiveArgs.action === "read")
-        || (typedTool === "get_orchestrator" && effectiveArgs.seatTextPath !== undefined)
+        || takeover || (typedTool === "get_orchestrator" && effectiveArgs.seatTextPath !== undefined)
         || (dismissalTarget?.kind === "unconfirmed-delivery" && dismissalTarget.operationId === undefined)
         || (typedTool === "relay_clones" && (effectiveArgs.action === "list" || effectiveArgs.action === "status"
           || effectiveArgs.action === "avatar" && typeof effectiveArgs.jobId === "string"))
@@ -3380,7 +3382,7 @@ export function createMcpToolService(
           && typeof result.operationId === "string" && result.operationId.startsWith("seatmsg_")) {
           result = { ...result, ...LINKED_SEAT_RECEIPT_SCOPE };
         }
-        if (BOARD_READ_TOOLS.has(typedTool)) result = responseAuthorityResult(typedTool, args, context.responseAuthority, result);
+        if (BOARD_READ_TOOLS.has(typedTool) || takeover) result = responseAuthorityResult(typedTool, args, context.responseAuthority, result);
         if (result.ok && result.replayed && context.refreshPrototypeFormReceipt) result = context.refreshPrototypeFormReceipt(result);
         // A hints receipt carries locations. Only the original request can
         // supply the draft bytes to render those locations, including on replay.
@@ -5921,6 +5923,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     project: z.string().min(1).describe("Project key, display name or repository name whose designated orchestrator to report on. Case and surrounding whitespace are ignored; lookup never waits for a completed catalog scan."),
     full: z.boolean().optional().describe("Compact by default: the seat without its mandate and role table, and counts for intentHistory and lineage. true returns every record whole."),
     designation: z.string().trim().min(1).max(128).optional().describe("The request key a rotation handoff names. The answer adds designation.state: committed, pending with recheckAfterSeconds and giveUpAt, late, abandoned with its reason, or unknown while the seat record cannot be read."),
+    takeover: z.literal(true).optional().describe("With designation and nothing else, for that designation's own successor: the whole takeover in one bounded answer once committed, and only designation.state with its timing before. It holds authority, limits and flags, every order in force, holds, standing instructions, open lanes, and the predecessor's recent turns verbatim. takeover.version marks such an answer; a section whose complete is false says what is left out and names the read that returns it."),
   }).passthrough(),
   create_orchestrator: z.object({
     clientRequestId: clientRequestIdSchema,

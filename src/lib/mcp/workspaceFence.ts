@@ -200,7 +200,9 @@ export function withWorkspaceMcpFence(
         assertBoardCaller();
         retainResponseAuthority(context ?? {}, assertBoardCaller);
       }
-      const historyRead = tool === "get_conversation" || tool === "conversation_messages" || tool === "search_transcripts";
+      // The takeover read pages the predecessor's transcript under the same checks.
+      const historyRead = tool === "get_conversation" || tool === "conversation_messages" || tool === "search_transcripts"
+        || tool === "get_orchestrator" && input.takeover !== undefined;
       const assertTranscriptReader = () => {
         if (historyRead && JSON.stringify(resolvePrincipal()) !== principalIdentity) denied("transcript-reader");
       };

@@ -182,6 +182,15 @@ export function pendingSendFailureNotices(): SendFailureNotice[] {
   return (collection(false)?.snapshotForController() ?? []).filter(row => row.state === "pending");
 }
 
+/** The open warnings of one sender, oldest key first, for a reader that must
+    not move the wake's own harvest cursor. `more` says a page was not enough. */
+export function openSendFailureNotices(sender: string, limit = 32): { notices: SendFailureNotice[]; more: boolean } {
+  const store = collection(false);
+  if (!store) return { notices: [], more: false };
+  const keys = store.jsonTextKeysByRecipient("senderConversationId", sender, "", limit + 1);
+  return { notices: keys.slice(0, limit).flatMap(key => store.get(key) ?? []), more: keys.length > limit };
+}
+
 /** Stable actionable items are harvested by the seat's existing wake ledger. */
 export function sendFailureSignals(sender: string | null | undefined): Array<{ id: string; label: string; actionable: true }> {
   if (!sender) return [];

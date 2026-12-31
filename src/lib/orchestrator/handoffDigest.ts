@@ -109,6 +109,11 @@ export function normalizeMarkers(value: string): string {
   return normalizeLineEndings(value).replace(/^#{1,6}[ \t]+/gm, "- ");
 }
 
+/** How a successor reads the answer to its own confirmation call
+    (docs/design/seat-takeover-read.md). It belongs to the pending designation:
+    it travels inline with it and is dropped with it from a later quotation. */
+export const TAKEOVER_READ_NOTE = "Committed, it is your takeover read: incomplete sections name their reads. No takeover.version, or refused: drop takeover, do the older reads.";
+
 /* What a rotation told its own successor about a designation still pending
    (#5490). `runOrchestratorRotation` writes the first form; the other two are
    the full and the short handoff opening it wrote before the text was a part of
@@ -116,7 +121,7 @@ export function normalizeMarkers(value: string): string {
 const PENDING_CALL = String.raw`get_orchestrator\(\{.*\}\)`;
 const PENDING_RECHECK = String.raw`every [\d.]+ s, [\d.]+ times at most; otherwise end your turn\.`;
 const PENDING_DESIGNATION = new RegExp(`^(?:${[
-  String.raw`Your designation is pending: \S+ keeps the seat until yours commits\. Change nothing until ${PENDING_CALL} answers designation\.state committed; on pending or unknown ask again ${PENDING_RECHECK} A later commit wakes you\.`,
+  String.raw`Your designation is pending: \S+ keeps the seat until yours commits\. Change nothing until ${PENDING_CALL} answers designation\.state committed; on pending or unknown ask again ${PENDING_RECHECK} A later commit wakes you\.(?: Committed, it is your takeover read: .*)?`,
   String.raw`This is pending; it keeps the seat until yours commits\. First call ${PENDING_CALL}: designation\.state committed means the seat is yours; on pending or unknown change nothing and ask again ${PENDING_RECHECK} A later commit wakes you\.`,
   String.raw`(You replace \S+ for .+), pending: it keeps the seat until yours commits\. Change nothing until ${PENDING_CALL} answers designation\.state committed; on pending or unknown ask again ${PENDING_RECHECK}`,
 ].join("|")})$`);

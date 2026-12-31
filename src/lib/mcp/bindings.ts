@@ -1,5 +1,8 @@
 import { relayBinding } from "@/lib/monitor/legatusRelay";
 import { readSeatText } from "@/lib/orchestrator/seatText";
+import { readablePredecessor, resolvedSeatConversation } from "@/lib/orchestrator/predecessor";
+import { openSendFailureNotices } from "@/lib/runtime/sendFailureNotice";
+import { seatTickInstructionLines } from "@/lib/monitor/seatTickInstructions";
 import { legatusMessageReceipt, legatusSeatOperationId, recoverLegatusMessage } from "@/lib/monitor/seatAgenda";
 import { unconfirmedMessagesForConversation } from "@/lib/monitor/seatRecoveryAlarmRead";
 import { currentLegatusSeat, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
@@ -76,7 +79,7 @@ import { isLinkedLegatusTarget, LEGATUS_REMOTE_SEAT_REFUSAL, LINKED_LEGATUS_REFU
 import { recoverSeatMessage, seatMessageRetryFence, resolveSeatMessageMachine, seatMessageMachineAddress, seatMessageReceipt, SeatMessageRefusal } from "@/lib/links/seatMessages";
 import { ROTATION_NOTE } from "@/app/api/orchestrator/seat/status/incumbent";
 import { autoRotationCompactionAnswer, autoRotationFailureAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
-import { readBridgeReportLog } from "@/lib/bridge/store";
+import { BRIDGE_REPORT_PAGE_MAX, pageBridgeReports, readBridgeReportLog } from "@/lib/bridge/store";
 import { archiveConversationPaths } from "@/lib/board/archivePlacement";
 import { readDeliveryProgress, type DeliveryProgressRecord } from "@/lib/runtime/deliveryProgress";
 import { assignmentClosure, type ClosureEvidence } from "@/lib/boardMaintenance/closure";
@@ -235,7 +238,7 @@ import { checkoutDeploymentByIdempotencyKey, closeDeploymentWork } from "@/lib/s
 import { statePath } from "@/lib/configDir";
 import { readStateCollectionRevisions } from "@/lib/state/sqliteStateStore";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
-import { activeOrchestratorSeats, canonicalOrchestratorProject, designationStanding, orchestratorRevocations, orchestratorSeatFor, orchestratorSeatIdentityForConversation, orchestratorSeatSlotFor, readOrchestratorSeatFileOrNull, revokedOrchestratorSeatConversationsOrUnknown, rotationRecordOrUnknown, type OrchestratorSeat } from "@/lib/orchestrator/seats";
+import { activeOrchestratorSeats, canonicalOrchestratorProject, designationStanding, orchestratorRevocations, orchestratorSeatFor, orchestratorSeatIdentityForConversation, orchestratorSeatProjectForKey, orchestratorSeatSlotFor, readOrchestratorSeatFileOrNull, revokedOrchestratorSeatConversationsOrUnknown, rotationRecordOrUnknown, type OrchestratorSeat } from "@/lib/orchestrator/seats";
 import { formerSeatHandoff, recordedReplacementOf, registryIdentities, revokedSeatPipelineRefusal, seatWriteRefusal, SeatRevocationStoreUnavailableError, type ConversationIdentities, type RevokedSeat } from "@/lib/orchestrator/seatAuthority";
 import { isCurrentOperatorSeat, productionManagerAuthoritySources } from "@/lib/orchestrator/managerAuthoritySources";
 import { cloneFileCallBudgetMs } from "@/lib/externalRelay/cloneToolBudget";
@@ -253,7 +256,7 @@ import { latestOperationalPipelineAttempt, latestOperationalStageAttempt } from 
 import { requestPipelineTick } from "@/lib/pipelines/controllerSignal";
 import { queuedPipelineCreationMessage, queuedPipelineCreationStatus } from "@/lib/pipelines/creationQueue";
 import type { TaskPipelineReadModel } from "@/lib/pipelines/taskBinding";
-import { PIPELINE_LIST_DEFAULT_LIMIT, pipelineCompactRow, pipelineListRow } from "@/lib/pipelines/listProjection";
+import { clampChars, clampLine, PIPELINE_LIST_DEFAULT_LIMIT, pipelineCompactRow, pipelineListRow, pipelineStatusRow } from "@/lib/pipelines/listProjection";
 import { graphDigest, stageDigests } from "@/lib/pipelines/stageDigest";
 import { loadPipelinesForList, pipelineSelectionSource, pipelineDeliveryLookup, pipelineRevision } from "@/lib/pipelines/store";
 import { withMergeHoldDetail, type CreatePipelineRequest, type PatchPipelineRequest, type Pipeline, type PipelineAction, type PipelineCloseReport, type PipelineMergeState } from "@/lib/pipelines/types";
@@ -324,7 +327,7 @@ import { loadTasks, loadTasksForList, taskSelectionSource, mutateTaskAppendAsync
 import { readMutationTask } from "@/lib/tasks/mutationView";
 import { OperationLease, awaitLeasedOperation, currentOperationLease } from "@/lib/operationLease";
 import { refreshCurationKnownValuesAsync } from "@/lib/memory/privacy";
-import { withViewerOperation } from "@/lib/viewerLoopMonitor";
+import { withViewerOperation, type ViewerOperation } from "@/lib/viewerLoopMonitor";
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { TASK_PRIORITIES, taskPriority, type BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
@@ -380,6 +383,7 @@ import {
   stageReportAcknowledgement,
   type AccountLimitsInput,
 } from "./compactAnswers";
+import { assembleSeatTakeover, historyRead, ordinaryTakeoverReads, SEAT_TAKEOVER_CAP_BYTES, TAKEOVER_TURN_CHARS, type TakeoverLane, type TakeoverRecord, type TakeoverSources } from "./seatTakeover";
 import { changedFieldNames, fieldValues, compactTask, firstLine, fullAnswer, answerHint, listPage, listPageAsync, recordRevision, sinceTime, stringSet, taskAcknowledgement } from "./listAnswers";
 import { deferredTaskPage, indexedTaskPage, taskListLinks, withTaskReferenceBudget } from "./taskListPage";
 
@@ -4282,6 +4286,8 @@ async function conversationMessages(
   args: McpToolArgs,
   dependencies: Pick<ViewerMcpDomainDependencies, "pinnedTranscript" | "selectedContext">,
   context: McpToolCallContext = {},
+  /** In-process only: the takeover read tells a proven operator row from one nobody attributed. */
+  { nameOperator = false }: { nameOperator?: boolean } = {},
 ): Promise<McpToolPayload> {
   throwIfCallEnded(context);
   const selectedDependencies = dependencies.selectedContext ?? productionSelectedContextDependencies;
@@ -4380,7 +4386,7 @@ async function conversationMessages(
     const authored = projectText ? { records: projectedRecords, scannedBytes: 0 }
       : withRecordAuthors(conversationId, transcriptPath, page.records, {
       descriptor: pinned.descriptor, size: pinned.stat.size, engine, redactText: context.redactText,
-    });
+    }, nameOperator);
     const scanned = authored.scannedBytes > 0
       ? { ...page.scanned, bytes: page.scanned.bytes + authored.scannedBytes }
       : page.scanned;
@@ -4403,7 +4409,8 @@ function withRecordAuthors<T extends { seq: number; role: string; ts: string | n
   transcriptPath: string,
   records: T[],
   source: { descriptor: number; size: number; engine: "claude" | "codex" | "copilot" | "antigravity"; redactText?: (text: string) => string },
-): { records: Array<T & { author?: RecordAuthor | AgentRecordAuthor }>; scannedBytes: number } {
+  nameOperator = false,
+): { records: Array<T & { author?: RecordAuthor | AgentRecordAuthor | { kind: "operator" } }>; scannedBytes: number } {
   if (!records.some((record) => record.role === "user")) return { records, scannedBytes: 0 };
   const needsOccurrenceContext = hasConversationMessageAuthors(conversationId)
     || deliveredMessageOccurrences(transcriptPath).length > 0;
@@ -4413,7 +4420,9 @@ function withRecordAuthors<T extends { seq: number; role: string; ts: string | n
   const context = authorContext.records;
   const authorRecords = context ?? records;
   const claudeOrigins = source.engine === "claude" ? claudeMessageProvenance(transcriptPath) : undefined;
-  const agentAuthors = agentRecordAuthors(transcriptPath, source.engine, authorRecords, context, claudeOrigins);
+  const operatorSeqs = new Set<number>();
+  const agentAuthors = agentRecordAuthors(transcriptPath, source.engine, authorRecords, context, claudeOrigins,
+    nameOperator ? index => operatorSeqs.add(authorRecords[index]!.seq) : undefined);
   const partAuthors = claudeOrigins ? agentRecordPartAuthors(transcriptPath, records, claudeOrigins,
     value => hardenedRedact(source.redactText ? source.redactText(value) : value)) : new Map();
   const contextPartAuthors = claudeOrigins ? agentRecordPartAuthors(transcriptPath, authorRecords, claudeOrigins) : new Map();
@@ -4427,12 +4436,13 @@ function withRecordAuthors<T extends { seq: number; role: string; ts: string | n
   }
   const agentBySeq = new Map<number, AgentRecordAuthor>();
   for (const [index, author] of agentAuthors) agentBySeq.set(authorRecords[index]!.seq, author);
-  const authors = new Map<number, RecordAuthor | AgentRecordAuthor>();
+  const authors = new Map<number, RecordAuthor | AgentRecordAuthor | { kind: "operator" }>();
   records.forEach((record, index) => {
     const human = humanBySeq.get(record.seq);
     const agent = agentBySeq.get(record.seq);
     if (human) authors.set(index, human);
     else if (agent) authors.set(index, agent);
+    else if (operatorSeqs.has(record.seq)) authors.set(index, { kind: "operator" });
   });
   return {
     records: records.map((record, index) => partAuthors.has(index)
@@ -5822,6 +5832,201 @@ async function getOrchestrator(args: McpToolArgs, dependencies: ViewerMcpDomainD
   });
 }
 
+const TAKEOVER_ARGUMENTS = new Set(["project", "designation", "takeover", "clientRequestId"]);
+const TAKEOVER_PAGES = 5;
+
+/**
+ * get_orchestrator takeover:true (docs/design/seat-takeover-read.md): what a
+ * freshly committed successor needs to take over, in one bounded answer. Only
+ * the live MCP binding reaches it; `viewerReadTools`, voice and the observer
+ * keep the ordinary answer.
+ *
+ * The caller is checked before the first protected source is opened, after
+ * every wait, and by the transport once more before the answer leaves. Orders,
+ * settings and authority are read last, with no wait after them, so an order
+ * recorded while the history was read is in the answer.
+ */
+async function seatTakeover(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies, context: McpToolCallContext = {}): Promise<McpToolPayload> {
+  const project = required(args, "project");
+  const key = text(args.designation);
+  const extra = Object.keys(args).filter(field => !TAKEOVER_ARGUMENTS.has(field) && args[field] !== undefined);
+  if (args.takeover !== true || !key || extra.length) {
+    throw new McpToolRefusal(extra.length ? `takeover reads nothing but this seat's own takeover; leave out ${extra.join(", ")}`
+      : "takeover must be the boolean true and needs the designation key your handoff names", { code: "seat_takeover_invalid", retryable: false });
+  }
+  const refused = () => new McpToolRefusal("The takeover read answers only the committed successor of this designation, calling for its own project.",
+    { code: "seat_takeover_refused", status: 403, retryable: false });
+  const directCaller = (): string => {
+    assertWorkspaceMcpCall(project);
+    context.assertCaller?.();
+    const caller = runWithMcpCallerResolution(() => attributionOf(dependencies));
+    if ((caller.kind !== "agent" && caller.kind !== "manager") || !caller.conversationId || caller.via) throw refused();
+    return caller.conversationId;
+  };
+  const caller = directCaller();
+  const board = captureBoardRead({ project }, dependencies, { ...context, resolvedBoardProject: project });
+  board.assert();
+  const keyProject = orchestratorSeatProjectForKey(key);
+  if (keyProject && canonicalOrchestratorProject(keyProject) !== project) throw refused();
+  const pending = orchestratorSeatSlotFor(project).pending;
+  const launch = pending?.intent.clientRequestId === key ? agentRegistry().spawnReceiptForClientAttempt(key) : null;
+  const standing = designationStanding(project, key, Date.now(), launch?.createdAt);
+  if (standing.state !== "committed") {
+    const successor = pending?.intent.clientRequestId === key ? pending.conversationId ?? launch?.conversationId : null;
+    if (successor && successor !== caller) throw refused();
+    // The state and its timing. Why a designation ended is the seat record's own text.
+    return { designation: { state: standing.state, ...("recheckAfterSeconds" in standing ? { recheckAfterSeconds: standing.recheckAfterSeconds } : {}),
+      ...("giveUpAt" in standing ? { giveUpAt: standing.giveUpAt } : {}) } };
+  }
+
+  const authorize = () => {
+    const seat = orchestratorSeatSlotFor(project).active;
+    if (directCaller() !== caller || seat?.conversationId !== caller || seat.intent.clientRequestId !== key) throw refused();
+    return seat;
+  };
+  const epoch = authorize().seatEpoch;
+  const check = () => {
+    throwIfCallEnded(context);
+    board.assert();
+    const seat = authorize();
+    if (seat.seatEpoch !== epoch) throw refused();
+    return seat;
+  };
+  retainResponseAuthority(context, () => { board.assert(); if (authorize().seatEpoch !== epoch) throw refused(); });
+  /** A source that cannot be read is null: the answer says so and names its ordinary read. */
+  const source = async <T>(label: Extract<ViewerOperation, `mcp.takeover.${string}`>, read: () => T | Promise<T>): Promise<T | null> => {
+    let value: T | null = null;
+    try { value = await withViewerOperation(label, async () => await read()); } catch { /* the check below still ends a cancelled or unauthorized call */ }
+    check();
+    return value;
+  };
+  const known = <T>(read: () => T): T | null => { try { return read(); } catch { return null; } };
+
+  const incumbent = check().predecessorConversationId;
+  const readable = incumbent ? await source("mcp.takeover.predecessor", () => {
+    const found = readablePredecessor(project, incumbent);
+    // Opened and silent is an answer; a transcript that cannot be opened is a gap.
+    return { found, empty: !found && resolvedSeatConversation(incumbent) !== null };
+  }) : null;
+  const history = readable?.found ? await source("mcp.takeover.history", async () => {
+    const page = await conversationMessages({ ...historyRead(readable.found!.conversationId).args, maxChars: TAKEOVER_TURN_CHARS, includeMetadata: true }, dependencies, context, { nameOperator: true });
+    return { records: page.records as TakeoverRecord[], hasMore: page.hasMore === true, lastRecordAt: page.lastRecordAt as string | null };
+  }) : null;
+  const stops = await source("mcp.takeover.stops", () => heldTasks(project, dependencies, context));
+  const lanes = await source("mcp.takeover.lanes", () => openLanes(project, dependencies));
+
+  // No wait from here to the answer.
+  const seat = check();
+  const now = Date.now();
+  const settings = known(() => (dependencies.readTickSettings ?? readSeatTickSettings)(project));
+  const effective = settings && effectiveSeatTickSettings(settings, now, SEAT_TICK_WAKE_INTERVAL_MS);
+  const tickState = known(() => (dependencies.peekTickState ?? peekSeatTickState)(project));
+  const running = known(() => projectWorkerCounts({ pipelines: () => lanes?.working ?? [] }, { resolveSeatDirectories: false }).byProject.get(project) ?? 0);
+  const { value: limit, source: limitSource } = effectiveWorkerLimit(project);
+  // An episode replaces the mandate's asking rules, so its text travels with the instructions.
+  const autonomy = settings && autonomyActive(settings.autonomy, now) ? settings.autonomy! : null;
+  const instructionLines = effective && [...seatTickInstructionLines(effective), ...(autonomy ? [{ text: autonomyMandate(autonomy, now).join("\n").trim(), at: autonomy.startedAt,
+    author: { kind: "gateway" as const, conversationId: null, project: null, seatEpoch: null } }] : [])];
+  const turbo = settings && turboToolAnswer(settings, now, false);
+  const release = settings && known(() => releaseAnswer(project, settings, now));
+  const machines = linkedContext().links.filter(link => link.projects.has(project)).map(link => seatMessageMachineAddress(link));
+  const orders = seatOrders(project);
+  const lastReport = known(() => ({ row: incumbent ? pageBridgeReports({ inProject: named => canonicalProject(named) === project, limit: BRIDGE_REPORT_PAGE_MAX })
+    .reports.find(report => report.origin?.conversationId === incumbent) : undefined }));
+  const sends = incumbent ? known(() => openSendFailureNotices(incumbent)) : { notices: [], more: false };
+  const answer = assembleSeatTakeover(redactPayload<TakeoverSources>({
+    project, asOf: new Date(now).toISOString(),
+    head: {
+      authority: { conversationId: caller, seatEpoch: seat.seatEpoch, designatedAt: seat.designatedAt, activatedAt: seat.activatedAt,
+        predecessorConversationId: incumbent, promptVersion: seat.promptVersion, defaultPromptVersion: ORCHESTRATOR_PROMPT_VERSION },
+      workers: { limit, source: limitSource, running, ...(lanes?.complete ? {} : { runningIsLowerBound: true }) },
+      flags: { mergeOnReview: mergeOnReviewEnabled(project), bridgeReports: bridgeReportsEnabled(project), ...reportFields(project, dependencies),
+        release: release ? { enabled: release.enabled, askBeforePublish: release.effectiveAskBeforePublish, live: release.status.live, request: release.status.request, hold: release.status.hold, blocked: release.status.blocked } : "unreadable" },
+      tick: settings && effective ? { enabled: effective.enabled, wakeIntervalMinutes: Math.round(effective.wakeIntervalMs / 60_000), until: effective.until,
+        autonomyUntil: autonomy ? autonomy.until ?? "until turned off" : null, ...(turbo?.active ? { turbo } : {}), autoRotate: settings.autoRotate?.enabled ?? false,
+        revision: recordRevision(settings).slice(0, 12), updatedAt: settings.updatedAt } : "unreadable",
+      ...(machines.length ? { linkedMachines: machines } : {}),
+    },
+    orders, stops,
+    instructions: settings && effective ? { lines: instructionLines!, note: effective.monitorPrompt, revision: recordRevision(settings).slice(0, 12), updatedAt: settings.updatedAt } : null,
+    lanes: lanes && { rows: lanes.rows, total: lanes.total, hidden: lanes.hidden, byState: lanes.byState },
+    commitments: {
+      reportsOwed: tickState && settings ? [...(tickState.reportsOwed ?? []).map(({ key: owed, label }) => ({ key: owed, label })),
+        ...pendingAutonomyReports(settings, now).map(episode => ({ key: autonomyReportKey(episode), label: "the report of an ended autonomy episode" })),
+        ...(tickState.reportsOwedDropped ? [{ key: null, label: `${tickState.reportsOwedDropped} older owed outcomes were dropped from the record` }] : [])] : null,
+      lastReport: !lastReport ? "unreadable" : lastReport.row ? { seq: lastReport.row.seq, at: lastReport.row.at, class: lastReport.row.class,
+        ...(lastReport.row.complete ? { summary: lastReport.row.complete.summary, sections: lastReport.row.complete.sections } : { body: lastReport.row.body }) } : null,
+      uncertainSends: sends && { complete: !sends.more, items: sends.notices.map(row => ({ operationId: row.operationId, to: row.targetConversationId, at: row.createdAt, resend: row.resend, reason: row.reason })) },
+    },
+    predecessor: !incumbent ? null : readable && !readable.found ? { conversationId: incumbent, readable: false, empty: readable.empty }
+      : { conversationId: readable?.found?.conversationId ?? incumbent, replaced: incumbent, readable: true, history },
+  }));
+  if (!answer) {
+    throw new McpToolRefusal(`This takeover does not fit one answer: the orders and holds alone pass ${SEAT_TAKEOVER_CAP_BYTES} bytes. Nothing was left out silently; take over with the ordinary reads in details.reads.`,
+      { code: "seat_takeover_over_budget", retryable: false, designation: { state: "committed" }, reads: ordinaryTakeoverReads(project, readable?.found?.conversationId ?? null) });
+  }
+  return answer;
+}
+
+/** The holds of the project's open tasks and steps, page by page through the
+    reader list_tasks uses. */
+async function heldTasks(project: string, dependencies: ViewerMcpDomainDependencies, context: McpToolCallContext) {
+  const source = dependencies.taskSelectionSource?.();
+  if (!source) throw new Error("no task source");
+  const deadline = performance.now() + Math.max(0, Math.min(4000, (context.deadlineAt ?? Infinity) - Date.now() - 1500));
+  const scope = { project, statuses: [], placement: "", openOnly: true, updatedSince: "", ids: [], query: "", priorities: [] };
+  const items: Record<string, unknown>[] = [];
+  let cursor: unknown;
+  for (let page = 0; page < TAKEOVER_PAGES; page++) {
+    const answer = await indexedTaskPage(source, scope, cursor, 200, task => {
+      const row = (hold: NonNullable<typeof task.hold>, step?: string) => ({ task: task.id, title: clampLine(task.text, 80), ...(step ? { step } : {}),
+        kind: hold.kind, note: hold.note, since: hold.since, by: hold.by, ...(hold.ref ? { ref: hold.ref } : {}), ...(hold.until ? { until: hold.until } : {}) });
+      return [...(task.hold ? [row(task.hold)] : []), ...(task.steps ?? []).flatMap(step => step.hold && step.state === "open" ? [row(step.hold, step.id)] : [])];
+    }, { checkpoint: () => throwIfCallEnded(context), deadline, signal: context.signal });
+    items.push(...answer.rows.flat());
+    if (!answer.hasMore) return { items, complete: !("partial" in answer && answer.partial) };
+    if (!answer.nextCursor) break;
+    cursor = answer.nextCursor;
+  }
+  return { items, complete: false };
+}
+
+/** The project's open lanes from the index list_pipelines pages, projected to
+    what a successor acts on. No stage is built. */
+function openLanes(project: string, dependencies: ViewerMcpDomainDependencies) {
+  const source = dependencies.pipelineSelectionSource?.(true);
+  if (!source) throw new Error("no lane source");
+  const selection = boardSelection(source.filename, "pipelines");
+  const scope = { project, states: ["open"], includeClosed: false, ids: [], query: "", updatedSince: "" };
+  const working: Pick<Pipeline, "project" | "state" | "closedAt" | "hiddenAt" | "dismissedAt">[] = [];
+  const rows: TakeoverLane[] = [];
+  let total = 0, cursor: string | null = null;
+  for (let page = 0; page < TAKEOVER_PAGES; page++) {
+    const answer: ReturnType<typeof selection.page<Pipeline, TakeoverLane>> = selection.page(source, scope, cursor, 200, lane => {
+      const status = pipelineStatusRow(lane);
+      const checks = pipelineCheckFields(lane), { merge } = compactMergeFields(lane), publication = checks.publicationCheck;
+      working.push({ project: lane.project, state: lane.state, closedAt: lane.closedAt, hiddenAt: lane.hiddenAt, dismissedAt: lane.dismissedAt });
+      const unsettled = [...(checks.remoteCheck ? [`git ${checks.remoteCheck.action}: ${checks.remoteCheck.state}`] : []),
+        ...(checks.publicationAdmission?.state === "pending" ? ["publication admission: pending"] : []),
+        ...(publication && (!publication.result || "uncertain" in publication.result) ? [`publication: ${publication.result ? "uncertain" : publication.state}`] : []),
+        ...(checks.gitCheck ? ["accepted head: pending"] : [])];
+      return { id: lane.id, title: status.task, state: lane.state, cursor: status.cursor, ...compactPullRequest(lane),
+        ...(lane.mergeHeldBy || merge ? { hold: [lane.mergeHeldBy ? `merge held by ${lane.mergeHeldBy}` : "", merge ? `merge ${merge.state}${merge.reason ? `: ${clampChars(merge.reason, 160)}` : ""}` : ""].filter(Boolean).join("; ") } : {}),
+        ...(status.review ? { review: `${status.review.stageId}: ${status.review.lastVerdict}, ${status.review.findings} findings` } : {}),
+        ...(lane.pausedState ? { pausedFrom: lane.pausedState } : {}), ...(lane.unconfirmedHosts?.length ? { unconfirmedHosts: lane.unconfirmedHosts.length } : {}),
+        ...(unsettled.length ? { unsettled } : {}), ...(lane.state === "running" && !lane.stateDetail ? {} : { detail: status.stateDetail }) };
+    });
+    rows.push(...answer.rows);
+    total = Math.max(answer.total, rows.length);
+    cursor = answer.nextCursor;
+    if (!answer.hasMore || !cursor) break;
+  }
+  const visible = selection.page(source, { ...scope, includeClosed: true }, null, 0, () => null).total;
+  const byState: Record<string, number> = {};
+  for (const lane of rows) byState[lane.state] = (byState[lane.state] ?? 0) + 1;
+  return { rows, total, hidden: Math.max(0, visible - total), byState, working, complete: rows.length === total };
+}
+
 /** Runtime changes use live, validated designations, including before receipt replay. */
 function projectRuntimeAuthority(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies): string {
   const caller = authorityOf(dependencies);
@@ -6141,7 +6346,7 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
       decisionCount: settings.autonomy?.decisions.length ?? 0, pendingReports: pendingAutonomyReports(settings, now).map(autonomyReportKey),
       ...(verbose ? { mandate: autonomyMandate(settings.autonomy, now).join("\n").trim(), episode: effective.autonomy, history: settings.autonomyHistory ?? [] } : {}) } : { active: false },
     ...(settings.turbo || settings.turboHistory?.length || verbose ? { turbo: turboToolAnswer(settings, now, verbose) } : {}),
-    release: { ...RELEASE_DEFAULTS, ...settings.release, effectiveAskBeforePublish: (settings.release?.askBeforePublish ?? true) && !autonomyActive(settings.autonomy, now), status: releaseStatus(project) },
+    release: releaseAnswer(project, settings, now),
     autoRotate: { enabled: settings.autoRotate?.enabled ?? false, thresholdPercent: settings.autoRotate?.thresholdPercent ?? 50,
       // The age limit acts only while auto-rotation is on; a compact read of an off switch stays small.
       ...(settings.autoRotate?.enabled || verbose ? { maxAgeHours: autoRotateMaxAgeHours(settings.autoRotate) } : {}),
@@ -6172,6 +6377,10 @@ async function readSeatCuration(project: string, initial: SeatTickSettings,
   const panel = await readCurationPanel(project, initial, readSettings, { budget, wakeIntervalMs: SEAT_TICK_WAKE_INTERVAL_MS, signal: context.signal });
   throwIfCallEnded(context);
   return panel;
+}
+
+function releaseAnswer(project: string, settings: SeatTickSettings, now: number) {
+  return { ...RELEASE_DEFAULTS, ...settings.release, effectiveAskBeforePublish: (settings.release?.askBeforePublish ?? true) && !autonomyActive(settings.autonomy, now), status: releaseStatus(project) };
 }
 
 /** Turbo for the seat: whether it is on, the credit approval and the switch progress. */
@@ -10989,6 +11198,7 @@ export function viewerMcpBindings(
     bridge_report: (args, context) => bridgeReport(args, domainDependencies, viewerControlForCall(controlDependencies, context)),
     bridge_directive: orchestratorProjectBinding(domainDependencies, (args, context) => bridgeDirective(args, viewerControlForCall(controlDependencies, context), domainDependencies), true),
     get_orchestrator: orchestratorProjectBinding(domainDependencies, async (args, context) => {
+      if (args.takeover !== undefined) return seatTakeover(args, domainDependencies, context);
       if (args.seatTextPath !== undefined) {
         const project = required(args, "project");
         const refused = () => new McpToolRefusal("Seat text is unavailable for this caller, project, path or offset.",

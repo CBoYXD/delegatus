@@ -74,6 +74,8 @@ export function agentRecordAuthors(
   records: ReadonlyArray<AuthorEvidenceRecord>,
   context: ReadonlyArray<AuthorEvidenceRecord> | null = null,
   claudeOrigins?: ReturnType<typeof claudeMessageProvenance>,
+  /** Told each row whose own delivery evidence names the operator. */
+  operatorRow?: (index: number) => void,
 ): Map<number, AgentRecordAuthor> {
   const authors = new Map<number, AgentRecordAuthor>();
   const ledger = engine === "claude" ? claudeOrigins ?? claudeMessageProvenance(transcriptPath) : {};
@@ -98,18 +100,20 @@ export function agentRecordAuthors(
     if (record.role !== "user") return;
     const { origin } = recordEvidence(record, engine, NO_OCCURRENCE_DIGESTS);
     const provenance = record.sourceId ? ledger[record.sourceId] ?? null : null;
-    if (provenance?.parts || provenance?.origin === "operator") return;
+    if (provenance?.parts) return;
+    if (provenance?.origin === "operator") { operatorRow?.(index); return; }
     if (provenance?.origin === "agent") {
       authors.set(index, authorFromProvenance(provenance));
       return;
     }
     const occurrence = fallback.get(record.seq);
-    if (occurrence?.origin === "operator") return;
+    if (occurrence?.origin === "operator") { operatorRow?.(index); return; }
     if (occurrence?.origin === "agent") {
       authors.set(index, authorFromProvenance(occurrence));
       return;
     }
     if (origin?.kind === "agent") authors.set(index, authorFromOrigin(origin));
+    else if (origin?.kind === "operator") operatorRow?.(index);
   });
   return authors;
 }

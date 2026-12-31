@@ -62,6 +62,93 @@ no client-supplied predecessor id, path, scope override or arbitrary query.
   the operator sees (`src/lib/mcp/bindings.ts:7827–7841`). Neither proves a
   designation or transfers the predecessor's obligations.
 
+## As built
+
+The answer is assembled in `src/lib/mcp/seatTakeover.ts` from sources that
+`seatTakeover` in `src/lib/mcp/bindings.ts` reads. The tests are in
+`src/lib/mcp/seatTakeover.test.ts`.
+
+**Shape.** `designation.state`, `project`, `takeover` (`version: 1`,
+`coverage: complete | partial`, `incomplete`: the section names, `asOf`),
+`authority`, `workers`, `flags`, `tick`, and six `sections`: `orders`, `stops`,
+`instructions`, `lanes`, `commitments` and `handoff`. Every section has
+`complete`. One that is not complete says what it left out and carries `reads`,
+the calls that return it. A designation that is not committed answers with
+`designation` alone.
+
+**Refusals.** `seat_takeover_invalid` (a wrong or extra argument),
+`seat_takeover_refused` (not the successor of this designation),
+`orchestrator_seat_revoked` and the other board refusals, and
+`seat_takeover_over_budget`, whose `details.reads` are the five older reads.
+
+**What comes first.** The head, every order and every hold are never dropped: if
+they pass the cap the answer is a refusal. The rest goes in whole, in this
+order: the predecessor's last report, its instruction lines, a standing note up
+to 4 KiB, the lanes (those waiting on the seat first), the words of people and
+of unproven authors, a longer note, and then up to the 24 KiB target the
+predecessor's own statements and other agents' messages. A statement or message
+class that cannot be completed is not half shown, because its read repeats
+whatever was: the newest statements up to 4 KiB are the exception.
+
+**Turns.** They stand oldest first under the author their delivery proves
+(`operator`, `member`, `seat`, `agent:<role>`), and `unproven` when nothing
+proves one. A left-out turn leaves a stub with its time, author and length.
+Neighbouring stubs of agents and of the seat are merged; a person's never is. A
+turn longer than the 16,000 characters the ordinary reader returns is only ever
+a stub, because no read returns it whole.
+
+**No notification is treated as a duplicate.** A seat tick wake can carry a
+child's outcome or a message from Legatus that is acknowledged on delivery and
+not offered again, and nothing cheap proves which wakes do. So a wake that does
+not fit is a left-out turn like any other, and its read is named. Proving
+coverage per wake is deferred.
+
+**Consistency.** The history, holds and lanes are read first, with an authority
+check after each wait. Orders, settings and authority are read last with no wait
+after them, so an order given during the read is in the answer. The transport
+runs the same check once more before the answer leaves.
+
+**Handoff.** The confirmation call of a rotation carries `takeover: true`, so one
+call waits for the designation and then takes over. The sentence that explains
+it is part of the pending designation: it always travels inline and is dropped
+when a later rotation quotes the handoff. The predecessor read stays beside it
+for an incomplete `handoff` section. That read no longer carries a request key,
+which it never needed: a default mandate leaves a handoff little room to grow,
+and the key's bytes pay for most of the sentence.
+
+**Not in the answer.** Live and stalled agents (`agent_activity`), rows waiting
+on the seat and open forms (`dismiss_attention` without a target): the answer
+names both reads in `takeover.notHere`. Also the seat's own health and rotation
+advice, the state of linked seats, role memory curation, board maintenance and
+why a tick is muted (`get_orchestrator`, `seat_tick_settings`), and tasks that
+have no hold (`list_tasks`, the board maintenance report).
+
+## Measured
+
+One synthetic board: 24 open lanes with stage history, 14 orders, 30 open tasks
+of which 6 are held, a 2.4 KB note, 60 conversations of which 12 are live, and
+40 turns, of which three user-role rows (a wake, a worker's message and one of
+the operator's) pass the old reader's 4,000 characters. Serialized answers in bytes:
+
+| Read | Old | New |
+| --- | --- | --- |
+| `get_orchestrator` | 2,654 | 30,232 (takeover) |
+| `conversation_messages` | 52,307 | 32,651 user role + 22,728 seat statements, as fallbacks |
+| `seat_tick_settings` | 13,159 | 0 |
+| `list_pipelines` | 21,897 | 0 |
+| `agent_activity` | 14,982 | 3,516 (live only) |
+| Total | 104,999 | 89,127 |
+
+The takeover answer alone is a third of the four reads it stands for. With both
+history fallbacks and the live agents the saving is 15 percent, about 4,000
+tokens at four bytes a token. **On this fixture the size targets below are
+not met**: the total is about 22,000 tokens, not 16,000. A 40-turn history is
+half of the old cost, it does not fit any answer of this size, and the reads
+that fill the gap return it nearly whole. The fallback rate here is one section
+of six, on one board; real rates are for the trial to show. The answer is
+30 KB, over the 24 KiB target and under the cap, because the operator's words
+may use the space between the two.
+
 ## Where to branch
 
 | Place | What is there |
@@ -77,11 +164,14 @@ no client-supplied predecessor id, path, scope override or arbitrary query.
 | `src/lib/mcp/bindings.ts:5659–5673` | the start of `getOrchestrator` |
 | `src/lib/mcp/bindings.ts:10991–11012` | the live `get_orchestrator` binding, with the seat-text branch |
 
+The line numbers in this file are those of `74381592`, before the change.
+
 Rules for the branch:
 
 - Keep the project resolver.
 - Reject a call in this mode that also carries `full`, seat-text or offset
-  fields, or any unknown or forged field. Reject a `takeover` that is not the
+  fields, or any unknown or forged field. The check is in the binding: the
+  schema passes unknown fields through. Reject a `takeover` that is not the
   boolean `true`, string truthiness included.
 - An unsupported server's normal answer must never count as a successful
   takeover. The answer carries an explicit version and coverage indicator, and
@@ -101,7 +191,7 @@ this mode must check that itself.
 
 ## Sequence
 
-The current handoff header prescribes a predecessor read of 40 messages with
+The handoff header before this change prescribes a predecessor read of 40 messages with
 `user` and `assistant` roles, newest first, with cursor continuation under a
 fresh key. The ordinary and the shortened handoff both demand it
 (`src/lib/orchestrator/seatCommand.ts:1896–1898`, `1922–1951`, `2225–2251`).
@@ -120,14 +210,15 @@ fresh key. The ordinary and the shortened handoff both demand it
 
 | State | Required reply and action |
 | --- | --- |
-| Pending, unknown, late or abandoned | The designation state and its bounded recheck timing, where the state has one. No protected payload. Change nothing until the designation is committed to this caller. A timeout cannot imply success. |
+| Pending, unknown, late or abandoned | The designation state and its bounded recheck timing, where the state has one. No protected payload and no reason: the older read with `designation` alone still gives it. Once the launch has reserved a conversation, a pending key answers that one only. Change nothing until the designation is committed to this caller. A timeout cannot imply success. |
 | Committed to the authenticated successor | The takeover answer, within the budget below. |
 | Incomplete, over budget, unreadable or stale | Explicit per-section coverage, omissions, source revision and the exact ordinary read that resolves each gap. A stop or an unread order blocks dependent work. No partial sentence is offered as a decision. If even the mandatory head cannot fit, a bounded refusal that requires the old path. |
 
 ## Budget
 
 Target 24 KiB for the total serialized answer, envelope included. Hard cap
-32 KiB. The 24 KiB may be rebalanced between sections within the cap.
+32 KiB. The 24 KiB may be rebalanced between sections within the cap. The
+reserves below were the plan; the order in "As built" decides what gets in.
 
 | Section | Reserve |
 | --- | --- |
@@ -183,8 +274,8 @@ self-contained.
 
 - Use the existing scalar selection and authorized paging of
   `src/lib/mcp/boardSelection.ts` and `src/lib/mcp/bindings.ts:7620–7659`,
-  projecting before stages are constructed. The current `statusOnly` pattern
-  computes stages and then discards them; avoid it here.
+  projecting before stages are constructed (`pipelineStatusRow`). The
+  `statusOnly` pattern computes stages and then discards them; avoid it here.
 - Include parked and hidden counts, failures, unresolved custody, freshness,
   missing sources, and form and report obligations.
 - Follow ordinary scoped pages with their original filters. Do not transfer a
@@ -202,6 +293,8 @@ A snapshot never grants write authority.
 - Check before access, after awaited work and before returning, including on
   reuse of a prior key.
 - Use the same board and transcript access checks as each underlying path.
+- The lineage walk past a predecessor without turns is the handoff's own
+  (`src/lib/orchestrator/predecessor.ts`) and reads the revocations only then.
 - Do not invoke the ordinary health path's registry-wide revocation filter
   (`src/lib/mcp/bindings.ts:5671`) or its synchronous transcript session read
   (`src/lib/mcp/bindings.ts:5738–5746`).

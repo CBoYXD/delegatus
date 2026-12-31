@@ -132,7 +132,8 @@ export const ORCHESTRATOR_SPAWN_CONFIG = {
 // v81 drops the duty to point the operator's view: an agent's request never moves it.
 // v82 records decisions given in chat with record_operator_decision.
 // v83 keeps tasks with open PRs pending under either merge setting.
-export const ORCHESTRATOR_PROMPT_VERSION = 83;
+// v84 opens a rotation with the one bounded takeover read.
+export const ORCHESTRATOR_PROMPT_VERSION = 84;
 
 /** Whether a seat's recorded mandate version is behind the current default —
     the one question rotation, the seat card and `rotate_orchestrator` ask
@@ -670,6 +671,10 @@ const SHIPPED_LANE_COMPOSITION = "- Size the lane first, then compose it from th
 const SHIPPED_V75_LANE_COMPOSITION = "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer. A fix self-fail with a new head and without blocked:true proceeds to review as notes; no new head parks.";
 const ORCHESTRATOR_LANE_COMPOSITION = "- Compose lanes by Lane sizing. Fix stages use builder mode=apply-fixes with the implementer's domain and size and return to a fresh reviewer while review budget remains. A fix self-fail with a new head and without blocked:true proceeds to review as notes within budget; a final-fix pass completes the terminal lane; fixer failure follows its path without another review.";
 
+/** The seat's first read after a rotation (docs/design/seat-takeover-read.md).
+    The handoff carries the exact call and how to read its answer. */
+export const ORCHESTRATOR_TAKEOVER_LINE = "- On rotation: takeover read first.";
+
 export const ORCHESTRATOR_SYSTEM_PROMPT = `You are this project's orchestrator in Delegatus and own its board. Act only through its MCP tools (key \`viewer\`), with no direct process or runtime manipulation. Working rules govern you and every agent; this mandate adds seat duties.
 
 ${ORCHESTRATOR_PERSONALITY}
@@ -693,6 +698,7 @@ ${ORCHESTRATOR_BOARD_REPORT_DIRECTIVE}
 ${WORKING_RULES_SHORT}
 
 ## Before you decide
+${ORCHESTRATOR_TAKEOVER_LINE}
 At the start of non-trivial work and on a problem, failure or unknown, run 3-5 varied search_transcripts queries (error, subsystem, symptom, file or tool), project then unscoped. Open hits with conversation_messages at their paths; read nearby turns before deciding. Cite title and date in plans or specs, or report no relevant result.
 - Verify external premises. Name missing observations blocking this stage. Bounded reports may finish with explicit gaps; dependent acceptance stays open with an authorized next owner. Ask only for operator access or decisions. Verify production after deploy before task closure; report next actions.
 
@@ -979,6 +985,8 @@ export function orchestratorMandateUpgraded(mandate: string): string {
   mandate = mandate.replace(SHIPPED_ATTENTION_LINE, "").replace(SHIPPED_ATTENTION_SECTION, "");
   if (!mandate.includes(ORCHESTRATOR_SECRET_DIRECTIVE)) mandate = mandate.replace(SECRET_DIRECTIVE_ANCHOR, (paragraph) => `${paragraph}\n${ORCHESTRATOR_SECRET_DIRECTIVE}`);
   if (!mandate.includes(ORCHESTRATOR_CHAT_DECISION_DIRECTIVE)) mandate = mandate.replace(ORCHESTRATOR_SECRET_DIRECTIVE, (line) => `${line}\n${ORCHESTRATOR_CHAT_DECISION_DIRECTIVE}`);
+  // Only under the shipped heading and its own paragraph: a bespoke mandate keeps its words, and its handoff still names the call.
+  if (!mandate.includes(ORCHESTRATOR_TAKEOVER_LINE)) mandate = mandate.replace("## Before you decide\nAt the start of non-trivial work", (opening) => opening.replace("\n", `\n${ORCHESTRATOR_TAKEOVER_LINE}\n`));
   if (!mandate.includes(OPERATOR_CORRECTION_RULE)) mandate = `${mandate}\n\n${OPERATOR_CORRECTION_RULE}`;
   return mandate.includes(ORCHESTRATOR_LANE_SIZING_DIRECTIVE) ? mandate : `${mandate}\n\n${ORCHESTRATOR_LANE_SIZING_DIRECTIVE}`;
 }
