@@ -229,6 +229,67 @@ function board() {
   return { files, tasks };
 }
 
+test("a phone column says cloud cards apart from local ones, on its tab and on the chip that points to it", () => {
+  const files = [working(1)];
+  const tasks = [task("a1", "assigned", [files[0]!.path]), task("a2", "assigned")];
+  const lane = {
+    id: "cloud-lane", task: "Build in the cloud", project: "fixture", state: "running", taskIds: ["a2"], createdAt: new Date(NOW * 1000).toISOString(),
+    cursor: { stageId: "build", state: "running", input: null, activatedBy: null },
+    stages: [{ id: "build", kind: "run", prompt: "", next: null, effectiveRole: {}, runtime: "codex-cloud" }],
+    runs: [{ stageId: "build", attempts: [{ n: 1, state: "running", activatedBy: null, conversationId: null, agentPath: null, launchId: null, sessionId: null, paneId: null, flowId: null,
+      effectiveRole: {}, output: null, verdict: null, error: null, completedAt: null, startedAt: new Date((NOW - 60) * 1000).toISOString(), definition: { runtime: "codex-cloud" },
+      cloud: { phase: "polling", taskId: "task_fixture" } }] }],
+  } as unknown as Pipeline;
+  const { host } = mount({ files, tasks, pipelines: [lane] });
+  const tab = q(host, '[data-phone-kanban-tab="assigned"]')!;
+  expect([q(tab, "[data-phone-tab-working]")!.textContent, q(tab, "[data-phone-tab-cloud]")!.textContent]).toEqual(["1", "1"]);
+  expect(tab.getAttribute("aria-label")).toBe(`In progress, ${en("mobile2.kanban.tasks", { count: 2 })}, 1 local, 1 cloud`);
+  /* The empty Inbox points to it with the same two figures. */
+  expect(qa(q(host, '[data-phone-kanban-empty="inbox"]')!, "[data-phone-nearest-work]").map((part) => part.textContent)).toEqual(["1 local", "1 cloud"]);
+});
+
+/* One card working here and in the cloud gives the same two figures as two cards, one in each place.
+   Only the first is counted twice, so only it says so. */
+test.each(["en", "uk"] as const)("a card working in both places is explained on the tab and on the chip that points to it (%s)", (lang) => {
+  setLocale(lang);
+  try {
+    const files = [working(1)];
+    const lane = (taskId: string) => ({
+      id: "cloud-lane", task: "Build in the cloud", project: "fixture", state: "running", taskIds: [taskId], createdAt: new Date(NOW * 1000).toISOString(),
+      cursor: { stageId: "build", state: "running", input: null, activatedBy: null },
+      stages: [{ id: "build", kind: "run", prompt: "", next: null, effectiveRole: {}, runtime: "codex-cloud" }],
+      runs: [{ stageId: "build", attempts: [{ n: 1, state: "running", activatedBy: null, conversationId: null, agentPath: null, launchId: null, sessionId: null, paneId: null, flowId: null,
+        effectiveRole: {}, output: null, verdict: null, error: null, completedAt: null, startedAt: new Date((NOW - 60) * 1000).toISOString(), definition: { runtime: "codex-cloud" },
+        cloud: { phase: "polling", taskId: "task_fixture" } }] }],
+    }) as unknown as Pipeline;
+    const tasks = [task("a1", "assigned", [files[0]!.path]), task("a2", "assigned")];
+    const sentence = translate(lang, "kanban.work.both", { count: 1 });
+    const figures = [translate(lang, "kanban.work.local", { count: 1 }), translate(lang, "kanban.work.cloud", { count: 1 })];
+    for (const [taskId, both] of [["a2", false], ["a1", true]] as const) {
+      const { host } = mount({ files, tasks, pipelines: [lane(taskId)] });
+      const tab = q(host, '[data-phone-kanban-tab="assigned"]')!;
+      const chip = q(host, '[data-phone-kanban-empty="inbox"] [data-phone-kanban-nearest]')!;
+      expect(figures.every((figure) => tab.getAttribute("aria-label")!.includes(figure))).toBe(true);
+      expect(qa(chip, "[data-phone-nearest-work]").map((part) => part.textContent)).toEqual(figures);
+      for (const control of [tab, chip]) {
+        const id = control.getAttribute("aria-describedby");
+        expect([control.getAttribute("title"), id ? host.ownerDocument.getElementById(id)?.textContent ?? null : null])
+          .toEqual(both ? [sentence, sentence] : [null, null]);
+      }
+      expect(qa(host, "[data-phone-work-both]").map((note) => [note.getAttribute("data-phone-work-both"), note.textContent]).sort())
+        .toEqual(both ? [["assigned", sentence], ...qa(host, "[data-phone-kanban-empty]").map(() => ["nearest", sentence])].sort() : []);
+    }
+  } finally { setLocale("en"); }
+});
+
+test("timeline and board agree with one working unlinked card", () => {
+  const { host } = mount({ files: [working(1)], tasks: [] });
+  const tab = q(host, '[data-phone-kanban-tab="inbox"]')!;
+  expect(q(tab, "[data-phone-tab-working]")!.textContent).toBe("1");
+  click(q(host, '[data-phone-kanban-tab="timeline"]'));
+  expect(qa(host, "[data-timeline-count] [data-work]").map((figure) => figure.textContent)).toEqual(["1 local"]);
+});
+
 test("column tabs retain their counts and marks beside Timeline, opening on Assigned", () => {
   const { files, tasks } = board();
   const { host } = mount({ files, tasks, attention: [attentionKey.conversation(files[2]!.path)] });
@@ -243,7 +304,7 @@ test("column tabs retain their counts and marks beside Timeline, opening on Assi
   expect(count("inbox", "data-phone-tab-needs")).toBe("1");
   expect(count("assigned", "data-phone-tab-needs")).toBeNull();
   expect(q(host, "[data-phone-kanban-tab=assigned]")!.getAttribute("aria-selected")).toBe("true");
-  expect(q(host, "[data-phone-kanban-tab=assigned]")!.getAttribute("aria-label")).toBe(`In progress, ${en("mobile2.kanban.tasks", { count: 2 })}, ${en("kanban.columnWorking", { count: 1 })}`);
+  expect(q(host, "[data-phone-kanban-tab=assigned]")!.getAttribute("aria-label")).toBe(`In progress, ${en("mobile2.kanban.tasks", { count: 2 })}, ${en("kanban.work.local", { count: 1 })}`);
   /* The needs-you card is first in Inbox, with its badge and its ask. */
   expect(cardsIn(host, "inbox")[0]).toBe("task:i1");
   const first = q(host, '[data-phone-card="task:i1"]')!;
