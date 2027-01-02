@@ -42,6 +42,17 @@ function assistantRequestsTool(record: RecordLike): boolean {
   return recordsValue(content).some((part) => stringValue(part.type) === "tool_use");
 }
 
+/** Claude repeats the stop reason on every sibling, in either block order. */
+export function claudeToolMessageIds(records: RecordLike[]): Set<string> {
+  const ids = new Set<string>();
+  for (const record of records) {
+    if (record.type !== "assistant") continue;
+    const id = stringValue(recordValue(record.message)?.id);
+    if (id && assistantRequestsTool(record)) ids.add(id);
+  }
+  return ids;
+}
+
 /** The stop reasons on an assistant record that END the provider turn, as
     opposed to `tool_use`, which continues it, and a partial record, which
     carries none at all (issue #1792). */
@@ -341,7 +352,12 @@ export function turnStateFromRecords(records: RecordLike[], engine: TranscriptEn
      severed once its recorded process is gone. */
   for (const record of [...records].reverse()) {
     if (record.type === "assistant") {
-      if (assistantEndsTurn(record)) return { state: "terminal", source: "lifecycle", terminalAt: timestamp(record) };
+      if (assistantEndsTurn(record)) {
+        const id = stringValue(recordValue(record.message)?.id);
+        if (!id || !claudeToolMessageIds(records).has(id)) {
+          return { state: "terminal", source: "lifecycle", terminalAt: timestamp(record) };
+        }
+      }
       /* The CLI's own no-op that retires a queued prompt follows a turn that
          already ended; the recovery-tail rule finds that turn's boundary. */
       const release = providerAuthoredAssistant(record) ? null : claudeRecoveryTailRelease(records);
